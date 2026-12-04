@@ -550,6 +550,19 @@ public enum QuotaFormatting {
         if hours > 0 { return "\(hours)h \(mins)m" }
         return "\(max(1, mins))m"
     }
+
+    public static func formatRelativeUpdated(_ timestamp: Int64, now: Date = Date()) -> String {
+        guard timestamp > 0 else { return "" }
+        let elapsed = max(0, Int(now.timeIntervalSince1970) - Int(timestamp))
+        if elapsed < 5 { return "just now" }
+        if elapsed < 60 { return "\(elapsed)s ago" }
+        let mins = elapsed / 60
+        if mins < 60 { return "\(mins)m ago" }
+        let hours = mins / 60
+        if hours < 24 { return "\(hours)h ago" }
+        let days = hours / 24
+        return "\(days)d ago"
+    }
 }
 
 // MARK: - Logs

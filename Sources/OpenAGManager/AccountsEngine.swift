@@ -15,9 +15,18 @@ final class AccountsEngine: ObservableObject {
     @Published var pendingOAuthCopyOnly: Bool = false
 
     private let store: AccountStore
+    private let autoRefreshEnabled: Bool
     private let logSink: (LogLevel, String) -> Void
     private var activeOAuthServer: OAuthLoopbackServer?
+    private var autoRefreshTask: Task<Void, Never>?
+    private var notificationTokens: [NSObjectProtocol] = []
+    private var lastRefreshCompletedAt: Date?
     var onAccountsChanged: (([ManagedAccount]) -> Void)?
+
+    /// Background periodic quota refresh interval (5 minutes).
+    static let periodicRefreshIntervalSeconds: TimeInterval = 300
+    /// Minimum age before foreground/window-focus triggers an automatic refresh.
+    static let focusRefreshMinIntervalSeconds: TimeInterval = 45
 
     init(
         store: AccountStore = AccountStore(),
@@ -25,10 +34,69 @@ final class AccountsEngine: ObservableObject {
         logSink: @escaping (LogLevel, String) -> Void
     ) {
         self.store = store
+        self.autoRefreshEnabled = autoLoad
         self.logSink = logSink
         if autoLoad {
             loadInitial()
+            startAutoRefresh()
         }
+    }
+
+    private func startAutoRefresh() {
+        // 1. Immediate startup refresh + 5-minute periodic loop
+        autoRefreshTask?.cancel()
+        autoRefreshTask = Task { [weak self] in
+            guard let self else { return }
+            if !self.accounts.isEmpty {
+                await self.refreshAllQuotas(reason: "startup")
+            }
+            let intervalNs = UInt64(Self.periodicRefreshIntervalSeconds * 1_000_000_000)
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: intervalNs)
+                guard !Task.isCancelled else { break }
+                await self.refreshAllQuotasIfStale(
+                    minInterval: Self.periodicRefreshIntervalSeconds - 15,
+                    reason: "auto (5m)"
+                )
+            }
+        }
+
+        // 2. Refresh when user focuses / returns to the app
+        let activeToken = NotificationCenter.default.addObserver(
+            forName: NSApplication.didBecomeActiveNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshAllQuotasIfStale(
+                    minInterval: Self.focusRefreshMinIntervalSeconds,
+                    reason: "app active"
+                )
+            }
+        }
+        notificationTokens.append(activeToken)
+
+        // 3. Refresh after macOS wakes from sleep
+        let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
+            forName: NSWorkspace.didWakeNotification,
+            object: nil,
+            queue: .main
+        ) { [weak self] _ in
+            Task { @MainActor [weak self] in
+                await self?.refreshAllQuotasIfStale(minInterval: 20, reason: "wake")
+            }
+        }
+        notificationTokens.append(wakeToken)
+    }
+
+    func refreshAllQuotasIfStale(minInterval: TimeInterval = AccountsEngine.focusRefreshMinIntervalSeconds, reason: String = "auto") async {
+        guard autoRefreshEnabled else { return }
+        refreshActiveCLIDetection()
+        guard !accounts.isEmpty, !isRefreshingAll else { return }
+        if let last = lastRefreshCompletedAt, Date().timeIntervalSince(last) < minInterval {
+            return
+        }
+        await refreshAllQuotas(reason: reason)
     }
 
     private func setSortedAccounts(_ list: [ManagedAccount]) {
@@ -103,7 +171,7 @@ final class AccountsEngine: ObservableObject {
         }
     }
 
-    func refreshAllQuotas() async {
+    func refreshAllQuotas(reason: String? = nil) async {
         guard !isRefreshingAll, !accounts.isEmpty else { return }
         isRefreshingAll = true
         defer { isRefreshingAll = false }
@@ -112,7 +180,11 @@ final class AccountsEngine: ObservableObject {
         for acc in snapshot {
             refreshingIds.insert(acc.id)
         }
-        logSink(.step, "Refreshing quotas for \(snapshot.count) account(s)…")
+        if let reason {
+            logSink(.info, "Auto-refreshing quotas for \(snapshot.count) account(s) (\(reason))…")
+        } else {
+            logSink(.step, "Refreshing quotas for \(snapshot.count) account(s)…")
+        }
 
         let results: [ManagedAccount] = await withTaskGroup(of: ManagedAccount.self) { group in
             for acc in snapshot {
@@ -131,6 +203,7 @@ final class AccountsEngine: ObservableObject {
             refreshingIds.remove(acc.id)
             _ = try? store.upsert(acc)
         }
+        lastRefreshCompletedAt = Date()
         setSortedAccounts(store.load().accounts)
         refreshActiveCLIDetection()
         let okCount = results.filter { $0.lastError == nil }.count

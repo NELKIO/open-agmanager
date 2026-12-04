@@ -279,12 +279,18 @@ struct SelfTestRunner {
                 try check(code == "live_code_42", "code mismatch: \(code)")
             }),
 
-            ("Quota reset countdown formatting", {
+            ("Quota reset countdown & live relative-updated formatting", {
                 let now = Date(timeIntervalSince1970: 1_700_000_000)
                 let f = ISO8601DateFormatter()
                 try check(QuotaFormatting.formatResetCountdown(f.string(from: now.addingTimeInterval(3 * 3600 + 15 * 60)), now: now) == "3h 15m", "3h 15m failed")
                 try check(QuotaFormatting.formatResetCountdown(f.string(from: now.addingTimeInterval(2 * 86400 + 5 * 3600)), now: now) == "2d 5h", "2d 5h failed")
                 try check(QuotaFormatting.formatResetCountdown(f.string(from: now.addingTimeInterval(-10)), now: now) == "Ready", "Ready failed")
+                let ts = Int64(now.timeIntervalSince1970)
+                try check(QuotaFormatting.formatRelativeUpdated(ts - 2, now: now) == "just now", "just now failed")
+                try check(QuotaFormatting.formatRelativeUpdated(ts - 23, now: now) == "23s ago", "23s ago failed")
+                try check(QuotaFormatting.formatRelativeUpdated(ts - 305, now: now) == "5m ago", "5m ago failed")
+                try check(QuotaFormatting.formatRelativeUpdated(ts - 7400, now: now) == "2h ago", "2h ago failed")
+                try check(QuotaFormatting.formatRelativeUpdated(ts - 200_000, now: now) == "2d ago", "2d ago failed")
             }),
 
             ("Dual quota buckets ordering (5h before 7d/weekly)", {

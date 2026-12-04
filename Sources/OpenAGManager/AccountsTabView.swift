@@ -52,6 +52,9 @@ struct AccountsTabView: View {
                 }
             }
         }
+        .onAppear {
+            Task { await engine.refreshAllQuotasIfStale(reason: "accounts view") }
+        }
         .sheet(isPresented: $showTokenSheet) {
             importTokenSheet
         }
@@ -441,9 +444,12 @@ struct AccountCardView: View {
                 }
 
                 if let updated = account.quota?.lastUpdated, updated > 0 {
-                    Text("Updated \(RelativeDateTimeFormatter().localizedString(for: Date(timeIntervalSince1970: TimeInterval(updated)), relativeTo: Date()))")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.tertiary)
+                    TimelineView(.periodic(from: .now, by: 1)) { ctx in
+                        Text("Updated \(QuotaFormatting.formatRelativeUpdated(updated, now: ctx.date))")
+                            .font(.system(size: 10.5))
+                            .foregroundStyle(.tertiary)
+                            .monospacedDigit()
+                    }
                 }
             }
 
@@ -667,41 +673,43 @@ struct DualQuotaGroupRow: View {
     let group: QuotaGroup
 
     var body: some View {
-        let ordered = group.orderedBuckets
-        VStack(alignment: .leading, spacing: 5) {
-            Text(group.displayName)
-                .font(.system(size: 11.5, weight: .semibold))
-                .lineLimit(1)
-                .truncationMode(.tail)
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            let ordered = group.orderedBuckets
+            VStack(alignment: .leading, spacing: 5) {
+                Text(group.displayName)
+                    .font(.system(size: 11.5, weight: .semibold))
+                    .lineLimit(1)
+                    .truncationMode(.tail)
 
-            ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, bucket in
-                let reset = QuotaFormatting.formatResetCountdown(bucket.resetTime)
-                let color = quotaBarColor(bucket.percentage)
-                VStack(alignment: .leading, spacing: 2.5) {
-                    HStack(spacing: 4) {
-                        Text(bucket.shortWindowLabel)
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                        Spacer(minLength: 4)
-                        if !reset.isEmpty {
-                            Text(reset)
-                                .font(.system(size: 9.5, design: .monospaced))
-                                .foregroundStyle(.tertiary)
+                ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, bucket in
+                    let reset = QuotaFormatting.formatResetCountdown(bucket.resetTime, now: ctx.date)
+                    let color = quotaBarColor(bucket.percentage)
+                    VStack(alignment: .leading, spacing: 2.5) {
+                        HStack(spacing: 4) {
+                            Text(bucket.shortWindowLabel)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                            Spacer(minLength: 4)
+                            if !reset.isEmpty {
+                                Text(reset)
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            Text("\(bucket.percentage)%")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(color)
                         }
-                        Text("\(bucket.percentage)%")
-                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                            .foregroundStyle(color)
-                    }
-                    GeometryReader { geo in
-                        ZStack(alignment: .leading) {
-                            Capsule()
-                                .fill(Color.primary.opacity(0.08))
-                            Capsule()
-                                .fill(color.opacity(idx == 0 ? 1.0 : 0.78))
-                                .frame(width: max(0, geo.size.width * CGFloat(bucket.percentage) / 100.0))
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.08))
+                                Capsule()
+                                    .fill(color.opacity(idx == 0 ? 1.0 : 0.78))
+                                    .frame(width: max(0, geo.size.width * CGFloat(bucket.percentage) / 100.0))
+                            }
                         }
+                        .frame(height: idx == 0 ? 5 : 4)
                     }
-                    .frame(height: idx == 0 ? 5 : 4)
                 }
             }
         }

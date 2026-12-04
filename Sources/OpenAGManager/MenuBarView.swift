@@ -18,6 +18,9 @@ struct MenuBarView: View {
         }
         .padding(12)
         .frame(width: 316)
+        .onAppear {
+            Task { await accounts.refreshAllQuotasIfStale(reason: "menu bar") }
+        }
     }
 
     // MARK: - Top Header
