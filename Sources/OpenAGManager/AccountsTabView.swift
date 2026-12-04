@@ -71,7 +71,7 @@ struct AccountsTabView: View {
                 accountToDelete = nil
             }
         } message: { acc in
-            Text("Removes \(acc.email) from Open AG Patcher. Your Google account is not affected.")
+            Text("Removes \(acc.email) from Open AGManager. Your Google account is not affected.")
         }
     }
 
@@ -224,7 +224,7 @@ struct AccountsTabView: View {
         panel.allowedContentTypes = [.json]
         let df = DateFormatter()
         df.dateFormat = "yyyy-MM-dd"
-        panel.nameFieldStringValue = "open-ag-accounts-\(df.string(from: Date())).json"
+        panel.nameFieldStringValue = "open-agmanager-accounts-\(df.string(from: Date())).json"
         if panel.runModal() == .OK, let url = panel.url {
             engine.exportAccountsToFile(url)
         }

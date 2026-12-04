@@ -15,5 +15,5 @@ jobs:
         run: swift run OpenAGSelfTest
       - name: Build Universal Release (arm64 + x86_64)
         run: |
-          swift build -c release --triple arm64-apple-macosx13.0 --product OpenAGPatcher
-          swift build -c release --triple x86_64-apple-macosx13.0 --product OpenAGPatcher
+          swift build -c release --triple arm64-apple-macosx13.0 --product OpenAGManager
+          swift build -c release --triple x86_64-apple-macosx13.0 --product OpenAGManager

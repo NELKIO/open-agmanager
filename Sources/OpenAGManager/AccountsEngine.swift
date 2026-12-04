@@ -19,10 +19,16 @@ final class AccountsEngine: ObservableObject {
     private var activeOAuthServer: OAuthLoopbackServer?
     var onAccountsChanged: (([ManagedAccount]) -> Void)?
 
-    init(store: AccountStore = AccountStore(), logSink: @escaping (LogLevel, String) -> Void) {
+    init(
+        store: AccountStore = AccountStore(),
+        autoLoad: Bool = true,
+        logSink: @escaping (LogLevel, String) -> Void
+    ) {
         self.store = store
         self.logSink = logSink
-        loadInitial()
+        if autoLoad {
+            loadInitial()
+        }
     }
 
     private func setSortedAccounts(_ list: [ManagedAccount]) {

@@ -120,15 +120,15 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
                 switch parsed {
                 case .success:
                     html = """
-                    <!doctype html><html><head><meta charset="utf-8"><title>Open AG Patcher</title>
+                    <!doctype html><html><head><meta charset="utf-8"><title>Open AGManager</title>
                     <style>body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
                     .card{background:#1c1c1e;border:1px solid #333;border-radius:14px;padding:28px 36px;text-align:center}
                     h2{margin:0 0 8px;color:#34c759}p{margin:0;color:#aaa;font-size:14px}</style></head>
-                    <body><div class="card"><h2>Signed in</h2><p>Account received by Open AG Patcher. You can close this tab.</p></div></body></html>
+                    <body><div class="card"><h2>Signed in</h2><p>Account received by Open AGManager. You can close this tab.</p></div></body></html>
                     """
                 case .failure(let err):
                     html = """
-                    <!doctype html><html><head><meta charset="utf-8"><title>Open AG Patcher</title></head>
+                    <!doctype html><html><head><meta charset="utf-8"><title>Open AGManager</title></head>
                     <body style="font-family:-apple-system,sans-serif;padding:32px"><h3>Sign-in failed</h3><p>\(err.localizedDescription)</p></body></html>
                     """
                 }

@@ -375,11 +375,7 @@ public final class ProxyConfigStore: Sendable {
     public let fileURL: URL
 
     public static var defaultFileURL: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        return appSupport
-            .appendingPathComponent("OpenAGPatcher", isDirectory: true)
-            .appendingPathComponent("proxy_config.json")
+        SystemOps.appSupportDirectory.appendingPathComponent("proxy_config.json")
     }
 
     public init(fileURL: URL = ProxyConfigStore.defaultFileURL) {
@@ -501,7 +497,7 @@ public enum ClientConfigHelper {
         let switchEnvURL = claudeDir.appendingPathComponent("provider-switch/env.sh")
         if FileManager.default.fileExists(atPath: switchEnvURL.path) {
             let lines = [
-                "# Managed by Open AG Patcher Proxy",
+                "# Managed by Open AGManager Proxy",
                 "unset " + managedClaudeEnvKeys.joined(separator: " "),
                 "export ANTHROPIC_BASE_URL=\(shellQuote(cleanBase))",
                 "export ANTHROPIC_API_KEY=\(shellQuote(effectiveKey))",
@@ -532,7 +528,7 @@ public enum ClientConfigHelper {
 
         let switchEnvURL = claudeDir.appendingPathComponent("provider-switch/env.sh")
         if FileManager.default.fileExists(atPath: switchEnvURL.path) {
-            let content = "# Cleared by Open AG Patcher (Claude Pro default)\nunset " + managedClaudeEnvKeys.joined(separator: " ") + "\n"
+            let content = "# Cleared by Open AGManager (Claude Pro default)\nunset " + managedClaudeEnvKeys.joined(separator: " ") + "\n"
             try writeDataAtomic(Data(content.utf8), to: switchEnvURL)
         }
     }
@@ -593,7 +589,7 @@ public enum ClientConfigHelper {
         var providers = (root["provider"] as? [String: Any]) ?? [:]
         providers["openag"] = [
             "npm": "@ai-sdk/openai-compatible",
-            "name": "Open AG Proxy",
+            "name": "Open AGManager Proxy",
             "options": [
                 "baseURL": "\(cleanBase)/v1",
                 "apiKey": effectiveKey
@@ -706,7 +702,7 @@ public enum ClientConfigHelper {
 
         var providers = (modelsRoot["providers"] as? [String: Any]) ?? [:]
         providers["openag"] = [
-            "name": "Open AG Proxy",
+            "name": "Open AGManager Proxy",
             "baseUrl": cleanBase,
             "apiKey": effectiveKey,
             "api": "anthropic-messages",
@@ -773,7 +769,7 @@ public enum ClientConfigHelper {
           "provider": {
             "openag": {
               "npm": "@ai-sdk/openai-compatible",
-              "name": "Open AG Proxy",
+              "name": "Open AGManager Proxy",
               "options": {
                 "baseURL": "\(cleanBase)/v1",
                 "apiKey": "\(key)"

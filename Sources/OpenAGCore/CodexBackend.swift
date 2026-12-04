@@ -63,11 +63,7 @@ public final class CodexAuthStore: @unchecked Sendable {
     }()
 
     public static var defaultFileURL: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        return appSupport
-            .appendingPathComponent("OpenAGPatcher", isDirectory: true)
-            .appendingPathComponent("codex_auth.json")
+        SystemOps.appSupportDirectory.appendingPathComponent("codex_auth.json")
     }
 
     public init(

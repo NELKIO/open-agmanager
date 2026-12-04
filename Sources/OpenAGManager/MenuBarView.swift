@@ -40,9 +40,9 @@ struct MenuBarView: View {
             }
 
             VStack(alignment: .leading, spacing: 0) {
-                Text("Open AG Patcher")
+                Text("Open AGManager")
                     .font(.system(size: 12.5, weight: .semibold))
-                Text(proxy.isRunning ? "Proxy active on :\(proxy.activePort)" : "Local proxy stopped")
+                Text(proxy.isRunning ? "Proxy active on :\(String(proxy.activePort))" : "Local proxy stopped")
                     .font(.system(size: 10))
                     .foregroundStyle(.secondary)
             }
@@ -58,13 +58,13 @@ struct MenuBarView: View {
                     Circle()
                         .fill(proxy.isRunning ? Color.green : Color.secondary.opacity(0.6))
                         .frame(width: 6, height: 6)
-                    Text(proxy.isRunning ? ":\(proxy.activePort)" : "Proxy Off")
+                    Text(proxy.isRunning ? ":\(String(proxy.activePort))" : "Proxy Off")
                         .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
                 }
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
             }
-            .help(proxy.isRunning ? "Stop local proxy" : "Start local proxy on port \(proxy.config.port)")
+            .help(proxy.isRunning ? "Stop local proxy" : "Start local proxy on port \(String(proxy.config.port))")
         }
     }
 

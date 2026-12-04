@@ -600,10 +600,10 @@ struct SelfTestRunner {
                 let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("open-ag-login-\(UUID().uuidString)", isDirectory: true)
                 defer { try? FileManager.default.removeItem(at: tmp) }
                 try check(!SystemOps.isLaunchAtLoginEnabled(homeDirectory: tmp), "Should be disabled initially")
-                try SystemOps.setLaunchAtLogin(true, appPath: "/Applications/Open AG Patcher.app", homeDirectory: tmp)
+                try SystemOps.setLaunchAtLogin(true, appPath: "/Applications/Open AGManager.app", homeDirectory: tmp)
                 try check(SystemOps.isLaunchAtLoginEnabled(homeDirectory: tmp), "Should be enabled after set(true)")
                 let plistText = try String(contentsOf: SystemOps.launchAgentURL(homeDirectory: tmp), encoding: .utf8)
-                try check(plistText.contains("com.avencores.openagpatcher.gui") && plistText.contains("RunAtLoad"), "Plist content invalid")
+                try check(plistText.contains("com.nelkio.openagmanager.gui") && plistText.contains("RunAtLoad"), "Plist content invalid")
                 try SystemOps.setLaunchAtLogin(false, homeDirectory: tmp)
                 try check(!SystemOps.isLaunchAtLoginEnabled(homeDirectory: tmp), "Should be disabled after set(false)")
             }),

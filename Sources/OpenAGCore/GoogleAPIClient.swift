@@ -68,11 +68,7 @@ public enum GoogleAPIClient {
     private nonisolated(unsafe) static var cachedCredentials: GoogleOAuthClientCredentials? = nil
 
     public static var oauthClientCacheURL: URL {
-        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
-            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
-        return appSupport
-            .appendingPathComponent("OpenAGPatcher", isDirectory: true)
-            .appendingPathComponent("oauth_client.json")
+        SystemOps.appSupportDirectory.appendingPathComponent("oauth_client.json")
     }
 
     /// Resolves Google OAuth desktop client credentials from environment, local cache, or installed `agy` binary.
@@ -94,7 +90,7 @@ public enum GoogleAPIClient {
             return creds
         }
 
-        // 2. Local persisted cache (~/Library/Application Support/OpenAGPatcher/oauth_client.json)
+        // 2. Local persisted cache (~/Library/Application Support/OpenAGManager/oauth_client.json)
         if let data = try? Data(contentsOf: oauthClientCacheURL),
            let creds = try? JSONDecoder().decode(GoogleOAuthClientCredentials.self, from: data),
            !creds.clientID.isEmpty, !creds.clientSecret.isEmpty {

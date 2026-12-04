@@ -24,20 +24,21 @@ final class ProxyEngine: ObservableObject {
     init(
         store: ProxyConfigStore = ProxyConfigStore(),
         codexStore: CodexAuthStore = CodexAuthStore(),
+        autoLoad: Bool = true,
         logSink: @escaping (LogLevel, String) -> Void,
         onAccountTokenRefreshed: @escaping @Sendable (ManagedAccount) -> Void
     ) {
         self.store = store
         self.codexStore = codexStore
         self.logSink = logSink
-        let loaded = store.load()
+        let loaded = autoLoad ? store.load() : ProxyConfig()
         self.config = loaded
         self.activePort = loaded.port
-        self.codexAuth = codexStore.loadBestAvailable()
+        self.codexAuth = autoLoad ? codexStore.loadBestAvailable() : nil
         self.server = LocalProxyServer(config: loaded, codexStore: codexStore)
-        self.isClaudeCodeLinked = ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: loaded.port)
-        self.isOpenCodeLinked = ClientConfigHelper.isOpenCodeConfiguredForProxy(port: loaded.port)
-        self.isPiLinked = ClientConfigHelper.isPiConfiguredForProxy(port: loaded.port)
+        self.isClaudeCodeLinked = autoLoad ? ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: loaded.port) : false
+        self.isOpenCodeLinked = autoLoad ? ClientConfigHelper.isOpenCodeConfiguredForProxy(port: loaded.port) : false
+        self.isPiLinked = autoLoad ? ClientConfigHelper.isPiConfiguredForProxy(port: loaded.port) : false
 
         self.server.onAccountTokenRefreshed = onAccountTokenRefreshed
         self.server.onRequestLog = { [weak self] entry in
@@ -273,7 +274,7 @@ final class ProxyEngine: ObservableObject {
         do {
             try ClientConfigHelper.resetOpenCode()
             refreshClientStatuses()
-            flashBanner("Removed Open AG Proxy provider from OpenCode")
+            flashBanner("Removed Open AGManager Proxy provider from OpenCode")
             logSink(.info, "Removed openag provider from ~/.config/opencode/opencode.json")
         } catch {
             logSink(.error, "Failed to reset OpenCode: \(error.localizedDescription)")
@@ -302,7 +303,7 @@ final class ProxyEngine: ObservableObject {
         do {
             try ClientConfigHelper.resetPi()
             refreshClientStatuses()
-            flashBanner("Removed Open AG Proxy provider from Pi")
+            flashBanner("Removed Open AGManager Proxy provider from Pi")
             logSink(.info, "Removed openag provider from ~/.pi/agent/models.json & settings.json")
         } catch {
             logSink(.error, "Failed to reset Pi: \(error.localizedDescription)")

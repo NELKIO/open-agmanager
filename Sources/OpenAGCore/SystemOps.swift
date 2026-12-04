@@ -183,7 +183,7 @@ public enum SystemOps {
             return .success(())
         }
         let msg = (adminRes.stderr.isEmpty ? res.stderr : adminRes.stderr).trimmingCharacters(in: .whitespacesAndNewlines)
-        return .failure(NSError(domain: "OpenAGPatcher", code: Int(adminRes.exitCode), userInfo: [
+        return .failure(NSError(domain: "OpenAGManager", code: Int(adminRes.exitCode), userInfo: [
             NSLocalizedDescriptionKey: msg.isEmpty ? "chflags \(flag) failed" : msg
         ]))
     }
@@ -260,9 +260,45 @@ public enum SystemOps {
         runProcess("/usr/bin/codesign", arguments: ["--force", "--deep", "--sign", "-", appBundlePath], timeout: 60)
     }
 
+    // MARK: - App Support Directory (with automatic migration from legacy OpenAGPatcher)
+
+    private static let appSupportMigrationLock = NSLock()
+    private nonisolated(unsafe) static var didCheckAppSupportMigration = false
+
+    public static var appSupportDirectory: URL {
+        let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        let target = base.appendingPathComponent("OpenAGManager", isDirectory: true)
+        let legacy = base.appendingPathComponent("OpenAGPatcher", isDirectory: true)
+
+        appSupportMigrationLock.lock()
+        let shouldCheck = !didCheckAppSupportMigration
+        didCheckAppSupportMigration = true
+        appSupportMigrationLock.unlock()
+
+        if shouldCheck {
+            let fm = FileManager.default
+            if !fm.fileExists(atPath: target.path), fm.fileExists(atPath: legacy.path) {
+                try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+                if let items = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil) {
+                    for src in items {
+                        let dst = target.appendingPathComponent(src.lastPathComponent)
+                        if !fm.fileExists(atPath: dst.path) {
+                            try? fm.copyItem(at: src, to: dst)
+                            if src.pathExtension == "json" {
+                                chmod(dst.path, 0o600)
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return target
+    }
+
     // MARK: - Launch at Login (macOS LaunchAgent)
 
-    public static let launchAgentLabel = "com.avencores.openagpatcher.gui"
+    public static let launchAgentLabel = "com.nelkio.openagmanager.gui"
 
     public static func launchAgentURL(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) -> URL {
         homeDirectory
@@ -276,7 +312,7 @@ public enum SystemOps {
 
     public static func setLaunchAtLogin(
         _ enabled: Bool,
-        appPath: String = "/Applications/Open AG Patcher.app",
+        appPath: String = "/Applications/Open AGManager.app",
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         let plistURL = launchAgentURL(homeDirectory: homeDirectory)

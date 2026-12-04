@@ -1,0 +1,383 @@
+import SwiftUI
+import AppKit
+import OpenAGCore
+
+@MainActor
+enum DemoScreenshotRenderer {
+    static func renderAll(to outputDir: String) {
+        let app = NSApplication.shared
+        app.setActivationPolicy(.prohibited)
+
+        let outURL = URL(fileURLWithPath: outputDir, isDirectory: true)
+        try? FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+
+        let (patcher, accounts, proxy) = makeDemoEngines()
+
+        renderView(
+            ContentView(patcher: patcher, accounts: accounts, proxy: proxy, initialTab: .accounts, showLog: false),
+            size: CGSize(width: 820, height: 810),
+            to: outURL.appendingPathComponent("accounts.png")
+        )
+
+        renderView(
+            ContentView(patcher: patcher, accounts: accounts, proxy: proxy, initialTab: .proxy, showLog: false),
+            size: CGSize(width: 820, height: 760),
+            to: outURL.appendingPathComponent("proxy.png")
+        )
+
+        renderView(
+            ContentView(patcher: patcher, accounts: accounts, proxy: proxy, initialTab: .patcher, showLog: true),
+            size: CGSize(width: 820, height: 675),
+            to: outURL.appendingPathComponent("patcher.png")
+        )
+
+        // Menu Bar Popover rendered inside a clean macOS dark popover card
+        let menuCard = ZStack {
+            LinearGradient(
+                colors: [
+                    Color(red: 0.10, green: 0.11, blue: 0.18),
+                    Color(red: 0.06, green: 0.07, blue: 0.11)
+                ],
+                startPoint: .topLeading,
+                endPoint: .bottomTrailing
+            )
+            MenuBarView(accounts: accounts, proxy: proxy)
+                .background(
+                    RoundedRectangle(cornerRadius: 16, style: .continuous)
+                        .fill(Color(nsColor: NSColor(calibratedRed: 0.12, green: 0.12, blue: 0.14, alpha: 1.0)))
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 16, style: .continuous)
+                                .stroke(Color.white.opacity(0.14), lineWidth: 1)
+                        )
+                        .shadow(color: .black.opacity(0.45), radius: 22, y: 10)
+                )
+                .padding(24)
+        }
+
+        renderView(
+            menuCard,
+            size: CGSize(width: 364, height: 438),
+            to: outURL.appendingPathComponent("menubar.png")
+        )
+
+        print("Rendered 4 screenshots to \(outURL.path)")
+    }
+
+    private static func renderView<V: View>(_ view: V, size: CGSize, to fileURL: URL) {
+        let dark = NSAppearance(named: .darkAqua)
+        NSApp.appearance = dark
+
+        let root = view
+            .frame(width: size.width, height: size.height)
+            .environment(\.colorScheme, .dark)
+            .environment(\.locale, Locale(identifier: "en_US"))
+
+        let hosting = NSHostingView(rootView: root)
+        hosting.appearance = dark
+        hosting.frame = CGRect(origin: .zero, size: size)
+
+        let window = NSWindow(
+            contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: size),
+            styleMask: [.borderless],
+            backing: .buffered,
+            defer: false
+        )
+        window.appearance = dark
+        window.backgroundColor = NSColor(calibratedRed: 0.11, green: 0.11, blue: 0.13, alpha: 1.0)
+        window.contentView = hosting
+        window.orderBack(nil)
+
+        hosting.layoutSubtreeIfNeeded()
+        RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+        hosting.layoutSubtreeIfNeeded()
+        hosting.displayIfNeeded()
+
+        let scale: CGFloat = 2.0
+        let pixelW = Int(size.width * scale)
+        let pixelH = Int(size.height * scale)
+
+        guard let rep = NSBitmapImageRep(
+            bitmapDataPlanes: nil,
+            pixelsWide: pixelW,
+            pixelsHigh: pixelH,
+            bitsPerSample: 8,
+            samplesPerPixel: 4,
+            hasAlpha: true,
+            isPlanar: false,
+            colorSpaceName: .deviceRGB,
+            bytesPerRow: 0,
+            bitsPerPixel: 0
+        ) else {
+            fputs("Failed to allocate bitmap rep for \(fileURL.lastPathComponent)\n", stderr)
+            return
+        }
+        rep.size = size
+        hosting.cacheDisplay(in: hosting.bounds, to: rep)
+
+        if let png = rep.representation(using: .png, properties: [:]) {
+            try? png.write(to: fileURL)
+        }
+        window.orderOut(nil)
+    }
+
+    private static func makeDemoEngines() -> (PatcherEngine, AccountsEngine, ProxyEngine) {
+        let iso = ISO8601DateFormatter()
+        let now = Date()
+        let in3h = iso.string(from: now.addingTimeInterval(3 * 3600 + 25 * 60))
+        let in4d = iso.string(from: now.addingTimeInterval(4 * 86400 + 6 * 3600))
+        let in4h = iso.string(from: now.addingTimeInterval(4 * 3600 + 50 * 60))
+        let in6d = iso.string(from: now.addingTimeInterval(6 * 86400 + 12 * 3600))
+
+        let demoDir = FileManager.default.temporaryDirectory
+            .appendingPathComponent("open-agmanager-demo-\(UUID().uuidString)", isDirectory: true)
+        try? FileManager.default.createDirectory(at: demoDir, withIntermediateDirectories: true)
+
+        let patcher = PatcherEngine(autoScan: false)
+        patcher.logs = [
+            LogEntry(timestamp: now.addingTimeInterval(-140), level: .info, message: "Open AGManager v2.2 (Native Swift) ready."),
+            LogEntry(timestamp: now.addingTimeInterval(-95), level: .success, message: "Antigravity CLI (agy): Patched (cli_v2 @ 0x1a4c20) · Write-locked (uchg)"),
+            LogEntry(timestamp: now.addingTimeInterval(-60), level: .success, message: "Local Proxy listening on http://127.0.0.1:8317 (Anthropic /v1/messages + OpenAI /v1/chat/completions)"),
+            LogEntry(timestamp: now.addingTimeInterval(-12), level: .success, message: "Configured Claude Code, OpenCode & Pi → http://127.0.0.1:8317 (19 models)")
+        ]
+
+        var agyState = TargetState(kind: .agy)
+        agyState.path = "/opt/homebrew/bin/agy"
+        agyState.version = "2.2.14"
+        agyState.fileSize = 68_420_000
+        agyState.hasBackup = true
+        agyState.isWriteLocked = true
+        agyState.status = .patched(details: "cli_v2 @ 0x1a4c20 · ad-hoc signed")
+        agyState.scanDurationMs = 19
+
+        var ideState = TargetState(kind: .ide)
+        ideState.path = "/Applications/Antigravity IDE.app/Contents/Resources/app/out/main.js"
+        ideState.version = "1.18.3"
+        ideState.fileSize = 4_920_000
+        ideState.hasBackup = true
+        ideState.isWriteLocked = false
+        ideState.status = .patched(details: "isGoogleInternal bypassed (2 matches)")
+        ideState.scanDurationMs = 7
+
+        var mgrState = TargetState(kind: .manager)
+        mgrState.path = nil
+        mgrState.status = .notFound
+        mgrState.scanDurationMs = 2
+
+        patcher.states = [
+            .agy: agyState,
+            .ide: ideState,
+            .manager: mgrState
+        ]
+
+        // Sanitized demo accounts
+        let sampleModelsFull: [ModelQuota] = [
+            ModelQuota(name: "gemini-4-neon-high", displayName: "Gemini 4 Neon", percentage: 86, resetTime: in3h),
+            ModelQuota(name: "gemini-4-carbon-high", displayName: "Gemini 4 Carbon", percentage: 92, resetTime: in3h),
+            ModelQuota(name: "gemini-4-hydrogen-high", displayName: "Gemini 4 Hydrogen", percentage: 100, resetTime: in3h),
+            ModelQuota(name: "claude-opus-5-5-high", displayName: "Claude Opus 5.5", percentage: 94, resetTime: in3h),
+            ModelQuota(name: "claude-sonnet-5-5-high", displayName: "Claude Sonnet 5.5", percentage: 94, resetTime: in3h)
+        ]
+
+        let acc1 = ManagedAccount(
+            id: "demo-1",
+            email: "alex.dev@gmail.com",
+            name: "Alex Dev",
+            token: OAuthTokenData(accessToken: "demo-access-1", refreshToken: "demo-refresh-active", expiryTimestamp: Int64(now.timeIntervalSince1970) + 3600),
+            quota: AccountQuota(
+                models: sampleModelsFull,
+                quotaGroups: [
+                    QuotaGroup(displayName: "Gemini", buckets: [
+                        QuotaBucket(bucketId: "g-5h", window: "5h", remainingFraction: 0.86, resetTime: in3h),
+                        QuotaBucket(bucketId: "g-7d", window: "7d", remainingFraction: 0.74, resetTime: in4d)
+                    ]),
+                    QuotaGroup(displayName: "Claude", buckets: [
+                        QuotaBucket(bucketId: "c-5h", window: "5h", remainingFraction: 0.94, resetTime: in3h),
+                        QuotaBucket(bucketId: "c-7d", window: "7d", remainingFraction: 0.88, resetTime: in4d)
+                    ])
+                ],
+                subscriptionTier: "g1-pro-tier",
+                tierDisplayName: "Google AI Pro",
+                isTrial: false,
+                lastUpdated: Int64(now.timeIntervalSince1970) - 90
+            )
+        )
+
+        let acc2 = ManagedAccount(
+            id: "demo-2",
+            email: "studio.ultra@gmail.com",
+            name: "Studio Ultra",
+            token: OAuthTokenData(accessToken: "demo-access-2", refreshToken: "demo-refresh-2", expiryTimestamp: Int64(now.timeIntervalSince1970) + 3600),
+            quota: AccountQuota(
+                models: [
+                    ModelQuota(name: "gemini-4-neon-high", displayName: "Gemini 4 Neon", percentage: 100, resetTime: in4h),
+                    ModelQuota(name: "claude-opus-5-5-high", displayName: "Claude Opus 5.5", percentage: 100, resetTime: in4h),
+                    ModelQuota(name: "claude-sonnet-5-5-high", displayName: "Claude Sonnet 5.5", percentage: 100, resetTime: in4h)
+                ],
+                quotaGroups: [
+                    QuotaGroup(displayName: "Gemini", buckets: [
+                        QuotaBucket(bucketId: "g-5h", window: "5h", remainingFraction: 1.0, resetTime: in4h),
+                        QuotaBucket(bucketId: "g-7d", window: "7d", remainingFraction: 0.96, resetTime: in6d)
+                    ]),
+                    QuotaGroup(displayName: "Claude", buckets: [
+                        QuotaBucket(bucketId: "c-5h", window: "5h", remainingFraction: 1.0, resetTime: in4h),
+                        QuotaBucket(bucketId: "c-7d", window: "7d", remainingFraction: 0.98, resetTime: in6d)
+                    ])
+                ],
+                subscriptionTier: "g1-ultra-tier",
+                tierDisplayName: "Google AI Ultra",
+                isTrial: false,
+                lastUpdated: Int64(now.timeIntervalSince1970) - 90
+            )
+        )
+
+        let acc3 = ManagedAccount(
+            id: "demo-3",
+            email: "sandbox.trial@gmail.com",
+            name: "Sandbox Trial",
+            token: OAuthTokenData(accessToken: "demo-access-3", refreshToken: "demo-refresh-3", expiryTimestamp: Int64(now.timeIntervalSince1970) + 3600),
+            quota: AccountQuota(
+                models: [
+                    ModelQuota(name: "gemini-4-neon-high", displayName: "Gemini 4 Neon", percentage: 42, resetTime: in3h),
+                    ModelQuota(name: "claude-sonnet-5-5-high", displayName: "Claude Sonnet 5.5", percentage: 18, resetTime: in3h)
+                ],
+                quotaGroups: [
+                    QuotaGroup(displayName: "Gemini", buckets: [
+                        QuotaBucket(bucketId: "g-5h", window: "5h", remainingFraction: 0.42, resetTime: in3h),
+                        QuotaBucket(bucketId: "g-7d", window: "7d", remainingFraction: 0.65, resetTime: in4d)
+                    ]),
+                    QuotaGroup(displayName: "Claude", buckets: [
+                        QuotaBucket(bucketId: "c-5h", window: "5h", remainingFraction: 0.18, resetTime: in3h),
+                        QuotaBucket(bucketId: "c-7d", window: "7d", remainingFraction: 0.51, resetTime: in4d)
+                    ])
+                ],
+                subscriptionTier: "g1-pro-tier",
+                tierDisplayName: "Google AI Pro (Trial)",
+                isTrial: true,
+                lastUpdated: Int64(now.timeIntervalSince1970) - 90
+            )
+        )
+
+        let acc4 = ManagedAccount(
+            id: "demo-4",
+            email: "backup.verify@gmail.com",
+            name: "Backup Account",
+            token: OAuthTokenData(accessToken: "demo-access-4", refreshToken: "demo-refresh-4", expiryTimestamp: Int64(now.timeIntervalSince1970) + 3600),
+            quota: AccountQuota(
+                models: [],
+                quotaGroups: [],
+                subscriptionTier: "g1-pro-tier",
+                tierDisplayName: "Google AI Pro",
+                isTrial: true,
+                validationRequired: true,
+                validationURL: "https://accounts.google.com/verify",
+                validationMessage: "Verify your Google account to restore quota access.",
+                lastUpdated: Int64(now.timeIntervalSince1970) - 90
+            )
+        )
+
+        let accounts = AccountsEngine(
+            store: AccountStore(fileURL: demoDir.appendingPathComponent("accounts.json")),
+            autoLoad: false,
+            logSink: { _, _ in }
+        )
+        accounts.accounts = ManagedAccount.sortedForDisplay([acc1, acc2, acc3, acc4])
+        accounts.activeCLIRefreshToken = "demo-refresh-active"
+
+        let proxy = ProxyEngine(
+            store: ProxyConfigStore(fileURL: demoDir.appendingPathComponent("proxy.json")),
+            codexStore: CodexAuthStore(fileURL: demoDir.appendingPathComponent("codex.json")),
+            autoLoad: false,
+            logSink: { _, _ in },
+            onAccountTokenRefreshed: { _ in }
+        )
+        proxy.config = ProxyConfig(
+            port: 8317,
+            apiKey: "sk-openag-local",
+            requireAuth: false,
+            defaultTargetId: ProxyConfig.antigravityTargetId,
+            defaultAntigravityModel: "claude-sonnet-5-5-high",
+            defaultCodexModel: "gpt-6.2-sol",
+            antigravityEnabled: true,
+            codexEnabled: true,
+            providers: [
+                CustomAPIProvider(
+                    id: "demo-deepseek",
+                    name: "DeepSeek",
+                    protocolKind: .openai,
+                    baseURL: "https://api.deepseek.com",
+                    apiKey: "sk-demo-deepseek-key",
+                    defaultModel: "deepseek-v4-pro",
+                    enabled: true
+                ),
+                CustomAPIProvider(
+                    id: "demo-openrouter",
+                    name: "OpenRouter",
+                    protocolKind: .openai,
+                    baseURL: "https://openrouter.ai/api",
+                    apiKey: "sk-or-demo-key",
+                    defaultModel: "anthropic/claude-sonnet-4",
+                    enabled: true
+                )
+            ],
+            modelRoutes: []
+        )
+        proxy.isRunning = true
+        proxy.activePort = 8317
+        proxy.totalRequests = 148
+        proxy.isClaudeCodeLinked = true
+        proxy.isOpenCodeLinked = true
+        proxy.isPiLinked = true
+        proxy.codexAuth = CodexAuthData(
+            accessToken: "demo-codex-token",
+            refreshToken: "demo-codex-rt",
+            expiresAt: Int64(now.timeIntervalSince1970) + 86400,
+            accountId: "acct_demo",
+            email: "alex.dev@gmail.com"
+        )
+        proxy.syncAccounts(accounts.accounts)
+        proxy.recentLogs = [
+            ProxyRequestLog(
+                timestamp: now.addingTimeInterval(-8),
+                method: "POST",
+                path: "/v1/messages",
+                requestedModel: "gpt-6.2-sol",
+                resolvedModel: "gpt-6.2-sol",
+                routeLabel: "Native Codex (ChatGPT)",
+                statusCode: 200,
+                durationMs: 1420
+            ),
+            ProxyRequestLog(
+                timestamp: now.addingTimeInterval(-26),
+                method: "POST",
+                path: "/v1/messages",
+                requestedModel: "gemini-4-neon-high",
+                resolvedModel: "gemini-4-neon-high",
+                routeLabel: "Antigravity Pool · studio.ultra@gmail.com",
+                statusCode: 200,
+                durationMs: 1185
+            ),
+            ProxyRequestLog(
+                timestamp: now.addingTimeInterval(-49),
+                method: "POST",
+                path: "/v1/chat/completions",
+                requestedModel: "deepseek-v4-pro",
+                resolvedModel: "deepseek-v4-pro",
+                routeLabel: "DeepSeek",
+                statusCode: 200,
+                durationMs: 1840
+            ),
+            ProxyRequestLog(
+                timestamp: now.addingTimeInterval(-82),
+                method: "POST",
+                path: "/v1/messages",
+                requestedModel: "claude-opus-5-5-high",
+                resolvedModel: "claude-opus-5-5-high",
+                routeLabel: "Antigravity Pool · alex.dev@gmail.com",
+                statusCode: 200,
+                durationMs: 1650
+            )
+        ]
+
+        return (patcher, accounts, proxy)
+    }
+}

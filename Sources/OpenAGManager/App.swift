@@ -46,11 +46,17 @@ final class AppCoordinator: ObservableObject {
 }
 
 @main
-struct OpenAGPatcherApp: App {
+struct OpenAGManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
     @StateObject private var coordinator = AppCoordinator()
 
     init() {
+        if let idx = CommandLine.arguments.firstIndex(of: "--render-screenshots"),
+           idx + 1 < CommandLine.arguments.count {
+            let outDir = CommandLine.arguments[idx + 1]
+            DemoScreenshotRenderer.renderAll(to: outDir)
+            exit(0)
+        }
         if CommandLine.arguments.contains("--probe") {
             Self.runHeadlessProbe()
             exit(0)
@@ -67,7 +73,7 @@ struct OpenAGPatcherApp: App {
     }
 
     var body: some Scene {
-        Window("Open AG Patcher", id: "main") {
+        Window("Open AGManager", id: "main") {
             ContentView(
                 patcher: coordinator.patcher,
                 accounts: coordinator.accounts,

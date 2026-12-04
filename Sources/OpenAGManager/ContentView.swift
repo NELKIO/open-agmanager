@@ -22,8 +22,22 @@ struct ContentView: View {
     @ObservedObject var patcher: PatcherEngine
     @ObservedObject var accounts: AccountsEngine
     @ObservedObject var proxy: ProxyEngine
-    @State private var selectedTab: AppTab = .accounts
-    @State private var showLog = false
+    @State private var selectedTab: AppTab
+    @State private var showLog: Bool
+
+    init(
+        patcher: PatcherEngine,
+        accounts: AccountsEngine,
+        proxy: ProxyEngine,
+        initialTab: AppTab = .accounts,
+        showLog: Bool = false
+    ) {
+        self.patcher = patcher
+        self.accounts = accounts
+        self.proxy = proxy
+        _selectedTab = State(initialValue: initialTab)
+        _showLog = State(initialValue: showLog)
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -70,7 +84,7 @@ struct ContentView: View {
 
             VStack(alignment: .leading, spacing: 1) {
                 HStack(spacing: 6) {
-                    Text("Open AG Patcher")
+                    Text("Open AGManager")
                         .font(.system(size: 15, weight: .semibold))
                     Text("v2.2")
                         .font(.system(size: 10.5, weight: .medium, design: .monospaced))

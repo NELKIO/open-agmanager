@@ -2,12 +2,12 @@
 import PackageDescription
 
 let package = Package(
-    name: "OpenAGPatcher",
+    name: "OpenAGManager",
     platforms: [
         .macOS(.v13)
     ],
     products: [
-        .executable(name: "OpenAGPatcher", targets: ["OpenAGPatcher"]),
+        .executable(name: "OpenAGManager", targets: ["OpenAGManager"]),
         .library(name: "OpenAGCore", targets: ["OpenAGCore"]),
         .executable(name: "OpenAGSelfTest", targets: ["OpenAGSelfTest"])
     ],
@@ -17,9 +17,9 @@ let package = Package(
             path: "Sources/OpenAGCore"
         ),
         .executableTarget(
-            name: "OpenAGPatcher",
+            name: "OpenAGManager",
             dependencies: ["OpenAGCore"],
-            path: "Sources/OpenAGPatcher"
+            path: "Sources/OpenAGManager"
         ),
         .executableTarget(
             name: "OpenAGSelfTest",

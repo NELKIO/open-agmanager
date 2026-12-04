@@ -18,9 +18,11 @@ final class PatcherEngine: ObservableObject {
 
     private let defaultsPrefix = "customPath."
 
-    init() {
-        log(.info, "Open AG Patcher v2.0 (Native Swift) ready.")
-        Task { await rescanAll() }
+    init(autoScan: Bool = true) {
+        log(.info, "Open AGManager v2.2 (Native Swift) ready.")
+        if autoScan {
+            Task { await rescanAll() }
+        }
     }
 
     func customPath(for kind: TargetKind) -> String? {
@@ -226,7 +228,7 @@ final class PatcherEngine: ObservableObject {
                 let hashBefore = SystemOps.sha256Short(data)
                 let matches = Gates.cliGates.compactMap { $0.evaluate(in: data) }
                 if matches.isEmpty {
-                    return .failure(NSError(domain: "OpenAGPatcher", code: 1, userInfo: [
+                    return .failure(NSError(domain: "OpenAGManager", code: 1, userInfo: [
                         NSLocalizedDescriptionKey: "No matching gate signature found in agy binary"
                     ]))
                 }
@@ -249,7 +251,7 @@ final class PatcherEngine: ObservableObject {
                 try SystemOps.atomicReplace(path: path, data: data)
                 let signRes = SystemOps.resignBinary(path)
                 if signRes.exitCode != 0 {
-                    return .failure(NSError(domain: "OpenAGPatcher", code: Int(signRes.exitCode), userInfo: [
+                    return .failure(NSError(domain: "OpenAGManager", code: Int(signRes.exitCode), userInfo: [
                         NSLocalizedDescriptionKey: "codesign failed: \(signRes.stderr)"
                     ]))
                 }
@@ -266,7 +268,7 @@ final class PatcherEngine: ObservableObject {
                 var data = try Data(contentsOf: URL(fileURLWithPath: path))
                 let hashBefore = SystemOps.sha256Short(data)
                 guard let match = Gates.managerGates.lazy.compactMap({ $0.evaluate(in: data) }).first else {
-                    return .failure(NSError(domain: "OpenAGPatcher", code: 1, userInfo: [
+                    return .failure(NSError(domain: "OpenAGManager", code: 1, userInfo: [
                         NSLocalizedDescriptionKey: "No matching gate signature found in manager binary"
                     ]))
                 }
@@ -283,7 +285,7 @@ final class PatcherEngine: ObservableObject {
                 try SystemOps.atomicReplace(path: path, data: data)
                 let signRes = SystemOps.resignBinary(path)
                 if signRes.exitCode != 0 {
-                    return .failure(NSError(domain: "OpenAGPatcher", code: Int(signRes.exitCode), userInfo: [
+                    return .failure(NSError(domain: "OpenAGManager", code: Int(signRes.exitCode), userInfo: [
                         NSLocalizedDescriptionKey: "codesign failed: \(signRes.stderr)"
                     ]))
                 }
@@ -306,7 +308,7 @@ final class PatcherEngine: ObservableObject {
                 let range = NSRange(content.startIndex..., in: content)
                 let count = regex.numberOfMatches(in: content, range: range)
                 guard count > 0 else {
-                    return .failure(NSError(domain: "OpenAGPatcher", code: 1, userInfo: [
+                    return .failure(NSError(domain: "OpenAGManager", code: 1, userInfo: [
                         NSLocalizedDescriptionKey: "isGoogleInternal pattern not found in main.js"
                     ]))
                 }
