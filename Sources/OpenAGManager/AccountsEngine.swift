@@ -18,8 +18,9 @@ final class AccountsEngine: ObservableObject {
     private let autoRefreshEnabled: Bool
     private let logSink: (LogLevel, String) -> Void
     private var activeOAuthServer: OAuthLoopbackServer?
-    private var autoRefreshTask: Task<Void, Never>?
-    private var notificationTokens: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var autoRefreshTask: Task<Void, Never>?
+    private nonisolated(unsafe) var defaultCenterTokens: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var workspaceCenterTokens: [NSObjectProtocol] = []
     private var lastRefreshCompletedAt: Date?
     var onAccountsChanged: (([ManagedAccount]) -> Void)?
 
@@ -39,6 +40,16 @@ final class AccountsEngine: ObservableObject {
         if autoLoad {
             loadInitial()
             startAutoRefresh()
+        }
+    }
+
+    deinit {
+        autoRefreshTask?.cancel()
+        for token in defaultCenterTokens {
+            NotificationCenter.default.removeObserver(token)
+        }
+        for token in workspaceCenterTokens {
+            NSWorkspace.shared.notificationCenter.removeObserver(token)
         }
     }
 
@@ -74,7 +85,7 @@ final class AccountsEngine: ObservableObject {
                 )
             }
         }
-        notificationTokens.append(activeToken)
+        defaultCenterTokens.append(activeToken)
 
         // 3. Refresh after macOS wakes from sleep
         let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
@@ -86,7 +97,7 @@ final class AccountsEngine: ObservableObject {
                 await self?.refreshAllQuotasIfStale(minInterval: 20, reason: "wake")
             }
         }
-        notificationTokens.append(wakeToken)
+        workspaceCenterTokens.append(wakeToken)
     }
 
     func refreshAllQuotasIfStale(minInterval: TimeInterval = AccountsEngine.focusRefreshMinIntervalSeconds, reason: String = "auto") async {
@@ -106,7 +117,7 @@ final class AccountsEngine: ObservableObject {
     }
 
     func persistUpdatedToken(_ updated: ManagedAccount) {
-        if let db = try? store.upsert(updated) {
+        if let db = try? store.updateToken(accountId: updated.id, email: updated.email, token: updated.token) {
             setSortedAccounts(db.accounts)
         }
     }
@@ -201,10 +212,10 @@ final class AccountsEngine: ObservableObject {
 
         for acc in results {
             refreshingIds.remove(acc.id)
-            _ = try? store.upsert(acc)
         }
+        let savedDB = (try? store.upsertMany(results)) ?? store.load()
         lastRefreshCompletedAt = Date()
-        setSortedAccounts(store.load().accounts)
+        setSortedAccounts(savedDB.accounts)
         refreshActiveCLIDetection()
         let okCount = results.filter { $0.lastError == nil }.count
         logSink(.success, "Quota refresh complete: \(okCount)/\(results.count) OK")

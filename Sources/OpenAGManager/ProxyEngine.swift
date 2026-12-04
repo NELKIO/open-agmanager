@@ -14,6 +14,7 @@ final class ProxyEngine: ObservableObject {
     @Published var isPiLinked: Bool = false
     @Published var codexAuth: CodexAuthData? = nil
     @Published var lastBannerMessage: String? = nil
+    @Published var fetchingProviderIds: Set<String> = []
 
     private let store: ProxyConfigStore
     private let codexStore: CodexAuthStore
@@ -171,6 +172,28 @@ final class ProxyEngine: ObservableObject {
         config.providers.append(provider)
         persistConfig()
         logSink(.success, "Added custom provider '\(provider.name)' (\(provider.protocolKind.displayName))")
+    }
+
+    func fetchModels(forProviderId id: String) async {
+        guard let provider = config.providers.first(where: { $0.id == id }) else { return }
+        guard !fetchingProviderIds.contains(id) else { return }
+        fetchingProviderIds.insert(id)
+        defer { fetchingProviderIds.remove(id) }
+
+        do {
+            let discovered = try await provider.fetchAvailableModels()
+            guard let idx = config.providers.firstIndex(where: { $0.id == id }) else { return }
+            config.providers[idx].models = discovered
+            if config.providers[idx].defaultModel.isEmpty, let first = discovered.first {
+                config.providers[idx].defaultModel = first
+            }
+            persistConfig()
+            flashBanner("Loaded \(discovered.count) model(s) from \(provider.name)")
+            logSink(.success, "Fetched \(discovered.count) model(s) from \(provider.name) (/v1/models)")
+        } catch {
+            flashBanner("Failed to fetch models from \(provider.name)")
+            logSink(.warning, "Fetch /v1/models failed for \(provider.name): \(error.localizedDescription)")
+        }
     }
 
     func toggleProvider(id: String) {

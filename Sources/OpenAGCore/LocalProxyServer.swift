@@ -1,23 +1,199 @@
 import Foundation
-import Darwin
+import Network
 
 public enum LocalProxyError: LocalizedError, Sendable {
-    case bindFailed(port: Int, errno: Int32)
+    case bindFailed(port: Int, reason: String)
     case alreadyRunning
 
     public var errorDescription: String? {
         switch self {
-        case .bindFailed(let port, let code):
-            return "Failed to bind 127.0.0.1:\(port) (errno \(code): \(String(cString: strerror(code))))"
+        case .bindFailed(let port, let reason):
+            return "Failed to bind 127.0.0.1:\(port) (\(reason))"
         case .alreadyRunning:
             return "Proxy server is already running"
         }
     }
 }
 
+// MARK: - Non-blocking Client Connection (Network.framework)
+
+private final class AsyncClientConnection: @unchecked Sendable {
+    private let connection: NWConnection
+    private let queue: DispatchQueue
+    private let stateLock = NSLock()
+    private var _isClosed = false
+
+    init(connection: NWConnection, queue: DispatchQueue) {
+        self.connection = connection
+        self.queue = queue
+        self.connection.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .failed, .cancelled:
+                self?.markClosed()
+            default:
+                break
+            }
+        }
+        self.connection.start(queue: queue)
+    }
+
+    var isClosed: Bool {
+        stateLock.lock()
+        defer { stateLock.unlock() }
+        return _isClosed
+    }
+
+    private func markClosed() {
+        stateLock.lock()
+        _isClosed = true
+        stateLock.unlock()
+    }
+
+    func readChunk(maxLength: Int = 65536) async -> Data? {
+        if isClosed { return nil }
+        return await withCheckedContinuation { cont in
+            connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { [weak self] content, _, isComplete, error in
+                if let error {
+                    _ = error
+                    self?.markClosed()
+                    cont.resume(returning: nil)
+                    return
+                }
+                if let data = content, !data.isEmpty {
+                    cont.resume(returning: data)
+                    return
+                }
+                if isComplete {
+                    self?.markClosed()
+                }
+                cont.resume(returning: nil)
+            }
+        }
+    }
+
+    @discardableResult
+    func sendAll(_ data: Data) async -> Bool {
+        guard !data.isEmpty else { return !isClosed }
+        if isClosed { return false }
+        return await withCheckedContinuation { cont in
+            connection.send(content: data, completion: .contentProcessed { [weak self] error in
+                if error != nil {
+                    self?.markClosed()
+                    cont.resume(returning: false)
+                } else {
+                    cont.resume(returning: true)
+                }
+            })
+        }
+    }
+
+    func finishAndClose() async {
+        if isClosed {
+            connection.cancel()
+            return
+        }
+        markClosed()
+        await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
+            connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                cont.resume()
+            })
+        }
+        connection.cancel()
+    }
+
+    func close() {
+        markClosed()
+        connection.cancel()
+    }
+}
+
+// MARK: - Buffered Upstream Chunk Stream (with immediate task.cancel() on termination)
+
+private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
+    private let lock = NSLock()
+    private var responseContinuation: CheckedContinuation<(Int, AsyncThrowingStream<Data, Error>), Error>?
+    private var chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation?
+    private var hasResponded = false
+    private weak var task: URLSessionDataTask?
+
+    func attach(
+        task: URLSessionDataTask,
+        responseContinuation: CheckedContinuation<(Int, AsyncThrowingStream<Data, Error>), Error>
+    ) {
+        lock.lock()
+        self.task = task
+        self.responseContinuation = responseContinuation
+        lock.unlock()
+    }
+
+    func urlSession(
+        _ session: URLSession,
+        dataTask: URLSessionDataTask,
+        didReceive response: URLResponse,
+        completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
+    ) {
+        let status = (response as? HTTPURLResponse)?.statusCode ?? 502
+        var streamCont: AsyncThrowingStream<Data, Error>.Continuation?
+        let stream = AsyncThrowingStream<Data, Error> { cont in
+            streamCont = cont
+            cont.onTermination = { [weak dataTask] _ in
+                dataTask?.cancel()
+            }
+        }
+
+        lock.lock()
+        self.chunkContinuation = streamCont
+        let respCont = self.responseContinuation
+        self.responseContinuation = nil
+        self.hasResponded = true
+        lock.unlock()
+
+        respCont?.resume(returning: (status, stream))
+        completionHandler(.allow)
+    }
+
+    func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        lock.lock()
+        let cont = chunkContinuation
+        lock.unlock()
+        if !data.isEmpty {
+            cont?.yield(data)
+        }
+    }
+
+    func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
+        lock.lock()
+        let respCont = responseContinuation
+        responseContinuation = nil
+        let chunkCont = chunkContinuation
+        chunkContinuation = nil
+        let alreadyResponded = hasResponded
+        hasResponded = true
+        lock.unlock()
+
+        if !alreadyResponded {
+            let err = error ?? URLError(.badServerResponse)
+            respCont?.resume(throwing: err)
+        } else if let error {
+            let nsErr = error as NSError
+            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
+                chunkCont?.finish()
+            } else {
+                chunkCont?.finish(throwing: error)
+            }
+        } else {
+            chunkCont?.finish()
+        }
+        session.finishTasksAndInvalidate()
+    }
+}
+
+// MARK: - Local Proxy Server
+
 public final class LocalProxyServer: @unchecked Sendable {
     private let lock = NSLock()
-    private var listenFD: Int32 = -1
+    private let ioQueue = DispatchQueue(label: "com.nelkio.openagmanager.proxy.io", qos: .userInitiated, attributes: .concurrent)
+    private var listener: NWListener?
     private var running: Bool = false
     private var currentConfig: ProxyConfig
     private var currentAccounts: [ManagedAccount]
@@ -95,103 +271,269 @@ public final class LocalProxyServer: @unchecked Sendable {
         let targetPort = overridePort ?? currentConfig.port
         lock.unlock()
 
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            throw LocalProxyError.bindFailed(port: targetPort, errno: errno)
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        let nwPort: NWEndpoint.Port
+        if targetPort == 0 {
+            nwPort = .any
+        } else if let p = NWEndpoint.Port(rawValue: UInt16(clamping: targetPort)) {
+            nwPort = p
+        } else {
+            throw LocalProxyError.bindFailed(port: targetPort, reason: "Invalid port")
+        }
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
+
+        let newListener: NWListener
+        do {
+            newListener = try NWListener(using: params)
+        } catch {
+            throw LocalProxyError.bindFailed(port: targetPort, reason: error.localizedDescription)
         }
 
-        var reuse: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
-        var noSigPipe: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
+        final class StartResultBox: @unchecked Sendable {
+            let lock = NSLock()
+            var resolved = false
+            var boundPort: UInt16 = 0
+            var errorMessage: String? = nil
+        }
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = UInt16(targetPort).bigEndian
-        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let startSem = DispatchSemaphore(value: 0)
+        let box = StartResultBox()
 
-        let bindRes = withUnsafePointer(to: &addr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                Darwin.bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+        newListener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                let actualPort = newListener.port?.rawValue ?? 0
+                box.lock.lock()
+                if !box.resolved {
+                    box.resolved = true
+                    box.boundPort = actualPort
+                    box.lock.unlock()
+                    startSem.signal()
+                } else {
+                    box.lock.unlock()
+                }
+            case .failed(let err):
+                box.lock.lock()
+                if !box.resolved {
+                    box.resolved = true
+                    box.errorMessage = err.localizedDescription
+                    box.lock.unlock()
+                    startSem.signal()
+                } else {
+                    box.lock.unlock()
+                }
+                self?.handleListenerFailed()
+            case .cancelled:
+                box.lock.lock()
+                if !box.resolved {
+                    box.resolved = true
+                    box.errorMessage = "Listener cancelled"
+                    box.lock.unlock()
+                    startSem.signal()
+                } else {
+                    box.lock.unlock()
+                }
+            default:
+                break
             }
         }
-        if bindRes != 0 {
-            let err = errno
-            Darwin.close(fd)
-            throw LocalProxyError.bindFailed(port: targetPort, errno: err)
-        }
 
-        if Darwin.listen(fd, 64) != 0 {
-            let err = errno
-            Darwin.close(fd)
-            throw LocalProxyError.bindFailed(port: targetPort, errno: err)
-        }
-
-        var boundAddr = sockaddr_in()
-        var boundLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-        _ = withUnsafeMutablePointer(to: &boundAddr) { ptr in
-            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                getsockname(fd, sa, &boundLen)
+        newListener.newConnectionHandler = { [weak self] nwConn in
+            guard let self else {
+                nwConn.cancel()
+                return
+            }
+            let client = AsyncClientConnection(connection: nwConn, queue: self.ioQueue)
+            Task(priority: .userInitiated) { [weak self] in
+                guard let self else {
+                    client.close()
+                    return
+                }
+                await self.handleConnection(client)
             }
         }
-        let actualPort = UInt16(bigEndian: boundAddr.sin_port)
+
+        newListener.start(queue: ioQueue)
+
+        if startSem.wait(timeout: .now() + 5) == .timedOut {
+            newListener.cancel()
+            throw LocalProxyError.bindFailed(port: targetPort, reason: "Timed out waiting for listener")
+        }
+
+        box.lock.lock()
+        let errMsg = box.errorMessage
+        let actualPort = box.boundPort
+        box.lock.unlock()
+
+        if let errMsg {
+            newListener.cancel()
+            throw LocalProxyError.bindFailed(port: targetPort, reason: errMsg)
+        }
 
         lock.lock()
-        self.listenFD = fd
+        self.listener = newListener
         self.boundPort = actualPort
         self.running = true
         lock.unlock()
+    }
 
-        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
-            self?.acceptLoop(listenFD: fd)
-        }
+    private func handleListenerFailed() {
+        lock.lock()
+        running = false
+        boundPort = 0
+        listener = nil
+        lock.unlock()
     }
 
     public func stop() {
         lock.lock()
-        let fd = listenFD
-        listenFD = -1
+        let activeListener = listener
+        listener = nil
         running = false
         boundPort = 0
         lock.unlock()
 
-        if fd >= 0 {
-            Darwin.shutdown(fd, SHUT_RDWR)
-            Darwin.close(fd)
-        }
+        activeListener?.cancel()
     }
 
     deinit {
         stop()
     }
 
-    private func acceptLoop(listenFD: Int32) {
-        while isRunning {
-            var clientAddr = sockaddr_in()
-            var clientLen = socklen_t(MemoryLayout<sockaddr_in>.size)
-            let clientFD = withUnsafeMutablePointer(to: &clientAddr) { ptr in
-                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
-                    Darwin.accept(listenFD, sa, &clientLen)
+    // MARK: - Upstream Buffered Streaming Helper
+
+    private static func openUpstreamStream(for request: URLRequest) async throws -> (Int, AsyncThrowingStream<Data, Error>) {
+        let cfg = URLSessionConfiguration.ephemeral
+        cfg.timeoutIntervalForRequest = 120
+        cfg.timeoutIntervalForResource = 300
+        let delegate = UpstreamStreamDelegate()
+        let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
+        let task = session.dataTask(with: request)
+
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                delegate.attach(task: task, responseContinuation: cont)
+                task.resume()
+            }
+        } onCancel: {
+            task.cancel()
+            session.invalidateAndCancel()
+        }
+    }
+
+    /// Reads buffered upstream chunks, splits SSE lines cleanly across chunk boundaries,
+    /// and invokes `onPayload` for every `data:` JSON payload (ignoring empty lines and `[DONE]`).
+    /// Returns `false` if aborted early because the downstream client disconnected.
+    @discardableResult
+    private static func streamSSEPayloads(
+        from stream: AsyncThrowingStream<Data, Error>,
+        client: AsyncClientConnection,
+        onPayload: (Data) async -> Bool
+    ) async throws -> Bool {
+        var lineBuffer = Data()
+        let maxLineBytes = 16 * 1024 * 1024 // 16 MB safety cap per SSE line
+
+        for try await chunk in stream {
+            if client.isClosed || Task.isCancelled {
+                return false
+            }
+            lineBuffer.append(chunk)
+            if lineBuffer.count > maxLineBytes {
+                return false
+            }
+            while let nlIdx = lineBuffer.firstIndex(of: 0x0A) {
+                let rawLine = lineBuffer[..<nlIdx]
+                lineBuffer.removeSubrange(...nlIdx)
+                let line = String(data: rawLine, encoding: .utf8)?
+                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                if line.hasPrefix("data:") {
+                    let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                    if !jsonStr.isEmpty && jsonStr != "[DONE]",
+                       let payload = jsonStr.data(using: .utf8) {
+                        let keepGoing = await onPayload(payload)
+                        if !keepGoing || client.isClosed {
+                            return false
+                        }
+                    }
                 }
             }
-            if clientFD < 0 {
-                if !isRunning { break }
-                if errno == EINTR { continue }
-                usleep(10_000)
-                continue
+        }
+
+        // Flush any trailing line without terminating newline
+        if !lineBuffer.isEmpty && !client.isClosed {
+            let line = String(data: lineBuffer, encoding: .utf8)?
+                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            if line.hasPrefix("data:") {
+                let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                if !jsonStr.isEmpty && jsonStr != "[DONE]",
+                   let payload = jsonStr.data(using: .utf8) {
+                    let keepGoing = await onPayload(payload)
+                    if !keepGoing { return false }
+                }
             }
+        }
+        return !client.isClosed
+    }
 
-            var noSigPipe: Int32 = 1
-            setsockopt(clientFD, SOL_SOCKET, SO_NOSIGPIPE, &noSigPipe, socklen_t(MemoryLayout<Int32>.size))
-            var tv = timeval(tv_sec: 120, tv_usec: 0)
-            setsockopt(clientFD, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
-            setsockopt(clientFD, SOL_SOCKET, SO_SNDTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+    private static func collectErrorBody(from stream: AsyncThrowingStream<Data, Error>, limit: Int = 8192) async -> Data {
+        var out = Data()
+        do {
+            for try await chunk in stream {
+                out.append(chunk)
+                if out.count >= limit { break }
+            }
+        } catch {
+            // ignore error while draining error body
+        }
+        return out
+    }
 
-            Task.detached(priority: .userInitiated) { [weak self] in
-                defer { Darwin.close(clientFD) }
-                guard let self else { return }
-                await self.handleConnection(fd: clientFD)
+    // MARK: - Usage Telemetry Extraction
+
+    private struct UsageTracker {
+        var inputTokens: Int?
+        var outputTokens: Int?
+        var firstTokenAt: CFAbsoluteTime?
+
+        mutating func markFirstTokenIfNeeded() {
+            if firstTokenAt == nil {
+                firstTokenAt = CFAbsoluteTimeGetCurrent()
+            }
+        }
+
+        func ttftMs(from startTime: CFAbsoluteTime) -> Int? {
+            guard let first = firstTokenAt else { return nil }
+            return max(0, Int((first - startTime) * 1000))
+        }
+
+        mutating func absorbJSON(_ data: Data) {
+            guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
+            absorbDict(obj)
+        }
+
+        mutating func absorbDict(_ obj: [String: Any]) {
+            // Antigravity: response.usageMetadata.{promptTokenCount, candidatesTokenCount}
+            if let resp = obj["response"] as? [String: Any] {
+                if let um = resp["usageMetadata"] as? [String: Any] {
+                    if let p = (um["promptTokenCount"] as? NSNumber)?.intValue { inputTokens = p }
+                    if let c = (um["candidatesTokenCount"] as? NSNumber)?.intValue { outputTokens = c }
+                }
+                // Codex Responses: response.usage.{input_tokens, output_tokens}
+                if let u = resp["usage"] as? [String: Any] {
+                    if let i = (u["input_tokens"] as? NSNumber)?.intValue { inputTokens = i }
+                    if let o = (u["output_tokens"] as? NSNumber)?.intValue { outputTokens = o }
+                }
+            }
+            // Anthropic message_start: message.usage.{input_tokens, output_tokens}
+            if let msg = obj["message"] as? [String: Any], let u = msg["usage"] as? [String: Any] {
+                if let i = (u["input_tokens"] as? NSNumber)?.intValue { inputTokens = i }
+                if let o = (u["output_tokens"] as? NSNumber)?.intValue, o > 0 { outputTokens = o }
+            }
+            // Direct usage (OpenAI or Anthropic non-stream / message_delta)
+            if let u = obj["usage"] as? [String: Any] {
+                if let i = ((u["input_tokens"] ?? u["prompt_tokens"]) as? NSNumber)?.intValue { inputTokens = i }
+                if let o = ((u["output_tokens"] ?? u["completion_tokens"]) as? NSNumber)?.intValue { outputTokens = o }
             }
         }
     }
@@ -205,10 +547,13 @@ public final class LocalProxyServer: @unchecked Sendable {
         let body: Data
     }
 
-    private func handleConnection(fd: Int32) async {
+    private func handleConnection(_ client: AsyncClientConnection) async {
         let startTime = CFAbsoluteTimeGetCurrent()
-        guard let req = readHTTPRequest(fd: fd) else {
-            writeJSONResponse(fd: fd, status: 400, body: Data("{\"error\":\"Malformed HTTP request\"}".utf8))
+        guard let req = await readHTTPRequest(from: client) else {
+            if !client.isClosed {
+                await writeJSONResponse(to: client, status: 400, body: Data("{\"error\":\"Malformed or incomplete HTTP request\"}".utf8))
+            }
+            await client.finishAndClose()
             return
         }
 
@@ -216,8 +561,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         let (config, accounts) = snapshotState()
 
         if req.method == "OPTIONS" {
-            writeRawResponse(
-                fd: fd,
+            await writeRawResponse(
+                to: client,
                 status: 204,
                 statusText: "No Content",
                 headers: [
@@ -227,6 +572,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 ],
                 body: Data()
             )
+            await client.finishAndClose()
             return
         }
 
@@ -240,7 +586,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                 "healthy_accounts": healthyCount
             ]
             let data = (try? JSONSerialization.data(withJSONObject: respObj)) ?? Data("{\"status\":\"ok\"}".utf8)
-            writeJSONResponse(fd: fd, status: 200, body: data)
+            await writeJSONResponse(to: client, status: 200, body: data)
+            await client.finishAndClose()
             return
         }
 
@@ -248,7 +595,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         if config.requireAuth && !config.apiKey.isEmpty {
             let provided = extractAPIKey(from: req.headers)
             if provided != config.apiKey {
-                writeErrorJSON(fd: fd, status: 401, message: "Invalid API key", isAnthropic: cleanPath.contains("messages"))
+                await writeErrorJSON(to: client, status: 401, message: "Invalid API key", isAnthropic: cleanPath.contains("messages"))
+                await client.finishAndClose()
                 return
             }
         }
@@ -256,7 +604,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         // GET /v1/models and GET /v1/models/:id
         if req.method == "GET" && (cleanPath == "/v1/models" || cleanPath == "/models") {
             let data = ProxyTranslators.buildModelsListResponse(accounts: accounts, config: config)
-            writeJSONResponse(fd: fd, status: 200, body: data)
+            await writeJSONResponse(to: client, status: 200, body: data)
+            await client.finishAndClose()
             return
         }
         if req.method == "GET" && (cleanPath.hasPrefix("/v1/models/") || cleanPath.hasPrefix("/models/")) {
@@ -272,17 +621,20 @@ public final class LocalProxyServer: @unchecked Sendable {
                     "owned_by": found.providerLabel
                 ]
                 let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
-                writeJSONResponse(fd: fd, status: 200, body: data)
+                await writeJSONResponse(to: client, status: 200, body: data)
+                await client.finishAndClose()
                 return
             }
-            writeErrorJSON(fd: fd, status: 404, message: "Model not found: \(modelId)", isAnthropic: false)
+            await writeErrorJSON(to: client, status: 404, message: "Model not found: \(modelId)", isAnthropic: false)
+            await client.finishAndClose()
             return
         }
 
         // POST /v1/messages/count_tokens (Claude Code helper)
         if req.method == "POST" && (cleanPath == "/v1/messages/count_tokens" || cleanPath == "/messages/count_tokens") {
             let est = max(1, req.body.count / 4)
-            writeJSONResponse(fd: fd, status: 200, body: Data("{\"input_tokens\":\(est)}".utf8))
+            await writeJSONResponse(to: client, status: 200, body: Data("{\"input_tokens\":\(est)}".utf8))
+            await client.finishAndClose()
             return
         }
 
@@ -290,12 +642,14 @@ public final class LocalProxyServer: @unchecked Sendable {
         let isOpenAI = (cleanPath == "/v1/chat/completions" || cleanPath == "/chat/completions")
 
         guard req.method == "POST" && (isAnthropic || isOpenAI) else {
-            writeErrorJSON(fd: fd, status: 404, message: "Unsupported route: \(req.method) \(cleanPath)", isAnthropic: isAnthropic)
+            await writeErrorJSON(to: client, status: 404, message: "Unsupported route: \(req.method) \(cleanPath)", isAnthropic: isAnthropic)
+            await client.finishAndClose()
             return
         }
 
         guard let bodyObj = (try? JSONSerialization.jsonObject(with: req.body)) as? [String: Any] else {
-            writeErrorJSON(fd: fd, status: 400, message: "Invalid JSON body", isAnthropic: isAnthropic)
+            await writeErrorJSON(to: client, status: 400, message: "Invalid JSON body", isAnthropic: isAnthropic)
+            await client.finishAndClose()
             return
         }
 
@@ -305,7 +659,8 @@ public final class LocalProxyServer: @unchecked Sendable {
 
         if route.targetId == ProxyConfig.antigravityTargetId {
             guard config.antigravityEnabled else {
-                writeErrorJSON(fd: fd, status: 503, message: "Antigravity Account Pool is disabled", isAnthropic: isAnthropic)
+                await writeErrorJSON(to: client, status: 503, message: "Antigravity Account Pool is disabled", isAnthropic: isAnthropic)
+                await client.finishAndClose()
                 return
             }
             let resolvedModel = ProxyTranslators.resolveAntigravityModel(
@@ -313,7 +668,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 defaultModel: config.defaultAntigravityModel
             )
             await handleAntigravityRequest(
-                fd: fd,
+                client: client,
                 bodyObj: bodyObj,
                 requestedModel: requestedModel.isEmpty ? resolvedModel : requestedModel,
                 resolvedModel: resolvedModel,
@@ -325,7 +680,8 @@ public final class LocalProxyServer: @unchecked Sendable {
             )
         } else if route.targetId == ProxyConfig.codexTargetId {
             guard config.codexEnabled else {
-                writeErrorJSON(fd: fd, status: 503, message: "Native Codex backend is disabled", isAnthropic: isAnthropic)
+                await writeErrorJSON(to: client, status: 503, message: "Native Codex backend is disabled", isAnthropic: isAnthropic)
+                await client.finishAndClose()
                 return
             }
             let resolvedModel = CodexTranslators.resolveCodexModel(
@@ -333,7 +689,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 defaultModel: config.defaultCodexModel
             )
             await handleCodexRequest(
-                fd: fd,
+                client: client,
                 bodyObj: bodyObj,
                 requestedModel: requestedModel.isEmpty ? resolvedModel : requestedModel,
                 resolvedModel: resolvedModel,
@@ -344,7 +700,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             )
         } else if let provider = config.provider(for: route.targetId) {
             await handleCustomProviderRequest(
-                fd: fd,
+                client: client,
                 provider: provider,
                 originalBodyObj: bodyObj,
                 originalHeaders: req.headers,
@@ -356,14 +712,16 @@ public final class LocalProxyServer: @unchecked Sendable {
                 startTime: startTime
             )
         } else {
-            writeErrorJSON(fd: fd, status: 503, message: "No enabled upstream provider available", isAnthropic: isAnthropic)
+            await writeErrorJSON(to: client, status: 503, message: "No enabled upstream provider available", isAnthropic: isAnthropic)
         }
+
+        await client.finishAndClose()
     }
 
     // MARK: - Antigravity Pool Execution (with automatic failover)
 
     private func handleAntigravityRequest(
-        fd: Int32,
+        client: AsyncClientConnection,
         bodyObj: [String: Any],
         requestedModel: String,
         resolvedModel: String,
@@ -376,7 +734,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         let ranked = AccountRotation.rankedHealthyAccounts(accounts, modelHint: resolvedModel)
         guard !ranked.isEmpty else {
             let msg = "No healthy Antigravity accounts available"
-            writeErrorJSON(fd: fd, status: 503, message: msg, isAnthropic: isAnthropic)
+            await writeErrorJSON(to: client, status: 503, message: msg, isAnthropic: isAnthropic)
             emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: "Antigravity Pool", status: 503, startTime: startTime, error: msg)
             return
         }
@@ -385,6 +743,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         var lastErrorMsg = "All Antigravity accounts failed"
 
         for candidate in ranked {
+            if client.isClosed { return }
             var account = candidate
             do {
                 if account.token.isExpiredOrExpiringSoon {
@@ -404,7 +763,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 : ProxyTranslators.openAIToAntigravity(body: bodyObj, resolvedModel: resolvedModel, projectId: account.quota?.projectId)
 
             guard let payloadData = try? JSONSerialization.data(withJSONObject: envelope) else {
-                writeErrorJSON(fd: fd, status: 500, message: "Failed to encode upstream payload", isAnthropic: isAnthropic)
+                await writeErrorJSON(to: client, status: 500, message: "Failed to encode upstream payload", isAnthropic: isAnthropic)
                 return
             }
 
@@ -412,6 +771,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             var shouldTryNextAccount = false
 
             for endpoint in endpoints {
+                if client.isClosed { return }
                 var urlReq = URLRequest(url: endpoint)
                 urlReq.httpMethod = "POST"
                 urlReq.setValue("Bearer \(account.token.accessToken)", forHTTPHeaderField: "Authorization")
@@ -421,63 +781,60 @@ public final class LocalProxyServer: @unchecked Sendable {
 
                 do {
                     if isStream {
-                        let (bytes, resp) = try await Self.upstreamSession.bytes(for: urlReq)
-                        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        let (status, stream) = try await Self.openUpstreamStream(for: urlReq)
                         if status == 429 || status == 403 || status == 401 || status >= 500 {
-                            var errBytes = Data()
-                            for try await b in bytes {
-                                errBytes.append(b)
-                                if errBytes.count >= 1024 { break }
-                            }
+                            let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
                             lastStatus = status
                             lastErrorMsg = String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)"
                             shouldTryNextAccount = true
                             break
                         }
                         guard (200..<300).contains(status) else {
-                            var errBytes = Data()
-                            for try await b in bytes { errBytes.append(b) }
+                            let errBytes = await Self.collectErrorBody(from: stream)
                             let errStr = String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)"
-                            writeErrorJSON(fd: fd, status: status, message: errStr, isAnthropic: isAnthropic)
+                            await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
                             emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: status, startTime: startTime, error: String(errStr.prefix(120)))
                             return
                         }
 
-                        // Stream SSE chunks directly to client
-                        writeSSEHeaders(fd: fd)
+                        guard await writeSSEHeaders(to: client) else { return }
                         let anthropicConv = isAnthropic ? ProxyTranslators.AnthropicSSEConverter(requestedModel: requestedModel) : nil
                         let openAIConv = isAnthropic ? nil : ProxyTranslators.OpenAISSEConverter(requestedModel: requestedModel)
+                        var usage = UsageTracker()
 
-                        var lineBuffer = Data()
-                        for try await byte in bytes {
-                            if byte == 0x0A { // '\n'
-                                let line = String(data: lineBuffer, encoding: .utf8)?
-                                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                                lineBuffer.removeAll(keepingCapacity: true)
-                                if line.hasPrefix("data:") {
-                                    let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                                    if !jsonStr.isEmpty && jsonStr != "[DONE]",
-                                       let chunkData = jsonStr.data(using: .utf8) {
-                                        let outEvents = isAnthropic
-                                            ? (anthropicConv?.processAntigravityChunk(chunkData) ?? [])
-                                            : (openAIConv?.processAntigravityChunk(chunkData) ?? [])
-                                        for ev in outEvents {
-                                            writeChunkedData(fd: fd, data: Data(ev.utf8))
-                                        }
-                                    }
+                        let completed = try await Self.streamSSEPayloads(from: stream, client: client) { chunkData in
+                            usage.absorbJSON(chunkData)
+                            let outEvents = isAnthropic
+                                ? (anthropicConv?.processAntigravityChunk(chunkData) ?? [])
+                                : (openAIConv?.processAntigravityChunk(chunkData) ?? [])
+                            for ev in outEvents {
+                                usage.markFirstTokenIfNeeded()
+                                if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
+                                    return false
                                 }
-                            } else {
-                                lineBuffer.append(byte)
                             }
+                            return true
                         }
-                        let finalEvents = isAnthropic
-                            ? (anthropicConv?.finish() ?? [])
-                            : (openAIConv?.finish() ?? [])
-                        for ev in finalEvents {
-                            writeChunkedData(fd: fd, data: Data(ev.utf8))
+                        if completed {
+                            let finalEvents = isAnthropic
+                                ? (anthropicConv?.finish() ?? [])
+                                : (openAIConv?.finish() ?? [])
+                            for ev in finalEvents {
+                                if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
+                            }
+                            await finishChunkedStream(to: client)
                         }
-                        finishChunkedStream(fd: fd)
-                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 200, startTime: startTime)
+                        emitLog(
+                            method: "POST",
+                            path: path,
+                            reqModel: requestedModel,
+                            resModel: resolvedModel,
+                            route: account.email,
+                            status: completed ? 200 : 499,
+                            startTime: startTime,
+                            usage: usage,
+                            error: completed ? nil : "Client disconnected"
+                        )
                         return
                     } else {
                         let (data, resp) = try await Self.upstreamSession.data(for: urlReq)
@@ -490,16 +847,18 @@ public final class LocalProxyServer: @unchecked Sendable {
                         }
                         guard (200..<300).contains(status) else {
                             let errStr = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
-                            writeErrorJSON(fd: fd, status: status, message: errStr, isAnthropic: isAnthropic)
+                            await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
                             emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: status, startTime: startTime, error: String(errStr.prefix(120)))
                             return
                         }
 
+                        var usage = UsageTracker()
+                        usage.absorbJSON(data)
                         let translated = isAnthropic
                             ? ProxyTranslators.antigravityToAnthropicResponse(data, requestedModel: requestedModel)
                             : ProxyTranslators.antigravityToOpenAIResponse(data, requestedModel: requestedModel)
-                        writeJSONResponse(fd: fd, status: 200, body: translated)
-                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 200, startTime: startTime)
+                        await writeJSONResponse(to: client, status: 200, body: translated)
+                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 200, startTime: startTime, usage: usage)
                         return
                     }
                 } catch {
@@ -512,14 +871,14 @@ public final class LocalProxyServer: @unchecked Sendable {
             if !shouldTryNextAccount { break }
         }
 
-        writeErrorJSON(fd: fd, status: lastStatus, message: String(lastErrorMsg.prefix(400)), isAnthropic: isAnthropic)
+        await writeErrorJSON(to: client, status: lastStatus, message: String(lastErrorMsg.prefix(400)), isAnthropic: isAnthropic)
         emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: "Antigravity Pool", status: lastStatus, startTime: startTime, error: String(lastErrorMsg.prefix(120)))
     }
 
     // MARK: - Native Codex (ChatGPT Subscription Responses API)
 
     private func handleCodexRequest(
-        fd: Int32,
+        client: AsyncClientConnection,
         bodyObj: [String: Any],
         requestedModel: String,
         resolvedModel: String,
@@ -532,7 +891,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         do {
             auth = try await codexStore.ensureFreshAuth()
         } catch {
-            writeErrorJSON(fd: fd, status: 401, message: error.localizedDescription, isAnthropic: isAnthropic)
+            await writeErrorJSON(to: client, status: 401, message: error.localizedDescription, isAnthropic: isAnthropic)
             emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: "Native Codex", status: 401, startTime: startTime, error: error.localizedDescription)
             return
         }
@@ -542,11 +901,12 @@ public final class LocalProxyServer: @unchecked Sendable {
             : CodexTranslators.openAIToCodexResponses(bodyObj, resolvedModel: resolvedModel)
 
         guard let payloadData = try? JSONSerialization.data(withJSONObject: payloadObj) else {
-            writeErrorJSON(fd: fd, status: 500, message: "Failed to encode Codex payload", isAnthropic: isAnthropic)
+            await writeErrorJSON(to: client, status: 500, message: "Failed to encode Codex payload", isAnthropic: isAnthropic)
             return
         }
 
         for attempt in 0..<2 {
+            if client.isClosed { return }
             var req = URLRequest(url: CodexAuthStore.responsesEndpoint)
             req.httpMethod = "POST"
             req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
@@ -561,11 +921,10 @@ public final class LocalProxyServer: @unchecked Sendable {
 
             let routeLabel = "Codex (\(auth.email ?? "ChatGPT"))"
             do {
-                let (bytes, resp) = try await Self.upstreamSession.bytes(for: req)
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 502
+                let (status, stream) = try await Self.openUpstreamStream(for: req)
 
                 if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
-                    // Force refresh once on 401 and persist rotated refresh_token
+                    _ = await Self.collectErrorBody(from: stream, limit: 256)
                     if let refreshed = try? await CodexAuthStore.refreshOAuthToken(auth) {
                         try? codexStore.save(refreshed)
                         auth = refreshed
@@ -574,71 +933,78 @@ public final class LocalProxyServer: @unchecked Sendable {
                 }
 
                 guard (200..<300).contains(status) else {
-                    var errData = Data()
-                    for try await b in bytes { errData.append(b) }
+                    let errData = await Self.collectErrorBody(from: stream)
                     let errStr = String(data: errData, encoding: .utf8) ?? "Codex HTTP \(status)"
-                    writeErrorJSON(fd: fd, status: status, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
+                    await writeErrorJSON(to: client, status: status, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
                     emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: routeLabel, status: status, startTime: startTime, error: String(errStr.prefix(120)))
                     return
                 }
 
+                var usage = UsageTracker()
                 if isStream {
-                    writeSSEHeaders(fd: fd)
+                    guard await writeSSEHeaders(to: client) else { return }
                     let aConv = isAnthropic ? CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: requestedModel) : nil
                     let oConv = isAnthropic ? nil : CodexTranslators.CodexToOpenAISSEConverter(requestedModel: requestedModel)
 
-                    var lineBuf = Data()
-                    for try await byte in bytes {
-                        if byte == 0x0A {
-                            let line = String(data: lineBuf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            lineBuf.removeAll(keepingCapacity: true)
-                            if line.hasPrefix("data:") {
-                                let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                                if !jsonStr.isEmpty && jsonStr != "[DONE]", let d = jsonStr.data(using: .utf8) {
-                                    let outEvents = isAnthropic
-                                        ? (aConv?.processEvent(d) ?? [])
-                                        : (oConv?.processEvent(d) ?? [])
-                                    for ev in outEvents {
-                                        writeChunkedData(fd: fd, data: Data(ev.utf8))
-                                    }
-                                }
+                    let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
+                        usage.absorbJSON(d)
+                        let outEvents = isAnthropic
+                            ? (aConv?.processEvent(d) ?? [])
+                            : (oConv?.processEvent(d) ?? [])
+                        for ev in outEvents {
+                            usage.markFirstTokenIfNeeded()
+                            if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
+                                return false
                             }
-                        } else {
-                            lineBuf.append(byte)
                         }
+                        return true
                     }
-                    let finalEvents = isAnthropic ? (aConv?.finish() ?? []) : (oConv?.finish() ?? [])
-                    for ev in finalEvents {
-                        writeChunkedData(fd: fd, data: Data(ev.utf8))
+                    if completed {
+                        let finalEvents = isAnthropic ? (aConv?.finish() ?? []) : (oConv?.finish() ?? [])
+                        for ev in finalEvents {
+                            if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
+                        }
+                        await finishChunkedStream(to: client)
                     }
-                    finishChunkedStream(fd: fd)
+                    emitLog(
+                        method: "POST",
+                        path: path,
+                        reqModel: requestedModel,
+                        resModel: resolvedModel,
+                        route: routeLabel,
+                        status: completed ? 200 : 499,
+                        startTime: startTime,
+                        usage: usage,
+                        error: completed ? nil : "Client disconnected"
+                    )
                 } else {
                     let agg = CodexTranslators.CodexResponseAggregator()
-                    var lineBuf = Data()
-                    for try await byte in bytes {
-                        if byte == 0x0A {
-                            let line = String(data: lineBuf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            lineBuf.removeAll(keepingCapacity: true)
-                            if line.hasPrefix("data:") {
-                                let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                                if !jsonStr.isEmpty && jsonStr != "[DONE]", let d = jsonStr.data(using: .utf8) {
-                                    agg.processEvent(d)
-                                }
-                            }
-                        } else {
-                            lineBuf.append(byte)
-                        }
+                    let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
+                        usage.absorbJSON(d)
+                        agg.processEvent(d)
+                        return !client.isClosed
                     }
-                    let outData = isAnthropic
-                        ? agg.buildAnthropicJSON(requestedModel: requestedModel)
-                        : agg.buildOpenAIJSON(requestedModel: requestedModel)
-                    writeJSONResponse(fd: fd, status: 200, body: outData)
+                    if completed {
+                        let outData = isAnthropic
+                            ? agg.buildAnthropicJSON(requestedModel: requestedModel)
+                            : agg.buildOpenAIJSON(requestedModel: requestedModel)
+                        await writeJSONResponse(to: client, status: 200, body: outData)
+                    }
+                    emitLog(
+                        method: "POST",
+                        path: path,
+                        reqModel: requestedModel,
+                        resModel: resolvedModel,
+                        route: routeLabel,
+                        status: completed ? 200 : 499,
+                        startTime: startTime,
+                        usage: usage,
+                        error: completed ? nil : "Client disconnected"
+                    )
                 }
-
-                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: routeLabel, status: 200, startTime: startTime)
                 return
             } catch {
-                writeErrorJSON(fd: fd, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
+                await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
                 emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: routeLabel, status: 502, startTime: startTime, error: error.localizedDescription)
                 return
             }
@@ -648,7 +1014,7 @@ public final class LocalProxyServer: @unchecked Sendable {
     // MARK: - Custom Provider Forwarding (Same-Protocol Passthrough + Cross-Protocol Translation)
 
     private func handleCustomProviderRequest(
-        fd: Int32,
+        client: AsyncClientConnection,
         provider: CustomAPIProvider,
         originalBodyObj: [String: Any],
         originalHeaders: [String: String],
@@ -671,7 +1037,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             targetURLStr = base.hasSuffix("/v1") ? "\(base)/chat/completions" : "\(base)/v1/chat/completions"
         }
         guard let targetURL = URL(string: targetURLStr) else {
-            writeErrorJSON(fd: fd, status: 500, message: "Invalid provider base URL: \(base)", isAnthropic: isAnthropic)
+            await writeErrorJSON(to: client, status: 500, message: "Invalid provider base URL: \(base)", isAnthropic: isAnthropic)
             return
         }
 
@@ -684,14 +1050,12 @@ public final class LocalProxyServer: @unchecked Sendable {
             if !effectiveModel.isEmpty { copy["model"] = effectiveModel }
             forwardBody = copy
         } else if isAnthropic && !upstreamIsAnthropic {
-            // Anthropic client -> OpenAI upstream (e.g. Claude Code / Pi -> DeepSeek)
             forwardBody = ProxyTranslators.anthropicRequestToOpenAI(
                 originalBodyObj,
                 model: effectiveModel.isEmpty ? provider.defaultModel : effectiveModel,
                 stream: isStream
             )
         } else {
-            // OpenAI client -> Anthropic upstream (e.g. OpenCode -> Local Codex / SKD)
             forwardBody = ProxyTranslators.openAIRequestToAnthropic(
                 originalBodyObj,
                 model: effectiveModel.isEmpty ? provider.defaultModel : effectiveModel,
@@ -700,7 +1064,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         guard let payloadData = try? JSONSerialization.data(withJSONObject: forwardBody) else {
-            writeErrorJSON(fd: fd, status: 500, message: "Failed to encode body", isAnthropic: isAnthropic)
+            await writeErrorJSON(to: client, status: 500, message: "Failed to encode body", isAnthropic: isAnthropic)
             return
         }
 
@@ -725,95 +1089,102 @@ public final class LocalProxyServer: @unchecked Sendable {
 
         do {
             if isStream {
-                let (bytes, resp) = try await Self.upstreamSession.bytes(for: req)
-                let status = (resp as? HTTPURLResponse)?.statusCode ?? 502
+                let (status, stream) = try await Self.openUpstreamStream(for: req)
                 if !(200..<300).contains(status) {
-                    var errData = Data()
-                    for try await b in bytes { errData.append(b) }
+                    let errData = await Self.collectErrorBody(from: stream)
                     let errStr = String(data: errData, encoding: .utf8) ?? "Upstream HTTP \(status)"
                     if needsCrossTranslation {
-                        writeErrorJSON(fd: fd, status: status, message: errStr, isAnthropic: isAnthropic)
+                        await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
                     } else {
-                        writeJSONResponse(fd: fd, status: status, body: errData)
+                        await writeJSONResponse(to: client, status: status, body: errData)
                     }
                     emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: status, startTime: startTime, error: "Upstream HTTP \(status)")
                     return
                 }
-                writeSSEHeaders(fd: fd)
+                guard await writeSSEHeaders(to: client) else { return }
+                var usage = UsageTracker()
+                var completed = true
+
                 if !needsCrossTranslation {
-                    var chunk = Data()
-                    for try await byte in bytes {
-                        chunk.append(byte)
-                        if byte == 0x0A || chunk.count >= 2048 {
-                            writeChunkedData(fd: fd, data: chunk)
-                            chunk.removeAll(keepingCapacity: true)
+                    // Buffered chunk passthrough with immediate client-disconnect cancellation
+                    for try await chunk in stream {
+                        if client.isClosed {
+                            completed = false
+                            break
                         }
-                    }
-                    if !chunk.isEmpty {
-                        writeChunkedData(fd: fd, data: chunk)
+                        usage.markFirstTokenIfNeeded()
+                        if !(await writeChunkedData(to: client, data: chunk)) {
+                            completed = false
+                            break
+                        }
                     }
                 } else if isAnthropic && !upstreamIsAnthropic {
                     // OpenAI SSE -> Anthropic SSE
                     let conv = ProxyTranslators.OpenAIToAnthropicSSEConverter(requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
-                    var lineBuf = Data()
-                    for try await byte in bytes {
-                        if byte == 0x0A {
-                            let line = String(data: lineBuf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            lineBuf.removeAll(keepingCapacity: true)
-                            if line.hasPrefix("data:") {
-                                let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                                if !jsonStr.isEmpty && jsonStr != "[DONE]", let d = jsonStr.data(using: .utf8) {
-                                    for ev in conv.processOpenAIChunk(d) {
-                                        writeChunkedData(fd: fd, data: Data(ev.utf8))
-                                    }
-                                }
+                    completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
+                        usage.absorbJSON(d)
+                        for ev in conv.processOpenAIChunk(d) {
+                            usage.markFirstTokenIfNeeded()
+                            if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
+                                return false
                             }
-                        } else {
-                            lineBuf.append(byte)
                         }
+                        return true
                     }
-                    for ev in conv.finish() {
-                        writeChunkedData(fd: fd, data: Data(ev.utf8))
+                    if completed {
+                        for ev in conv.finish() {
+                            if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
+                        }
                     }
                 } else {
                     // Anthropic SSE -> OpenAI SSE
                     let conv = ProxyTranslators.AnthropicToOpenAISSEConverter(requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
-                    var lineBuf = Data()
-                    for try await byte in bytes {
-                        if byte == 0x0A {
-                            let line = String(data: lineBuf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                            lineBuf.removeAll(keepingCapacity: true)
-                            if line.hasPrefix("data:") {
-                                let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                                if !jsonStr.isEmpty, let d = jsonStr.data(using: .utf8) {
-                                    for ev in conv.processAnthropicChunk(d) {
-                                        writeChunkedData(fd: fd, data: Data(ev.utf8))
-                                    }
-                                }
+                    completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
+                        usage.absorbJSON(d)
+                        for ev in conv.processAnthropicChunk(d) {
+                            usage.markFirstTokenIfNeeded()
+                            if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
+                                return false
                             }
-                        } else {
-                            lineBuf.append(byte)
+                        }
+                        return true
+                    }
+                    if completed {
+                        for ev in conv.finish() {
+                            if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
                         }
                     }
-                    for ev in conv.finish() {
-                        writeChunkedData(fd: fd, data: Data(ev.utf8))
-                    }
                 }
-                finishChunkedStream(fd: fd)
-                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: status, startTime: startTime)
+
+                if completed {
+                    await finishChunkedStream(to: client)
+                }
+                emitLog(
+                    method: "POST",
+                    path: path,
+                    reqModel: requestedModel,
+                    resModel: effectiveModel,
+                    route: provider.name,
+                    status: completed ? status : 499,
+                    startTime: startTime,
+                    usage: usage,
+                    error: completed ? nil : "Client disconnected"
+                )
             } else {
                 let (data, resp) = try await Self.upstreamSession.data(for: req)
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 502
                 if !(200..<300).contains(status) {
                     let errStr = String(data: data, encoding: .utf8) ?? "Upstream HTTP \(status)"
                     if needsCrossTranslation {
-                        writeErrorJSON(fd: fd, status: status, message: errStr, isAnthropic: isAnthropic)
+                        await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
                     } else {
-                        writeJSONResponse(fd: fd, status: status, body: data)
+                        await writeJSONResponse(to: client, status: status, body: data)
                     }
                     emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: status, startTime: startTime, error: "Upstream HTTP \(status)")
                     return
                 }
+                var usage = UsageTracker()
+                usage.absorbJSON(data)
                 let outData: Data
                 if !needsCrossTranslation {
                     outData = data
@@ -822,11 +1193,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                 } else {
                     outData = ProxyTranslators.anthropicResponseToOpenAI(data, requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
                 }
-                writeJSONResponse(fd: fd, status: status, body: outData)
-                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: status, startTime: startTime)
+                await writeJSONResponse(to: client, status: status, body: outData)
+                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: status, startTime: startTime, usage: usage)
             }
         } catch {
-            writeErrorJSON(fd: fd, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
+            await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
             emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: 502, startTime: startTime, error: error.localizedDescription)
         }
     }
@@ -834,7 +1205,7 @@ public final class LocalProxyServer: @unchecked Sendable {
     private func updateCachedAccount(_ updated: ManagedAccount) {
         lock.lock()
         if let idx = currentAccounts.firstIndex(where: { $0.id == updated.id }) {
-            currentAccounts[idx] = updated
+            currentAccounts[idx].token = updated.token
         }
         lock.unlock()
     }
@@ -847,6 +1218,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         route: String,
         status: Int,
         startTime: CFAbsoluteTime,
+        usage: UsageTracker? = nil,
         error: String? = nil
     ) {
         let ms = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
@@ -858,6 +1230,9 @@ public final class LocalProxyServer: @unchecked Sendable {
             routeLabel: route,
             statusCode: status,
             durationMs: ms,
+            ttftMs: usage?.ttftMs(from: startTime),
+            inputTokens: usage?.inputTokens,
+            outputTokens: usage?.outputTokens,
             error: error
         ))
     }
@@ -873,20 +1248,18 @@ public final class LocalProxyServer: @unchecked Sendable {
         return nil
     }
 
-    // MARK: - Low-Level HTTP Framing
+    // MARK: - Low-Level HTTP Framing (strict Content-Length & bounded Chunked decoding)
 
-    private func readHTTPRequest(fd: Int32) -> HTTPRequest? {
+    private func readHTTPRequest(from client: AsyncClientConnection) async -> HTTPRequest? {
         var buffer = Data()
         let delimiter = Data([0x0D, 0x0A, 0x0D, 0x0A]) // \r\n\r\n
-        var chunk = [UInt8](repeating: 0, count: 16384)
         var headerEndRange: Range<Data.Index>? = nil
 
         while headerEndRange == nil {
-            let n = Darwin.recv(fd, &chunk, chunk.count, 0)
-            if n <= 0 { return nil }
-            buffer.append(chunk, count: n)
+            guard let chunk = await client.readChunk() else { return nil }
+            buffer.append(chunk)
             headerEndRange = buffer.range(of: delimiter)
-            if buffer.count > 262_144 { return nil } // 256 KB max headers
+            if buffer.count > 262_144 && headerEndRange == nil { return nil } // 256 KB max headers
         }
 
         guard let range = headerEndRange else { return nil }
@@ -912,65 +1285,83 @@ public final class LocalProxyServer: @unchecked Sendable {
 
         let maxBodyBytes = 32 * 1024 * 1024
         if let te = headers["transfer-encoding"]?.lowercased(), te.contains("chunked") {
-            let decoded = readChunkedBody(fd: fd, initial: bodyData, maxBytes: maxBodyBytes)
+            guard let decoded = await readChunkedBody(from: client, initial: bodyData, maxBytes: maxBodyBytes) else {
+                return nil
+            }
             return HTTPRequest(method: method, path: path, headers: headers, body: decoded)
         }
 
-        if let clStr = headers["content-length"], let contentLength = Int(clStr), contentLength > 0 {
-            guard contentLength <= maxBodyBytes else { return nil }
+        if let clStr = headers["content-length"] {
+            guard let contentLength = Int(clStr.trimmingCharacters(in: .whitespaces)),
+                  contentLength >= 0,
+                  contentLength <= maxBodyBytes else {
+                return nil
+            }
             while bodyData.count < contentLength {
-                let remaining = min(chunk.count, contentLength - bodyData.count)
-                let n = Darwin.recv(fd, &chunk, remaining, 0)
-                if n <= 0 { break }
-                bodyData.append(chunk, count: n)
+                guard let chunk = await client.readChunk() else {
+                    // Reject truncated body when client drops mid-transfer
+                    return nil
+                }
+                bodyData.append(chunk)
             }
             if bodyData.count > contentLength {
-                bodyData = bodyData.prefix(contentLength)
+                bodyData = Data(bodyData.prefix(contentLength))
             }
         }
         return HTTPRequest(method: method, path: path, headers: headers, body: bodyData)
     }
 
-    private func readChunkedBody(fd: Int32, initial: Data, maxBytes: Int) -> Data {
+    private func readChunkedBody(from client: AsyncClientConnection, initial: Data, maxBytes: Int) async -> Data? {
         var raw = initial
         var out = Data()
-        var temp = [UInt8](repeating: 0, count: 16384)
         let crlf = Data([0x0D, 0x0A])
+        let maxSizeLineBytes = 1024
 
-        func ensureBytes(_ minCount: Int) -> Bool {
+        func ensureBytes(_ minCount: Int) async -> Bool {
             while raw.count < minCount {
-                let n = Darwin.recv(fd, &temp, temp.count, 0)
-                if n <= 0 { return false }
-                raw.append(temp, count: n)
-                if raw.count > maxBytes { return false }
+                guard let chunk = await client.readChunk() else { return false }
+                raw.append(chunk)
+                if raw.count > maxBytes + maxSizeLineBytes { return false }
             }
             return true
         }
 
         while true {
             while raw.range(of: crlf) == nil {
-                let n = Darwin.recv(fd, &temp, temp.count, 0)
-                if n <= 0 { return out }
-                raw.append(temp, count: n)
+                if raw.count > maxSizeLineBytes { return nil }
+                guard let chunk = await client.readChunk() else { return nil }
+                raw.append(chunk)
+                if raw.count > maxBytes + maxSizeLineBytes { return nil }
             }
-            guard let lineRange = raw.range(of: crlf) else { break }
+            guard let lineRange = raw.range(of: crlf) else { return nil }
+            let sizeLineLen = raw.distance(from: raw.startIndex, to: lineRange.lowerBound)
+            guard sizeLineLen <= maxSizeLineBytes else { return nil }
             let sizeStr = (String(data: raw[..<lineRange.lowerBound], encoding: .utf8) ?? "")
                 .components(separatedBy: ";").first?
                 .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             raw.removeSubrange(..<lineRange.upperBound)
-            guard let chunkSize = Int(sizeStr, radix: 16) else { break }
-            if chunkSize == 0 { break }
-            guard ensureBytes(chunkSize + 2) else { break }
-            out.append(raw.prefix(chunkSize))
-            raw.removeFirst(min(raw.count, chunkSize + 2))
-            if out.count > maxBytes { break }
+
+            guard let chunkSize = Int(sizeStr, radix: 16), chunkSize >= 0 else { return nil }
+            if chunkSize == 0 {
+                // Consume trailing CRLF after terminating 0-size chunk if present
+                return out
+            }
+            guard out.count + chunkSize <= maxBytes else { return nil }
+            guard await ensureBytes(chunkSize + 2) else { return nil }
+            // Verify chunk ends with CRLF
+            let trailStart = raw.index(raw.startIndex, offsetBy: chunkSize)
+            let trailEnd = raw.index(trailStart, offsetBy: 2)
+            guard raw[trailStart..<trailEnd] == crlf else { return nil }
+
+            out.append(raw[raw.startIndex..<trailStart])
+            raw.removeSubrange(..<trailEnd)
         }
-        return out
     }
 
-    private func writeJSONResponse(fd: Int32, status: Int, body: Data) {
-        writeRawResponse(
-            fd: fd,
+    @discardableResult
+    private func writeJSONResponse(to client: AsyncClientConnection, status: Int, body: Data) async -> Bool {
+        await writeRawResponse(
+            to: client,
             status: status,
             statusText: httpStatusText(status),
             headers: [
@@ -981,7 +1372,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         )
     }
 
-    private func writeErrorJSON(fd: Int32, status: Int, message: String, isAnthropic: Bool) {
+    @discardableResult
+    private func writeErrorJSON(to client: AsyncClientConnection, status: Int, message: String, isAnthropic: Bool) async -> Bool {
         let obj: [String: Any]
         if isAnthropic {
             obj = [
@@ -1001,49 +1393,46 @@ public final class LocalProxyServer: @unchecked Sendable {
             ]
         }
         let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{\"error\":\"\(message)\"}".utf8)
-        writeJSONResponse(fd: fd, status: status, body: data)
+        return await writeJSONResponse(to: client, status: status, body: data)
     }
 
-    private func writeRawResponse(fd: Int32, status: Int, statusText: String, headers: [String: String], body: Data) {
+    @discardableResult
+    private func writeRawResponse(
+        to client: AsyncClientConnection,
+        status: Int,
+        statusText: String,
+        headers: [String: String],
+        body: Data
+    ) async -> Bool {
         var head = "HTTP/1.1 \(status) \(statusText)\r\n"
         for (k, v) in headers {
             head += "\(k): \(v)\r\n"
         }
         head += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
-        sendAll(fd: fd, data: Data(head.utf8))
+        var payload = Data(head.utf8)
         if !body.isEmpty {
-            sendAll(fd: fd, data: body)
+            payload.append(body)
         }
+        return await client.sendAll(payload)
     }
 
-    private func writeSSEHeaders(fd: Int32) {
+    private func writeSSEHeaders(to client: AsyncClientConnection) async -> Bool {
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
-        sendAll(fd: fd, data: Data(head.utf8))
+        return await client.sendAll(Data(head.utf8))
     }
 
-    private func writeChunkedData(fd: Int32, data: Data) {
-        guard !data.isEmpty else { return }
+    private func writeChunkedData(to client: AsyncClientConnection, data: Data) async -> Bool {
+        guard !data.isEmpty else { return !client.isClosed }
         let hex = String(data.count, radix: 16)
         var frame = Data("\(hex)\r\n".utf8)
         frame.append(data)
         frame.append(Data("\r\n".utf8))
-        sendAll(fd: fd, data: frame)
+        return await client.sendAll(frame)
     }
 
-    private func finishChunkedStream(fd: Int32) {
-        sendAll(fd: fd, data: Data("0\r\n\r\n".utf8))
-    }
-
-    private func sendAll(fd: Int32, data: Data) {
-        data.withUnsafeBytes { rawBuf in
-            guard let base = rawBuf.baseAddress else { return }
-            var total = 0
-            while total < data.count {
-                let sent = Darwin.send(fd, base.advanced(by: total), data.count - total, 0)
-                if sent <= 0 { break }
-                total += sent
-            }
-        }
+    @discardableResult
+    private func finishChunkedStream(to client: AsyncClientConnection) async -> Bool {
+        await client.sendAll(Data("0\r\n\r\n".utf8))
     }
 
     private func httpStatusText(_ code: Int) -> String {

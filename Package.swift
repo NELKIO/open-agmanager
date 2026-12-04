@@ -25,6 +25,11 @@ let package = Package(
             name: "OpenAGSelfTest",
             dependencies: ["OpenAGCore"],
             path: "Sources/OpenAGSelfTest"
+        ),
+        .testTarget(
+            name: "OpenAGCoreTests",
+            dependencies: ["OpenAGCore"],
+            path: "Tests/OpenAGCoreTests"
         )
     ]
 )

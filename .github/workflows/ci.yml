@@ -11,6 +11,8 @@ jobs:
     runs-on: macos-15
     steps:
       - uses: actions/checkout@v4
+      - name: Run Swift Test Suite (XCTest)
+        run: swift test
       - name: Run OpenAGSelfTest
         run: swift run OpenAGSelfTest
       - name: Build Universal Release (arm64 + x86_64)

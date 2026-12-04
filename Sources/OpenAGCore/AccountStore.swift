@@ -1,6 +1,7 @@
 import Foundation
 
 public struct AccountStore: Sendable {
+    private static let ioLock = NSRecursiveLock()
     public let fileURL: URL
 
     public static var defaultFileURL: URL {
@@ -11,7 +12,7 @@ public struct AccountStore: Sendable {
         self.fileURL = fileURL
     }
 
-    public func load() -> AccountsDatabase {
+    private func loadUnlocked() -> AccountsDatabase {
         guard let data = try? Data(contentsOf: fileURL),
               let db = try? JSONDecoder().decode(AccountsDatabase.self, from: data) else {
             return AccountsDatabase()
@@ -19,34 +20,80 @@ public struct AccountStore: Sendable {
         return db
     }
 
-    public func save(_ db: AccountsDatabase) throws {
+    private func saveUnlocked(_ db: AccountsDatabase) throws {
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(db)
         try SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
     }
 
+    public func load() -> AccountsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        return loadUnlocked()
+    }
+
+    public func save(_ db: AccountsDatabase) throws {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        try saveUnlocked(db)
+    }
+
     @discardableResult
     public func upsert(_ account: ManagedAccount) throws -> AccountsDatabase {
-        var db = load()
-        let key = account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
-            var updated = account
-            updated.id = db.accounts[idx].id
-            updated.createdAt = db.accounts[idx].createdAt
-            db.accounts[idx] = updated
-        } else {
-            db.accounts.append(account)
+        try upsertMany([account])
+    }
+
+    /// Atomically merges multiple account updates with a single disk read and a single fsync+rename write.
+    @discardableResult
+    public func upsertMany(_ accounts: [ManagedAccount]) throws -> AccountsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db = loadUnlocked()
+        for account in accounts {
+            let key = account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
+                var updated = account
+                updated.id = db.accounts[idx].id
+                updated.createdAt = db.accounts[idx].createdAt
+                db.accounts[idx] = updated
+            } else {
+                db.accounts.append(account)
+            }
         }
-        try save(db)
+        try saveUnlocked(db)
+        return db
+    }
+
+    /// Atomically updates only the OAuth token (and optional lastUsed) without overwriting newer quota snapshots.
+    @discardableResult
+    public func updateToken(
+        accountId: String,
+        email: String,
+        token: OAuthTokenData,
+        lastUsed: Int64? = nil
+    ) throws -> AccountsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db = loadUnlocked()
+        let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let idx = db.accounts.firstIndex(where: { $0.id == accountId || $0.email.lowercased() == key }) {
+            db.accounts[idx].token = token
+            if let lastUsed {
+                db.accounts[idx].lastUsed = lastUsed
+            }
+            try saveUnlocked(db)
+        }
         return db
     }
 
     @discardableResult
     public func delete(id: String) throws -> AccountsDatabase {
-        var db = load()
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db = loadUnlocked()
         db.accounts.removeAll { $0.id == id }
-        try save(db)
+        try saveUnlocked(db)
         return db
     }
 
@@ -175,7 +222,9 @@ public struct AccountStore: Sendable {
             }
         }
 
-        var db = load()
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db = loadUnlocked()
         var imported = 0
         var updated = 0
 
@@ -193,7 +242,7 @@ public struct AccountStore: Sendable {
             }
         }
 
-        try save(db)
+        try saveUnlocked(db)
         return (imported, updated, db.accounts.count)
     }
 
@@ -350,7 +399,9 @@ public struct AccountStore: Sendable {
     }
 
     public func importNamedEntries(_ entries: [ParsedImportEntry]) throws -> (imported: Int, updated: Int, total: Int) {
-        var db = load()
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db = loadUnlocked()
         var imported = 0
         var updated = 0
 
@@ -371,7 +422,7 @@ public struct AccountStore: Sendable {
                 imported += 1
             }
         }
-        try save(db)
+        try saveUnlocked(db)
         return (imported, updated, db.accounts.count)
     }
 }

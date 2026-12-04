@@ -15,6 +15,10 @@ public struct ProcessResult: Sendable {
 }
 
 public enum SystemOps {
+    private final class DataBox: @unchecked Sendable {
+        var data = Data()
+    }
+
     public static func runProcess(_ executable: String, arguments: [String], timeout: TimeInterval = 15) -> ProcessResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
@@ -25,25 +29,44 @@ public enum SystemOps {
         proc.standardOutput = outPipe
         proc.standardError = errPipe
 
+        let sem = DispatchSemaphore(value: 0)
+        proc.terminationHandler = { _ in sem.signal() }
+
         do {
             try proc.run()
         } catch {
             return ProcessResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
 
-        let sem = DispatchSemaphore(value: 0)
-        proc.terminationHandler = { _ in sem.signal() }
+        // Drain stdout and stderr concurrently before waiting so >64KB output never deadlocks the pipe.
+        let outBox = DataBox()
+        let errBox = DataBox()
+        let readGroup = DispatchGroup()
+        let readQueue = DispatchQueue.global(qos: .userInitiated)
+
+        readGroup.enter()
+        readQueue.async {
+            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
+        readGroup.enter()
+        readQueue.async {
+            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            readGroup.leave()
+        }
+
         if sem.wait(timeout: .now() + timeout) == .timedOut {
             proc.terminate()
+            _ = readGroup.wait(timeout: .now() + 1)
             return ProcessResult(exitCode: -2, stdout: "", stderr: "Timed out")
         }
 
-        let outData = outPipe.fileHandleForReading.readDataToEndOfFile()
-        let errData = errPipe.fileHandleForReading.readDataToEndOfFile()
+        _ = readGroup.wait(timeout: .now() + 5)
         return ProcessResult(
             exitCode: proc.terminationStatus,
-            stdout: String(data: outData, encoding: .utf8) ?? "",
-            stderr: String(data: errData, encoding: .utf8) ?? ""
+            stdout: String(data: outBox.data, encoding: .utf8) ?? "",
+            stderr: String(data: errBox.data, encoding: .utf8) ?? ""
         )
     }
 

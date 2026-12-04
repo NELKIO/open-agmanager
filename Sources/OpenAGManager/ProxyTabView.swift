@@ -426,6 +426,14 @@ struct ProxyTabView: View {
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
                                 .background(Color.secondary.opacity(0.12), in: Capsule())
+                            if prov.allConfiguredModels.count > 1 {
+                                Text("\(prov.allConfiguredModels.count) models")
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.teal)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.teal.opacity(0.14), in: Capsule())
+                            }
                             if engine.config.defaultTargetId == prov.id {
                                 Text("DEFAULT")
                                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
@@ -443,6 +451,22 @@ struct ProxyTabView: View {
                     }
 
                     Spacer()
+
+                    Button {
+                        Task { await engine.fetchModels(forProviderId: prov.id) }
+                    } label: {
+                        if engine.fetchingProviderIds.contains(prov.id) {
+                            ProgressView()
+                                .controlSize(.small)
+                                .scaleEffect(0.65)
+                        } else {
+                            Image(systemName: "arrow.triangle.2.circlepath")
+                        }
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(engine.fetchingProviderIds.contains(prov.id))
+                    .help("Fetch available models from /v1/models")
 
                     if prov.enabled && engine.config.defaultTargetId != prov.id {
                         Button("Set Default") {
@@ -588,7 +612,17 @@ struct ProxyTabView: View {
                                 .lineLimit(1)
                                 .truncationMode(.middle)
                             Spacer()
-                            Text("\(log.durationMs) ms")
+                            if let ttft = log.ttftMs {
+                                Text("TTFT \(String(ttft))ms")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.tertiary)
+                            }
+                            if let inp = log.inputTokens, let out = log.outputTokens {
+                                Text("\(inp)→\(out)t")
+                                    .font(.system(size: 9.5, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                            }
+                            Text("\(String(log.durationMs)) ms")
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(.tertiary)
                         }

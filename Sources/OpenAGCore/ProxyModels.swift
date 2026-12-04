@@ -23,6 +23,7 @@ public struct CustomAPIProvider: Codable, Equatable, Identifiable, Sendable {
     public var baseURL: String
     public var apiKey: String
     public var defaultModel: String
+    public var models: [String]
     public var enabled: Bool
 
     public init(
@@ -32,6 +33,7 @@ public struct CustomAPIProvider: Codable, Equatable, Identifiable, Sendable {
         baseURL: String,
         apiKey: String = "",
         defaultModel: String = "",
+        models: [String] = [],
         enabled: Bool = true
     ) {
         self.id = id
@@ -40,13 +42,86 @@ public struct CustomAPIProvider: Codable, Equatable, Identifiable, Sendable {
         self.baseURL = baseURL
         self.apiKey = apiKey
         self.defaultModel = defaultModel
+        self.models = models
         self.enabled = enabled
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(String.self, forKey: .id) ?? UUID().uuidString.lowercased()
+        self.name = try c.decode(String.self, forKey: .name)
+        self.protocolKind = try c.decodeIfPresent(ProviderProtocol.self, forKey: .protocolKind) ?? .openai
+        self.baseURL = try c.decode(String.self, forKey: .baseURL)
+        self.apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? ""
+        self.defaultModel = try c.decodeIfPresent(String.self, forKey: .defaultModel) ?? ""
+        self.models = try c.decodeIfPresent([String].self, forKey: .models) ?? []
+        self.enabled = try c.decodeIfPresent(Bool.self, forKey: .enabled) ?? true
     }
 
     public var normalizedBaseURL: String {
         var s = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
         while s.hasSuffix("/") { s.removeLast() }
         return s
+    }
+
+    /// All deduplicated model IDs configured for this provider (`defaultModel` first, followed by `models`).
+    public var allConfiguredModels: [String] {
+        var out: [String] = []
+        var seen = Set<String>()
+        for raw in [defaultModel] + models {
+            let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmed.lowercased()
+            guard !trimmed.isEmpty, !seen.contains(key) else { continue }
+            seen.insert(key)
+            out.append(trimmed)
+        }
+        return out
+    }
+
+    /// Queries the upstream `/v1/models` endpoint to discover available model IDs (OpenAI / OpenRouter / Ollama / LM Studio / DeepSeek / Anthropic).
+    public func fetchAvailableModels(timeout: TimeInterval = 15) async throws -> [String] {
+        let base = normalizedBaseURL
+        let urlStr = base.hasSuffix("/v1") ? "\(base)/models" : "\(base)/v1/models"
+        guard let url = URL(string: urlStr) else {
+            throw NSError(domain: "OpenAGManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid base URL: \(base)"])
+        }
+        var req = URLRequest(url: url, timeoutInterval: timeout)
+        req.httpMethod = "GET"
+        if !apiKey.isEmpty {
+            if protocolKind == .anthropic {
+                req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+                req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
+            }
+            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+        }
+
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status) else {
+            let msg = String(data: data, encoding: .utf8)?.prefix(200) ?? "HTTP \(status)"
+            throw NSError(domain: "OpenAGManager", code: status, userInfo: [NSLocalizedDescriptionKey: "GET /v1/models failed (\(status)): \(msg)"])
+        }
+
+        let json = try JSONSerialization.jsonObject(with: data)
+        var rawIds: [String] = []
+        if let root = json as? [String: Any], let arr = root["data"] as? [[String: Any]] {
+            rawIds = arr.compactMap { $0["id"] as? String }
+        } else if let root = json as? [String: Any], let arr = root["models"] as? [[String: Any]] {
+            rawIds = arr.compactMap { ($0["id"] as? String) ?? ($0["name"] as? String) }
+        } else if let arr = json as? [[String: Any]] {
+            rawIds = arr.compactMap { $0["id"] as? String }
+        }
+
+        var seen = Set<String>()
+        var deduped: [String] = []
+        for id in rawIds {
+            let t = id.trimmingCharacters(in: .whitespacesAndNewlines)
+            let k = t.lowercased()
+            guard !t.isEmpty, !seen.contains(k) else { continue }
+            seen.insert(k)
+            deduped.append(t)
+        }
+        return deduped
     }
 }
 
@@ -231,7 +306,6 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         }
 
         for prov in providers where prov.enabled {
-            let m = prov.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
             let provLower = "\(prov.name) \(prov.baseURL)".lowercased()
             let isDeepSeek = provLower.contains("deepseek")
 
@@ -240,13 +314,13 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
                 add(CatalogModel(id: "deepseek-flash", name: "DeepSeek V4.1 Flash", providerLabel: prov.name, reasoning: true, behavesAs: "claude-sonnet-4-6"))
             }
 
-            if !m.isEmpty {
+            for m in prov.allConfiguredModels {
                 let lower = m.lowercased()
                 // Skip legacy DeepSeek aliases when modern V4 models are already registered
                 if isDeepSeek && (lower == "deepseek-chat" || lower == "deepseek-reasoner") {
                     continue
                 }
-                let isReasoning = lower.contains("reasoner") || lower.contains("v4-pro") || lower.contains("opus") || lower.contains("sonnet") || lower.contains("gpt-6") || lower.contains("gemini-4")
+                let isReasoning = lower.contains("reasoner") || lower.contains("v4-pro") || lower.contains("opus") || lower.contains("sonnet") || lower.contains("gpt-6") || lower.contains("gemini-4") || lower.contains("r1")
                 let behaves = (lower.contains("opus") || lower.contains("v4-pro") || lower.contains("reasoner") || lower.contains("6.2-sol")) ? "claude-opus-4-8" : "claude-sonnet-4-6"
                 let niceName: String
                 if lower == "deepseek-v4-pro" { niceName = "DeepSeek V4 Pro" }
@@ -279,10 +353,10 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
             }
         }
 
-        // 2. Exact match on an enabled custom provider's default model (e.g. "deepseek-chat", "claude-opus-5-5")
+        // 2. Exact match on an enabled custom provider's configured models (defaultModel or fetched models list)
         if !lower.isEmpty,
-           let matchedProvider = providers.first(where: {
-               $0.enabled && !$0.defaultModel.isEmpty && $0.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower
+           let matchedProvider = providers.first(where: { prov in
+               prov.enabled && prov.allConfiguredModels.contains(where: { $0.lowercased() == lower })
            }) {
             return (matchedProvider.id, trimmed)
         }
@@ -342,6 +416,9 @@ public struct ProxyRequestLog: Identifiable, Equatable, Sendable {
     public let routeLabel: String
     public let statusCode: Int
     public let durationMs: Int
+    public let ttftMs: Int?
+    public let inputTokens: Int?
+    public let outputTokens: Int?
     public let error: String?
 
     public init(
@@ -354,6 +431,9 @@ public struct ProxyRequestLog: Identifiable, Equatable, Sendable {
         routeLabel: String,
         statusCode: Int,
         durationMs: Int,
+        ttftMs: Int? = nil,
+        inputTokens: Int? = nil,
+        outputTokens: Int? = nil,
         error: String? = nil
     ) {
         self.id = id
@@ -365,6 +445,9 @@ public struct ProxyRequestLog: Identifiable, Equatable, Sendable {
         self.routeLabel = routeLabel
         self.statusCode = statusCode
         self.durationMs = durationMs
+        self.ttftMs = ttftMs
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
         self.error = error
     }
 }
