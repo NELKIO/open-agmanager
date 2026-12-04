@@ -1,0 +1,381 @@
+import Foundation
+
+public struct AccountStore: Sendable {
+    public let fileURL: URL
+
+    public static var defaultFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return appSupport
+            .appendingPathComponent("OpenAGPatcher", isDirectory: true)
+            .appendingPathComponent("accounts.json")
+    }
+
+    public init(fileURL: URL = AccountStore.defaultFileURL) {
+        self.fileURL = fileURL
+    }
+
+    public func load() -> AccountsDatabase {
+        guard let data = try? Data(contentsOf: fileURL),
+              let db = try? JSONDecoder().decode(AccountsDatabase.self, from: data) else {
+            return AccountsDatabase()
+        }
+        return db
+    }
+
+    public func save(_ db: AccountsDatabase) throws {
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try encoder.encode(db)
+        try SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
+    }
+
+    @discardableResult
+    public func upsert(_ account: ManagedAccount) throws -> AccountsDatabase {
+        var db = load()
+        let key = account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
+            var updated = account
+            updated.id = db.accounts[idx].id
+            updated.createdAt = db.accounts[idx].createdAt
+            db.accounts[idx] = updated
+        } else {
+            db.accounts.append(account)
+        }
+        try save(db)
+        return db
+    }
+
+    @discardableResult
+    public func delete(id: String) throws -> AccountsDatabase {
+        var db = load()
+        db.accounts.removeAll { $0.id == id }
+        try save(db)
+        return db
+    }
+
+    // MARK: - Import from Antigravity Tools (~/.antigravity_tools/accounts/*.json)
+
+    public static var defaultAntigravityToolsDir: URL {
+        FileManager.default.homeDirectoryForCurrentUser
+            .appendingPathComponent(".antigravity_tools/accounts", isDirectory: true)
+    }
+
+    public static func parseAntigravityToolsAccount(data: Data) -> ManagedAccount? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let email = (obj["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+              !email.isEmpty,
+              let tokenObj = obj["token"] as? [String: Any],
+              let refreshToken = tokenObj["refresh_token"] as? String,
+              !refreshToken.isEmpty else {
+            return nil
+        }
+
+        let accessToken = (tokenObj["access_token"] as? String) ?? ""
+        let expiresIn = (tokenObj["expires_in"] as? Int) ?? 3600
+        let rawExpiry = (tokenObj["expiry_timestamp"] as? NSNumber)?.int64Value ?? 0
+        let expirySec = rawExpiry > 10_000_000_000 ? rawExpiry / 1000 : rawExpiry
+        let tokenType = (tokenObj["token_type"] as? String) ?? "Bearer"
+        let idToken = tokenObj["id_token"] as? String
+
+        let token = OAuthTokenData(
+            accessToken: accessToken,
+            refreshToken: refreshToken,
+            expiresIn: expiresIn,
+            expiryTimestamp: expirySec,
+            tokenType: tokenType,
+            idToken: idToken
+        )
+
+        var quota: AccountQuota? = nil
+        if let qObj = obj["quota"] as? [String: Any] {
+            var models: [ModelQuota] = []
+            if let rawModels = qObj["models"] as? [[String: Any]] {
+                for m in rawModels {
+                    guard let name = m["name"] as? String else { continue }
+                    let pct = (m["percentage"] as? NSNumber)?.intValue ?? 0
+                    let reset = (m["reset_time"] as? String) ?? (m["resetTime"] as? String) ?? ""
+                    let disp = (m["display_name"] as? String) ?? (m["displayName"] as? String)
+                    models.append(ModelQuota(name: name, displayName: disp, percentage: pct, resetTime: reset))
+                }
+            }
+            var groups: [QuotaGroup] = []
+            if let rawGroups = qObj["quota_groups"] as? [[String: Any]] {
+                for g in rawGroups {
+                    let gName = (g["display_name"] as? String) ?? (g["displayName"] as? String) ?? ""
+                    let gDesc = g["description"] as? String
+                    var buckets: [QuotaBucket] = []
+                    if let rawBuckets = g["buckets"] as? [[String: Any]] {
+                        for b in rawBuckets {
+                            guard let frac = (b["remaining_fraction"] as? NSNumber)?.doubleValue
+                                ?? (b["remainingFraction"] as? NSNumber)?.doubleValue else { continue }
+                            let bId = (b["bucket_id"] as? String) ?? (b["bucketId"] as? String) ?? ""
+                            let win = (b["window"] as? String) ?? ""
+                            let reset = (b["reset_time"] as? String) ?? (b["resetTime"] as? String) ?? ""
+                            let bDisp = (b["display_name"] as? String) ?? (b["displayName"] as? String)
+                            buckets.append(QuotaBucket(bucketId: bId, window: win, remainingFraction: frac, resetTime: reset, displayName: bDisp))
+                        }
+                    }
+                    if !gName.isEmpty {
+                        groups.append(QuotaGroup(displayName: gName, description: gDesc, buckets: buckets))
+                    }
+                }
+            }
+            let tier = (qObj["subscription_tier"] as? String) ?? (qObj["subscriptionTier"] as? String)
+            let forbidden = (qObj["is_forbidden"] as? Bool) ?? false
+            let forbiddenReason = qObj["forbidden_reason"] as? String
+            let updatedRaw = (qObj["last_updated"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
+            let updatedSec = updatedRaw > 10_000_000_000 ? updatedRaw / 1000 : updatedRaw
+
+            quota = AccountQuota(
+                models: models,
+                quotaGroups: groups,
+                subscriptionTier: tier,
+                projectId: nil,
+                isForbidden: forbidden,
+                forbiddenReason: forbiddenReason,
+                lastUpdated: updatedSec
+            )
+        }
+
+        let id = (obj["id"] as? String) ?? UUID().uuidString.lowercased()
+        let name = obj["name"] as? String
+        let createdRaw = (obj["created_at"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
+        let lastUsedRaw = (obj["last_used"] as? NSNumber)?.int64Value ?? createdRaw
+
+        return ManagedAccount(
+            id: id,
+            email: email,
+            name: name,
+            token: token,
+            quota: quota,
+            createdAt: createdRaw > 10_000_000_000 ? createdRaw / 1000 : createdRaw,
+            lastUsed: lastUsedRaw > 10_000_000_000 ? lastUsedRaw / 1000 : lastUsedRaw
+        )
+    }
+
+    public func importFromAntigravityTools(
+        directory: URL = AccountStore.defaultAntigravityToolsDir
+    ) throws -> (imported: Int, updated: Int, total: Int) {
+        let fm = FileManager.default
+        guard fm.fileExists(atPath: directory.path) else {
+            return (0, 0, load().accounts.count)
+        }
+        let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
+            .filter { $0.pathExtension.lowercased() == "json" }
+
+        // Deduplicate source files by email, preferring newest lastUsed / expiryTimestamp
+        var bestByEmail: [String: ManagedAccount] = [:]
+        for file in files {
+            guard let data = try? Data(contentsOf: file),
+                  let acc = Self.parseAntigravityToolsAccount(data: data) else { continue }
+            let key = acc.email.lowercased()
+            if let existing = bestByEmail[key] {
+                if acc.lastUsed > existing.lastUsed || acc.token.expiryTimestamp > existing.token.expiryTimestamp {
+                    bestByEmail[key] = acc
+                }
+            } else {
+                bestByEmail[key] = acc
+            }
+        }
+
+        var db = load()
+        var imported = 0
+        var updated = 0
+
+        for (key, acc) in bestByEmail.sorted(by: { $0.key < $1.key }) {
+            if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
+                var merged = db.accounts[idx]
+                merged.token = acc.token
+                if merged.name == nil { merged.name = acc.name }
+                if merged.quota == nil { merged.quota = acc.quota }
+                db.accounts[idx] = merged
+                updated += 1
+            } else {
+                db.accounts.append(acc)
+                imported += 1
+            }
+        }
+
+        try save(db)
+        return (imported, updated, db.accounts.count)
+    }
+
+    // MARK: - Portable Batch Export / Import (Antigravity / agy accounts only, no API keys)
+
+    public struct ExportAccountEntry: Codable, Equatable, Sendable {
+        public var email: String
+        public var name: String?
+        public var refreshToken: String
+
+        enum CodingKeys: String, CodingKey {
+            case email
+            case name
+            case refreshToken = "refresh_token"
+        }
+
+        public init(email: String, name: String? = nil, refreshToken: String) {
+            self.email = email
+            self.name = name
+            self.refreshToken = refreshToken
+        }
+    }
+
+    public struct ExportBundle: Codable, Equatable, Sendable {
+        public var format: String
+        public var exportedAt: String
+        public var accounts: [ExportAccountEntry]
+
+        enum CodingKeys: String, CodingKey {
+            case format
+            case exportedAt = "exported_at"
+            case accounts
+        }
+
+        public init(
+            format: String = "open-ag-accounts-v1",
+            exportedAt: String = ISO8601DateFormatter().string(from: Date()),
+            accounts: [ExportAccountEntry]
+        ) {
+            self.format = format
+            self.exportedAt = exportedAt
+            self.accounts = accounts
+        }
+    }
+
+    public struct ParsedImportEntry: Equatable, Sendable {
+        public let email: String?
+        public let name: String?
+        public let refreshToken: String
+
+        public init(email: String?, name: String?, refreshToken: String) {
+            self.email = email
+            self.name = name
+            self.refreshToken = refreshToken
+        }
+    }
+
+    /// Exports only Antigravity (`agy`) Google OAuth accounts (`email`, `name`, `refresh_token`).
+    /// Never includes API keys, Proxy config, or Codex credentials.
+    public static func exportAccountsJSON(_ accounts: [ManagedAccount]) throws -> Data {
+        let entries = ManagedAccount.sortedForDisplay(accounts)
+            .filter { !$0.token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }
+            .map { ExportAccountEntry(email: $0.email, name: $0.name, refreshToken: $0.token.refreshToken) }
+        let bundle = ExportBundle(accounts: entries)
+        let encoder = JSONEncoder()
+        encoder.outputFormatting = [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]
+        var data = try encoder.encode(bundle)
+        data.append(0x0A)
+        return data
+    }
+
+    public func exportToFile(_ url: URL) throws -> Int {
+        let accounts = load().accounts
+        let data = try Self.exportAccountsJSON(accounts)
+        try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600)
+        return accounts.filter { !$0.token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
+    }
+
+    /// Parses accounts from:
+    /// 1. `open-ag-accounts-v1` export bundle
+    /// 2. `AccountsDatabase` (`accounts.json`)
+    /// 3. JSON array of `{email, refresh_token}` or `{email, token: {refresh_token}}`
+    /// 4. Plain text lines containing `1//...` refresh tokens (optionally prefixed with `email:`)
+    public static func parseImportEntries(from data: Data) -> [ParsedImportEntry] {
+        var out: [ParsedImportEntry] = []
+        var seenTokens = Set<String>()
+
+        func appendEntry(email: String?, name: String?, refreshToken: String?) {
+            let rt = (refreshToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !rt.isEmpty, !seenTokens.contains(rt) else { return }
+            seenTokens.insert(rt)
+            let cleanEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines)
+            out.append(ParsedImportEntry(
+                email: (cleanEmail?.isEmpty == false) ? cleanEmail : nil,
+                name: name?.trimmingCharacters(in: .whitespacesAndNewlines),
+                refreshToken: rt
+            ))
+        }
+
+        // Try JSON formats first
+        if let json = try? JSONSerialization.jsonObject(with: data) {
+            if let root = json as? [String: Any], let arr = root["accounts"] as? [[String: Any]] {
+                for item in arr {
+                    let email = item["email"] as? String
+                    let name = item["name"] as? String
+                    let rt = (item["refresh_token"] as? String)
+                        ?? (item["refreshToken"] as? String)
+                        ?? ((item["token"] as? [String: Any])?["refresh_token"] as? String)
+                        ?? ((item["token"] as? [String: Any])?["refreshToken"] as? String)
+                    appendEntry(email: email, name: name, refreshToken: rt)
+                }
+                if !out.isEmpty { return out }
+            }
+            if let arr = json as? [[String: Any]] {
+                for item in arr {
+                    let email = item["email"] as? String
+                    let name = item["name"] as? String
+                    let rt = (item["refresh_token"] as? String)
+                        ?? (item["refreshToken"] as? String)
+                        ?? ((item["token"] as? [String: Any])?["refresh_token"] as? String)
+                        ?? ((item["token"] as? [String: Any])?["refreshToken"] as? String)
+                    appendEntry(email: email, name: name, refreshToken: rt)
+                }
+                if !out.isEmpty { return out }
+            }
+            if let single = json as? [String: Any] {
+                let email = single["email"] as? String
+                let name = single["name"] as? String
+                let rt = (single["refresh_token"] as? String)
+                    ?? (single["refreshToken"] as? String)
+                    ?? ((single["token"] as? [String: Any])?["refresh_token"] as? String)
+                    ?? ((single["token"] as? [String: Any])?["refreshToken"] as? String)
+                appendEntry(email: email, name: name, refreshToken: rt)
+                if !out.isEmpty { return out }
+            }
+        }
+
+        // Fallback: plain-text lines containing `1//...` refresh tokens
+        if let text = String(data: data, encoding: .utf8) {
+            for rawLine in text.components(separatedBy: .newlines) {
+                let line = rawLine.trimmingCharacters(in: .whitespacesAndNewlines)
+                guard !line.isEmpty, !line.hasPrefix("#") else { continue }
+                if let range = line.range(of: "1//") {
+                    let tokenPart = String(line[range.lowerBound...])
+                        .components(separatedBy: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ",;\"'"))).first ?? ""
+                    let prefix = String(line[..<range.lowerBound])
+                        .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ":;,|")))
+                    let email = prefix.contains("@") ? prefix : nil
+                    appendEntry(email: email, name: nil, refreshToken: tokenPart)
+                }
+            }
+        }
+        return out
+    }
+
+    public func importNamedEntries(_ entries: [ParsedImportEntry]) throws -> (imported: Int, updated: Int, total: Int) {
+        var db = load()
+        var imported = 0
+        var updated = 0
+
+        for entry in entries {
+            guard let email = entry.email, !email.isEmpty else { continue }
+            let key = email.lowercased()
+            let token = OAuthTokenData(accessToken: "", refreshToken: entry.refreshToken, expiresIn: 0, expiryTimestamp: 0)
+            if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
+                var existing = db.accounts[idx]
+                existing.token.refreshToken = entry.refreshToken
+                existing.token.accessToken = ""
+                existing.token.expiryTimestamp = 0
+                if existing.name == nil { existing.name = entry.name }
+                db.accounts[idx] = existing
+                updated += 1
+            } else {
+                db.accounts.append(ManagedAccount(email: email, name: entry.name, token: token))
+                imported += 1
+            }
+        }
+        try save(db)
+        return (imported, updated, db.accounts.count)
+    }
+}

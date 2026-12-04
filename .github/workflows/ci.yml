@@ -1,0 +1,19 @@
+name: CI
+
+on:
+  push:
+    branches: [main]
+  pull_request:
+    branches: [main]
+
+jobs:
+  build-and-test:
+    runs-on: macos-15
+    steps:
+      - uses: actions/checkout@v4
+      - name: Run OpenAGSelfTest
+        run: swift run OpenAGSelfTest
+      - name: Build Universal Release (arm64 + x86_64)
+        run: |
+          swift build -c release --triple arm64-apple-macosx13.0 --product OpenAGPatcher
+          swift build -c release --triple x86_64-apple-macosx13.0 --product OpenAGPatcher

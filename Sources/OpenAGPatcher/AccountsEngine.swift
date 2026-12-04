@@ -1,0 +1,449 @@
+import Foundation
+import AppKit
+import OpenAGCore
+
+@MainActor
+final class AccountsEngine: ObservableObject {
+    @Published var accounts: [ManagedAccount] = []
+    @Published var activeCLIRefreshToken: String?
+    @Published var refreshingIds: Set<String> = []
+    @Published var verifyingIds: Set<String> = []
+    @Published var isRefreshingAll: Bool = false
+    @Published var isSwitchingId: String?
+    @Published var isSigningIn: Bool = false
+    @Published var pendingOAuthURL: String? = nil
+    @Published var pendingOAuthCopyOnly: Bool = false
+
+    private let store: AccountStore
+    private let logSink: (LogLevel, String) -> Void
+    private var activeOAuthServer: OAuthLoopbackServer?
+    var onAccountsChanged: (([ManagedAccount]) -> Void)?
+
+    init(store: AccountStore = AccountStore(), logSink: @escaping (LogLevel, String) -> Void) {
+        self.store = store
+        self.logSink = logSink
+        loadInitial()
+    }
+
+    private func setSortedAccounts(_ list: [ManagedAccount]) {
+        let sorted = ManagedAccount.sortedForDisplay(list)
+        self.accounts = sorted
+        onAccountsChanged?(sorted)
+    }
+
+    func persistUpdatedToken(_ updated: ManagedAccount) {
+        if let db = try? store.upsert(updated) {
+            setSortedAccounts(db.accounts)
+        }
+    }
+
+    var activeCLIAccount: ManagedAccount? {
+        guard let rt = activeCLIRefreshToken, !rt.isEmpty else { return nil }
+        return accounts.first { $0.token.refreshToken == rt }
+    }
+
+    func isActiveInCLI(_ account: ManagedAccount) -> Bool {
+        guard let rt = activeCLIRefreshToken, !rt.isEmpty else { return false }
+        return account.token.refreshToken == rt
+    }
+
+    func loadInitial() {
+        var db = store.load()
+        if db.accounts.isEmpty && FileManager.default.fileExists(atPath: AccountStore.defaultAntigravityToolsDir.path) {
+            if let res = try? store.importFromAntigravityTools(), res.imported > 0 {
+                db = store.load()
+                logSink(.success, "Imported \(res.imported) account(s) from Antigravity Tools")
+            }
+        }
+        setSortedAccounts(db.accounts)
+        refreshActiveCLIDetection()
+    }
+
+    func refreshActiveCLIDetection() {
+        Task.detached(priority: .utility) {
+            let snap = CLICredentialStore.readCurrentCLICredentials()
+            await MainActor.run {
+                self.activeCLIRefreshToken = snap?.refreshToken
+            }
+        }
+    }
+
+    // MARK: - Refresh Quota
+
+    func refreshQuota(for accountId: String) async {
+        guard let account = accounts.first(where: { $0.id == accountId }) else { return }
+        guard !refreshingIds.contains(accountId) else { return }
+        refreshingIds.insert(accountId)
+        defer { refreshingIds.remove(accountId) }
+
+        logSink(.step, "Refreshing quota for \(account.email)…")
+        let updated = await Self.fetchFreshAccountState(account)
+        do {
+            let db = try store.upsert(updated)
+            setSortedAccounts(db.accounts)
+            if let err = updated.lastError {
+                logSink(.warning, "\(account.email): \(err)")
+            } else if updated.quota?.needsVerification == true {
+                let tier = updated.tierBadgeText ?? "—"
+                logSink(.warning, "\(account.email) [\(tier)]: Verification Required")
+            } else {
+                let tier = updated.tierBadgeText ?? "—"
+                let groupsCount = updated.quota?.quotaGroups.count ?? 0
+                let modelsCount = updated.quota?.models.count ?? 0
+                logSink(.success, "\(account.email) [\(tier)]: \(groupsCount) group(s), \(modelsCount) model(s)")
+            }
+        } catch {
+            logSink(.error, "Failed to save \(account.email): \(error.localizedDescription)")
+        }
+    }
+
+    func refreshAllQuotas() async {
+        guard !isRefreshingAll, !accounts.isEmpty else { return }
+        isRefreshingAll = true
+        defer { isRefreshingAll = false }
+
+        let snapshot = accounts
+        for acc in snapshot {
+            refreshingIds.insert(acc.id)
+        }
+        logSink(.step, "Refreshing quotas for \(snapshot.count) account(s)…")
+
+        let results: [ManagedAccount] = await withTaskGroup(of: ManagedAccount.self) { group in
+            for acc in snapshot {
+                group.addTask {
+                    await Self.fetchFreshAccountState(acc)
+                }
+            }
+            var out: [ManagedAccount] = []
+            for await res in group {
+                out.append(res)
+            }
+            return out
+        }
+
+        for acc in results {
+            refreshingIds.remove(acc.id)
+            _ = try? store.upsert(acc)
+        }
+        setSortedAccounts(store.load().accounts)
+        refreshActiveCLIDetection()
+        let okCount = results.filter { $0.lastError == nil }.count
+        logSink(.success, "Quota refresh complete: \(okCount)/\(results.count) OK")
+    }
+
+    nonisolated private static func fetchFreshAccountState(_ account: ManagedAccount) async -> ManagedAccount {
+        var acc = account
+        do {
+            var token = acc.token
+            if token.isExpiredOrExpiringSoon {
+                token = try await GoogleAPIClient.refreshAccessToken(refreshToken: token.refreshToken)
+                acc.token = token
+            }
+            do {
+                var quota = try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken)
+                if quota.subscriptionTier == nil {
+                    quota.subscriptionTier = acc.quota?.subscriptionTier
+                    quota.tierDisplayName = acc.quota?.tierDisplayName
+                    quota.isTrial = acc.quota?.isTrial
+                }
+                acc.quota = quota
+                acc.lastError = (quota.isForbidden && !quota.needsVerification) ? (quota.forbiddenReason ?? "Forbidden (403)") : nil
+            } catch GoogleAPIError.unauthorized {
+                // Retry once with a fresh token
+                let fresh = try await GoogleAPIClient.refreshAccessToken(refreshToken: token.refreshToken)
+                acc.token = fresh
+                var quota = try await GoogleAPIClient.fetchQuota(accessToken: fresh.accessToken)
+                if quota.subscriptionTier == nil {
+                    quota.subscriptionTier = acc.quota?.subscriptionTier
+                    quota.tierDisplayName = acc.quota?.tierDisplayName
+                    quota.isTrial = acc.quota?.isTrial
+                }
+                acc.quota = quota
+                acc.lastError = (quota.isForbidden && !quota.needsVerification) ? (quota.forbiddenReason ?? "Forbidden (403)") : nil
+            }
+        } catch {
+            acc.lastError = error.localizedDescription
+        }
+        return acc
+    }
+
+    // MARK: - Switch Active CLI Account
+
+    func switchToCLI(accountId: String) async {
+        guard isSwitchingId == nil, var account = accounts.first(where: { $0.id == accountId }) else { return }
+        isSwitchingId = accountId
+        defer { isSwitchingId = nil }
+
+        logSink(.step, "Switching agy CLI to \(account.email)…")
+        do {
+            if account.token.isExpiredOrExpiringSoon {
+                let fresh = try await GoogleAPIClient.refreshAccessToken(refreshToken: account.token.refreshToken)
+                account.token = fresh
+            }
+            account.lastUsed = Int64(Date().timeIntervalSince1970)
+            let accToWrite = account
+            try await Task.detached(priority: .userInitiated) {
+                try CLICredentialStore.switchActiveCLIAccount(accToWrite)
+            }.value
+
+            let db = try store.upsert(account)
+            setSortedAccounts(db.accounts)
+            self.activeCLIRefreshToken = account.token.refreshToken
+            logSink(.success, "Switched agy CLI active account to \(account.email) (Keychain + ~/.gemini synced)")
+        } catch {
+            logSink(.error, "Switch failed: \(error.localizedDescription)")
+        }
+    }
+
+    func smartRotateCLI() async {
+        guard isSwitchingId == nil else { return }
+        guard let target = AccountRotation.pickNextForRotation(
+            accounts: accounts,
+            currentRefreshToken: activeCLIRefreshToken
+        ) else {
+            logSink(.warning, "Smart Rotate: no healthy account available")
+            return
+        }
+        let tier = target.tierBadgeText ?? "—"
+        let pct = target.effectiveQuotaPercentage()
+        if isActiveInCLI(target) {
+            logSink(.info, "Smart Rotate: already on best account \(target.email) [\(tier) · \(pct)%]")
+            return
+        }
+        logSink(.step, "Smart Rotate picked \(target.email) [\(tier) · \(pct)%]")
+        await switchToCLI(accountId: target.id)
+    }
+
+    // MARK: - Add / Import / Delete Accounts
+
+    func startOAuthSignIn(openBrowser: Bool = true) async {
+        guard !isSigningIn else { return }
+        isSigningIn = true
+        pendingOAuthCopyOnly = !openBrowser
+        defer {
+            activeOAuthServer?.stop()
+            activeOAuthServer = nil
+            pendingOAuthURL = nil
+            pendingOAuthCopyOnly = false
+            isSigningIn = false
+        }
+
+        let server = OAuthLoopbackServer()
+        do {
+            try server.start()
+            activeOAuthServer = server
+            let authURL = GoogleAPIClient.buildAuthURL(redirectURI: server.redirectURI, state: server.state)
+            pendingOAuthURL = authURL.absoluteString
+
+            if openBrowser {
+                logSink(.step, "Opening Google OAuth in browser (callback port \(server.port))…")
+                NSWorkspace.shared.open(authURL)
+            } else {
+                NSPasteboard.general.clearContents()
+                NSPasteboard.general.setString(authURL.absoluteString, forType: .string)
+                logSink(.step, "Copied Google OAuth link to clipboard (listening on 127.0.0.1:\(server.port))…")
+            }
+
+            let code = try await server.waitForCode(timeoutSeconds: openBrowser ? 180 : 300)
+            logSink(.step, "Authorization code received, exchanging token…")
+            let token = try await GoogleAPIClient.exchangeCode(code, redirectURI: server.redirectURI)
+            let info = try await GoogleAPIClient.fetchUserInfo(accessToken: token.accessToken)
+            var acc = ManagedAccount(email: info.email, name: info.name, token: token)
+            acc = await Self.fetchFreshAccountState(acc)
+            let db = try store.upsert(acc)
+            setSortedAccounts(db.accounts)
+            logSink(.success, "Added account \(acc.email) [\(acc.tierBadgeText ?? "—")]")
+        } catch {
+            logSink(.error, "OAuth sign-in failed: \(error.localizedDescription)")
+        }
+    }
+
+    func copyPendingOAuthURL() {
+        guard let url = pendingOAuthURL else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url, forType: .string)
+        logSink(.info, "Copied OAuth sign-in link to clipboard")
+    }
+
+    func cancelOAuthSignIn() {
+        activeOAuthServer?.stop()
+        activeOAuthServer = nil
+        pendingOAuthURL = nil
+        pendingOAuthCopyOnly = false
+        isSigningIn = false
+        logSink(.info, "Cancelled browser sign-in")
+    }
+
+    func addByRefreshToken(_ rawToken: String) async {
+        let rt = rawToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !rt.isEmpty else { return }
+        logSink(.step, "Validating refresh token…")
+        do {
+            let token = try await GoogleAPIClient.refreshAccessToken(refreshToken: rt)
+            let info = try await GoogleAPIClient.fetchUserInfo(accessToken: token.accessToken)
+            var acc = ManagedAccount(email: info.email, name: info.name, token: token)
+            acc = await Self.fetchFreshAccountState(acc)
+            let db = try store.upsert(acc)
+            setSortedAccounts(db.accounts)
+            logSink(.success, "Added account \(acc.email) [\(acc.tierBadgeText ?? "—")]")
+        } catch {
+            logSink(.error, "Import refresh token failed: \(error.localizedDescription)")
+        }
+    }
+
+    func importFromAntigravityTools() async {
+        logSink(.step, "Importing accounts from ~/.antigravity_tools/accounts…")
+        do {
+            let res = try store.importFromAntigravityTools()
+            setSortedAccounts(store.load().accounts)
+            refreshActiveCLIDetection()
+            logSink(.success, "Antigravity Tools import: \(res.imported) added, \(res.updated) updated (total \(res.total))")
+        } catch {
+            logSink(.error, "Import failed: \(error.localizedDescription)")
+        }
+    }
+
+    // MARK: - Batch Export & Import (agy accounts only)
+
+    func exportAccountsToFile(_ url: URL) {
+        do {
+            let count = try store.exportToFile(url)
+            logSink(.success, "Exported \(count) agy account(s) to \(url.lastPathComponent) (0600)")
+        } catch {
+            logSink(.error, "Export failed: \(error.localizedDescription)")
+        }
+    }
+
+    func copyAccountsExportJSON() {
+        do {
+            let data = try AccountStore.exportAccountsJSON(accounts)
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            logSink(.success, "Copied \(accounts.count) agy account(s) as JSON to clipboard")
+        } catch {
+            logSink(.error, "Copy export failed: \(error.localizedDescription)")
+        }
+    }
+
+    func importAccountsBatch(from data: Data, sourceLabel: String) async {
+        let entries = AccountStore.parseImportEntries(from: data)
+        guard !entries.isEmpty else {
+            logSink(.warning, "No agy accounts or refresh tokens found in \(sourceLabel)")
+            return
+        }
+        logSink(.step, "Importing \(entries.count) account(s) from \(sourceLabel)…")
+
+        let named = entries.filter { $0.email != nil }
+        let unnamed = entries.filter { $0.email == nil }
+
+        var addedCount = 0
+        var updatedCount = 0
+
+        if !named.isEmpty {
+            do {
+                let res = try store.importNamedEntries(named)
+                addedCount += res.imported
+                updatedCount += res.updated
+                setSortedAccounts(store.load().accounts)
+            } catch {
+                logSink(.error, "Batch import save failed: \(error.localizedDescription)")
+                return
+            }
+        }
+
+        // Resolve raw refresh tokens without email via Google userinfo
+        for item in unnamed {
+            do {
+                let token = try await GoogleAPIClient.refreshAccessToken(refreshToken: item.refreshToken)
+                let info = try await GoogleAPIClient.fetchUserInfo(accessToken: token.accessToken)
+                let acc = ManagedAccount(email: info.email, name: info.name, token: token)
+                let existed = accounts.contains { $0.email.lowercased() == info.email.lowercased() }
+                let db = try store.upsert(acc)
+                setSortedAccounts(db.accounts)
+                if existed { updatedCount += 1 } else { addedCount += 1 }
+            } catch {
+                logSink(.warning, "Skipped invalid token in batch: \(error.localizedDescription)")
+            }
+        }
+
+        logSink(.success, "Batch import from \(sourceLabel): \(addedCount) added, \(updatedCount) updated — refreshing quotas…")
+        await refreshAllQuotas()
+    }
+
+    func captureCurrentCLIAccount() async {
+        logSink(.step, "Reading active agy CLI credentials from Keychain…")
+        let snap = await Task.detached(priority: .userInitiated) {
+            CLICredentialStore.readCurrentCLICredentials()
+        }.value
+        guard let snap else {
+            logSink(.warning, "No active agy CLI credentials found in Keychain or ~/.gemini")
+            return
+        }
+        await addByRefreshToken(snap.refreshToken)
+        refreshActiveCLIDetection()
+    }
+
+    func deleteAccount(id: String) {
+        let email = accounts.first(where: { $0.id == id })?.email ?? id
+        do {
+            let db = try store.delete(id: id)
+            setSortedAccounts(db.accounts)
+            logSink(.info, "Removed account \(email)")
+        } catch {
+            logSink(.error, "Failed to remove \(email): \(error.localizedDescription)")
+        }
+    }
+
+    func openVerificationURL(_ raw: String) {
+        guard let safe = GoogleAPIClient.normalizeTrustedGoogleValidationURL(raw),
+              let url = URL(string: safe) else {
+            logSink(.warning, "Verification link is missing or not a trusted Google URL")
+            return
+        }
+        NSWorkspace.shared.open(url)
+        logSink(.info, "Opened Google account verification link in browser")
+    }
+
+    func copyVerificationURL(_ raw: String) {
+        guard let safe = GoogleAPIClient.normalizeTrustedGoogleValidationURL(raw) else {
+            logSink(.warning, "Verification link is missing or not a trusted Google URL")
+            return
+        }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(safe, forType: .string)
+        logSink(.info, "Copied Google account verification link to clipboard")
+    }
+
+    /// Fetches a brand-new short-lived `plt=` verification URL live from Google before opening or copying.
+    func handleFreshVerification(for accountId: String, openInBrowser: Bool) async {
+        guard let account = accounts.first(where: { $0.id == accountId }) else { return }
+        guard !verifyingIds.contains(accountId) else { return }
+        verifyingIds.insert(accountId)
+        defer { verifyingIds.remove(accountId) }
+
+        logSink(.step, "Fetching fresh verification link for \(account.email)…")
+        let updated = await Self.fetchFreshAccountState(account)
+        if let db = try? store.upsert(updated) {
+            setSortedAccounts(db.accounts)
+        }
+
+        if let freshURL = updated.quota?.validationURL {
+            if openInBrowser {
+                openVerificationURL(freshURL)
+            } else {
+                copyVerificationURL(freshURL)
+            }
+        } else if updated.quota?.needsVerification == false && updated.lastError == nil {
+            logSink(.success, "\(account.email) is already verified!")
+        } else if let cached = account.quota?.validationURL {
+            if openInBrowser {
+                openVerificationURL(cached)
+            } else {
+                copyVerificationURL(cached)
+            }
+        } else {
+            logSink(.warning, "Could not obtain verification link for \(account.email)")
+        }
+    }
+}

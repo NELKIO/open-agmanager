@@ -1,0 +1,14 @@
+.build/
+.swiftpm/
+.DS_Store
+*.xcuserstate
+*.xcworkspace/
+dist/
+*.zip
+*.dmg
+*.pkg
+accounts.json
+proxy_config.json
+codex_auth.json
+oauth_client.json
+open-ag-accounts-*.json

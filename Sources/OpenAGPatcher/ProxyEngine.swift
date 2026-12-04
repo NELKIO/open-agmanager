@@ -1,0 +1,357 @@
+import Foundation
+import AppKit
+import OpenAGCore
+
+@MainActor
+final class ProxyEngine: ObservableObject {
+    @Published var config: ProxyConfig
+    @Published var isRunning: Bool = false
+    @Published var activePort: Int = 8317
+    @Published var totalRequests: Int = 0
+    @Published var recentLogs: [ProxyRequestLog] = []
+    @Published var isClaudeCodeLinked: Bool = false
+    @Published var isOpenCodeLinked: Bool = false
+    @Published var isPiLinked: Bool = false
+    @Published var codexAuth: CodexAuthData? = nil
+    @Published var lastBannerMessage: String? = nil
+
+    private let store: ProxyConfigStore
+    private let codexStore: CodexAuthStore
+    private let server: LocalProxyServer
+    private let logSink: (LogLevel, String) -> Void
+    private var latestAccounts: [ManagedAccount] = []
+
+    init(
+        store: ProxyConfigStore = ProxyConfigStore(),
+        codexStore: CodexAuthStore = CodexAuthStore(),
+        logSink: @escaping (LogLevel, String) -> Void,
+        onAccountTokenRefreshed: @escaping @Sendable (ManagedAccount) -> Void
+    ) {
+        self.store = store
+        self.codexStore = codexStore
+        self.logSink = logSink
+        let loaded = store.load()
+        self.config = loaded
+        self.activePort = loaded.port
+        self.codexAuth = codexStore.loadBestAvailable()
+        self.server = LocalProxyServer(config: loaded, codexStore: codexStore)
+        self.isClaudeCodeLinked = ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: loaded.port)
+        self.isOpenCodeLinked = ClientConfigHelper.isOpenCodeConfiguredForProxy(port: loaded.port)
+        self.isPiLinked = ClientConfigHelper.isPiConfiguredForProxy(port: loaded.port)
+
+        self.server.onAccountTokenRefreshed = onAccountTokenRefreshed
+        self.server.onRequestLog = { [weak self] entry in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.totalRequests += 1
+                self.recentLogs.insert(entry, at: 0)
+                if self.recentLogs.count > 80 {
+                    self.recentLogs.removeLast(self.recentLogs.count - 80)
+                }
+            }
+        }
+    }
+
+    func syncAccounts(_ accounts: [ManagedAccount]) {
+        self.latestAccounts = accounts
+        server.updateAccounts(accounts)
+    }
+
+    var baseURL: String {
+        "http://127.0.0.1:\(isRunning ? activePort : config.port)"
+    }
+
+    // MARK: - Server Lifecycle
+
+    func toggleServer() {
+        if isRunning {
+            stopServer()
+        } else {
+            startServer()
+        }
+    }
+
+    func startServer() {
+        guard !isRunning else { return }
+        server.updateConfig(config)
+        do {
+            try server.start(port: config.port)
+            isRunning = true
+            activePort = Int(server.activePort)
+            refreshClientStatuses()
+            logSink(.success, "Local Proxy listening on http://127.0.0.1:\(activePort) (Anthropic /v1/messages + OpenAI /v1/chat/completions)")
+        } catch {
+            isRunning = false
+            logSink(.error, "Failed to start proxy: \(error.localizedDescription)")
+        }
+    }
+
+    func stopServer() {
+        guard isRunning else { return }
+        server.stop()
+        isRunning = false
+        logSink(.info, "Local Proxy stopped")
+    }
+
+    func updatePort(_ newPort: Int) {
+        let clamped = max(1024, min(65535, newPort))
+        guard clamped != config.port else { return }
+        let wasRunning = isRunning
+        if wasRunning { stopServer() }
+        config.port = clamped
+        persistConfig()
+        refreshClientStatuses()
+        if wasRunning { startServer() }
+    }
+
+    func updateDefaultAntigravityModel(_ model: String) {
+        config.defaultAntigravityModel = model
+        persistConfig()
+    }
+
+    func updateDefaultCodexModel(_ model: String) {
+        config.defaultCodexModel = model
+        persistConfig()
+    }
+
+    func setAntigravityEnabled(_ enabled: Bool) {
+        config.antigravityEnabled = enabled
+        if !enabled && config.defaultTargetId == ProxyConfig.antigravityTargetId {
+            reassignDefaultTarget()
+        }
+        persistConfig()
+        logSink(.info, "Antigravity Account Pool \(enabled ? "enabled" : "disabled")")
+    }
+
+    func setCodexEnabled(_ enabled: Bool) {
+        config.codexEnabled = enabled
+        if !enabled && config.defaultTargetId == ProxyConfig.codexTargetId {
+            reassignDefaultTarget()
+        }
+        persistConfig()
+        logSink(.info, "Native Codex \(enabled ? "enabled" : "disabled")")
+    }
+
+    private func reassignDefaultTarget() {
+        if config.codexEnabled {
+            config.defaultTargetId = ProxyConfig.codexTargetId
+        } else if config.antigravityEnabled {
+            config.defaultTargetId = ProxyConfig.antigravityTargetId
+        } else if let first = config.providers.first(where: \.enabled) {
+            config.defaultTargetId = first.id
+        }
+    }
+
+    func reloadCodexAuth() {
+        codexAuth = codexStore.importFromExternalSources() ?? codexStore.loadBestAvailable()
+        if let auth = codexAuth {
+            flashBanner("Codex token loaded (\(auth.email ?? "ChatGPT"))")
+            logSink(.success, "Native Codex ready (\(auth.email ?? "ChatGPT"))")
+        } else {
+            flashBanner("Codex auth not found (~/.codex/auth.json)")
+            logSink(.warning, "Codex auth not found in ~/.codex/auth.json or ~/.config/claude-code-proxy/codex/auth.json")
+        }
+    }
+
+    func updateDefaultTarget(_ targetId: String) {
+        config.defaultTargetId = targetId
+        persistConfig()
+    }
+
+    func updateAPIKey(_ key: String, requireAuth: Bool) {
+        config.apiKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        config.requireAuth = requireAuth
+        persistConfig()
+    }
+
+    // MARK: - Providers & Routing Rules
+
+    func addProvider(_ provider: CustomAPIProvider) {
+        config.providers.append(provider)
+        persistConfig()
+        logSink(.success, "Added custom provider '\(provider.name)' (\(provider.protocolKind.displayName))")
+    }
+
+    func toggleProvider(id: String) {
+        guard let idx = config.providers.firstIndex(where: { $0.id == id }) else { return }
+        config.providers[idx].enabled.toggle()
+        persistConfig()
+    }
+
+    func deleteProvider(id: String) {
+        let name = config.providers.first(where: { $0.id == id })?.name ?? id
+        config.providers.removeAll { $0.id == id }
+        config.modelRoutes.removeAll { $0.targetId == id }
+        if config.defaultTargetId == id {
+            config.defaultTargetId = ProxyConfig.antigravityTargetId
+        }
+        persistConfig()
+        logSink(.info, "Removed custom provider '\(name)'")
+    }
+
+    func addRoute(_ rule: ModelRouteRule) {
+        config.modelRoutes.append(rule)
+        persistConfig()
+        logSink(.info, "Added model route '\(rule.pattern)' → \(targetDisplayName(rule.targetId))")
+    }
+
+    func deleteRoute(id: String) {
+        config.modelRoutes.removeAll { $0.id == id }
+        persistConfig()
+    }
+
+    func targetDisplayName(_ targetId: String) -> String {
+        if targetId == ProxyConfig.antigravityTargetId {
+            return "Antigravity Pool"
+        }
+        if targetId == ProxyConfig.codexTargetId {
+            return "Native Codex"
+        }
+        return config.providers.first(where: { $0.id == targetId })?.name ?? targetId
+    }
+
+    func clearLogs() {
+        recentLogs.removeAll()
+    }
+
+    // MARK: - Client Config Integration (Claude Code / OpenCode / Pi)
+
+    func refreshClientStatuses() {
+        isClaudeCodeLinked = ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: config.port)
+        isOpenCodeLinked = ClientConfigHelper.isOpenCodeConfiguredForProxy(port: config.port)
+        isPiLinked = ClientConfigHelper.isPiConfiguredForProxy(port: config.port)
+    }
+
+    func applyToClaudeCode() {
+        let model = config.activeDefaultModel
+        let models = config.catalogModels(accounts: latestAccounts)
+        do {
+            try ClientConfigHelper.applyToClaudeCode(
+                baseURL: baseURL,
+                apiKey: config.apiKey,
+                model: model,
+                models: models
+            )
+            refreshClientStatuses()
+            flashBanner("Applied to Claude Code (~/.claude/settings.json · \(models.count) models in /model)")
+            logSink(.success, "Configured Claude Code → \(baseURL) (default: \(model), \(models.count) models in /model picker)")
+        } catch {
+            logSink(.error, "Failed to configure Claude Code: \(error.localizedDescription)")
+        }
+    }
+
+    func resetClaudeCodeToPro() {
+        do {
+            try ClientConfigHelper.resetClaudeCodeToPro()
+            refreshClientStatuses()
+            flashBanner("Reset Claude Code to default Pro subscription")
+            logSink(.info, "Cleared proxy overrides from ~/.claude/settings.json")
+        } catch {
+            logSink(.error, "Failed to reset Claude Code: \(error.localizedDescription)")
+        }
+    }
+
+    func applyToOpenCode() {
+        let model = config.activeDefaultModel
+        let models = config.catalogModels(accounts: latestAccounts)
+        do {
+            try ClientConfigHelper.applyToOpenCode(
+                baseURL: baseURL,
+                apiKey: config.apiKey,
+                defaultModel: model,
+                models: models
+            )
+            refreshClientStatuses()
+            flashBanner("Applied to OpenCode (~/.config/opencode/opencode.json · openag/\(model))")
+            logSink(.success, "Configured OpenCode → \(baseURL)/v1 (default: openag/\(model), \(models.count) models)")
+        } catch {
+            logSink(.error, "Failed to configure OpenCode: \(error.localizedDescription)")
+        }
+    }
+
+    func resetOpenCode() {
+        do {
+            try ClientConfigHelper.resetOpenCode()
+            refreshClientStatuses()
+            flashBanner("Removed Open AG Proxy provider from OpenCode")
+            logSink(.info, "Removed openag provider from ~/.config/opencode/opencode.json")
+        } catch {
+            logSink(.error, "Failed to reset OpenCode: \(error.localizedDescription)")
+        }
+    }
+
+    func applyToPi() {
+        let model = config.activeDefaultModel
+        let models = config.catalogModels(accounts: latestAccounts)
+        do {
+            try ClientConfigHelper.applyToPi(
+                baseURL: baseURL,
+                apiKey: config.apiKey,
+                defaultModel: model,
+                models: models
+            )
+            refreshClientStatuses()
+            flashBanner("Applied to Pi (~/.pi/agent/models.json + settings.json · \(model))")
+            logSink(.success, "Configured Pi → \(baseURL) (default: openag/\(model), \(models.count) models)")
+        } catch {
+            logSink(.error, "Failed to configure Pi: \(error.localizedDescription)")
+        }
+    }
+
+    func resetPi() {
+        do {
+            try ClientConfigHelper.resetPi()
+            refreshClientStatuses()
+            flashBanner("Removed Open AG Proxy provider from Pi")
+            logSink(.info, "Removed openag provider from ~/.pi/agent/models.json & settings.json")
+        } catch {
+            logSink(.error, "Failed to reset Pi: \(error.localizedDescription)")
+        }
+    }
+
+    func copyBaseURL() {
+        copyToPasteboard("\(baseURL)/v1")
+        flashBanner("Copied \(baseURL)/v1")
+    }
+
+    private func copyToPasteboard(_ text: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(text, forType: .string)
+    }
+
+    private func flashBanner(_ text: String) {
+        lastBannerMessage = text
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            await MainActor.run {
+                if self?.lastBannerMessage == text {
+                    self?.lastBannerMessage = nil
+                }
+            }
+        }
+    }
+
+    private func persistConfig() {
+        server.updateConfig(config)
+        do {
+            try store.save(config)
+        } catch {
+            logSink(.error, "Failed to save proxy_config.json: \(error.localizedDescription)")
+        }
+        resyncLinkedClients()
+    }
+
+    private func resyncLinkedClients() {
+        let model = config.activeDefaultModel
+        let models = config.catalogModels(accounts: latestAccounts)
+        if isClaudeCodeLinked {
+            try? ClientConfigHelper.applyToClaudeCode(baseURL: baseURL, apiKey: config.apiKey, model: model, models: models)
+        }
+        if isOpenCodeLinked {
+            try? ClientConfigHelper.applyToOpenCode(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models)
+        }
+        if isPiLinked {
+            try? ClientConfigHelper.applyToPi(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models)
+        }
+    }
+}

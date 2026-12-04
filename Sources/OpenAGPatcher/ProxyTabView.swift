@@ -1,0 +1,730 @@
+import SwiftUI
+import OpenAGCore
+
+struct ProxyTabView: View {
+    @ObservedObject var engine: ProxyEngine
+    @ObservedObject var accounts: AccountsEngine
+
+    @State private var portText: String = ""
+    @State private var showAddProvider = false
+    @State private var showAddRoute = false
+
+    // Add Provider fields
+    @State private var provName = ""
+    @State private var provProtocol: ProviderProtocol = .openai
+    @State private var provBaseURL = ""
+    @State private var provAPIKey = ""
+    @State private var provDefaultModel = ""
+
+    // Add Route fields
+    @State private var routePattern = ""
+    @State private var routeTargetId = ProxyConfig.antigravityTargetId
+    @State private var routeRewriteModel = ""
+
+    private let antigravityModels: [(id: String, label: String)] = [
+        ("claude-sonnet-5-5-high", "Claude Sonnet 5.5"),
+        ("claude-opus-5-5-high", "Claude Opus 5.5"),
+        ("gemini-4-neon-high", "Gemini 4 Neon"),
+        ("gemini-4-carbon-high", "Gemini 4 Carbon"),
+        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen"),
+        ("gemini-3-flash", "Gemini 3 Flash")
+    ]
+
+    private let codexModels: [(id: String, label: String)] = [
+        ("gpt-6.2-sol", "GPT 6.2 Sol"),
+        ("gpt-6.2-astra", "GPT 6.2 Astra"),
+        ("gpt-6.1-sol", "GPT 6.1 Sol"),
+        ("gpt-6-luna", "GPT 6 Luna"),
+        ("gpt-5.4", "GPT 5.4"),
+        ("gpt-5.3-codex", "GPT 5.3 Codex")
+    ]
+
+    var body: some View {
+        VStack(spacing: 0) {
+            statusToolbar
+            Divider()
+
+            if let msg = engine.lastBannerMessage {
+                HStack(spacing: 8) {
+                    Image(systemName: "checkmark.circle.fill")
+                        .foregroundStyle(.green)
+                        .font(.system(size: 11.5))
+                    Text(msg)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+                .background(Color.green.opacity(0.09))
+                Divider()
+            }
+
+            ScrollView {
+                VStack(spacing: 12) {
+                    quickConnectCard
+                    upstreamsCard
+                    routingCard
+                    trafficCard
+                }
+                .padding(16)
+            }
+        }
+        .onAppear {
+            portText = String(engine.config.port)
+            engine.refreshClientStatuses()
+        }
+        .sheet(isPresented: $showAddProvider) {
+            addProviderSheet
+        }
+        .sheet(isPresented: $showAddRoute) {
+            addRouteSheet
+        }
+    }
+
+    // MARK: - Top Status Bar
+
+    private var statusToolbar: some View {
+        HStack(spacing: 10) {
+            HStack(spacing: 6) {
+                Circle()
+                    .fill(engine.isRunning ? Color.green : Color.secondary.opacity(0.4))
+                    .frame(width: 8, height: 8)
+
+                Button {
+                    engine.copyBaseURL()
+                } label: {
+                    Text(engine.baseURL)
+                        .font(.system(size: 12, weight: .medium, design: .monospaced))
+                        .foregroundStyle(engine.isRunning ? .primary : .secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Click to copy base URL")
+
+                if engine.isRunning {
+                    Text("LIVE")
+                        .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                        .foregroundStyle(.green)
+                        .padding(.horizontal, 5)
+                        .padding(.vertical, 1.5)
+                        .background(Color.green.opacity(0.14), in: Capsule())
+                }
+            }
+
+            Spacer()
+
+            HStack(spacing: 4) {
+                Text("Port")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                TextField("8317", text: $portText)
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    .frame(width: 58)
+                    .onSubmit {
+                        if let p = Int(portText) {
+                            engine.updatePort(p)
+                            portText = String(engine.config.port)
+                        }
+                    }
+            }
+
+            Button {
+                if let p = Int(portText), p != engine.config.port {
+                    engine.updatePort(p)
+                }
+                engine.toggleServer()
+            } label: {
+                Label(engine.isRunning ? "Stop Proxy" : "Start Proxy",
+                      systemImage: engine.isRunning ? "stop.fill" : "play.fill")
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(engine.isRunning ? .orange : .green)
+            .controlSize(.small)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+    }
+
+    // MARK: - Quick Connect (Claude Code / OpenCode / Pi)
+
+    private var quickConnectCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Client Integration", systemImage: "cable.connector")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Text("Default model: \(engine.config.activeDefaultModel)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Button {
+                    engine.copyBaseURL()
+                } label: {
+                    Label("Copy URL", systemImage: "link")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.mini)
+            }
+
+            HStack(spacing: 8) {
+                clientApplyButton(
+                    name: "Claude Code",
+                    isLinked: engine.isClaudeCodeLinked,
+                    onApply: { engine.applyToClaudeCode() },
+                    onReset: { engine.resetClaudeCodeToPro() }
+                )
+
+                clientApplyButton(
+                    name: "OpenCode",
+                    isLinked: engine.isOpenCodeLinked,
+                    onApply: { engine.applyToOpenCode() },
+                    onReset: { engine.resetOpenCode() }
+                )
+
+                clientApplyButton(
+                    name: "Pi",
+                    isLinked: engine.isPiLinked,
+                    onApply: { engine.applyToPi() },
+                    onReset: { engine.resetPi() }
+                )
+
+                Spacer()
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    private func clientApplyButton(
+        name: String,
+        isLinked: Bool,
+        onApply: @escaping () -> Void,
+        onReset: @escaping () -> Void
+    ) -> some View {
+        HStack(spacing: 4) {
+            Button(action: onApply) {
+                Label(
+                    isLinked ? "\(name) Linked" : "Apply to \(name)",
+                    systemImage: isLinked ? "checkmark.circle.fill" : "arrow.right.circle.fill"
+                )
+            }
+            .buttonStyle(.borderedProminent)
+            .tint(isLinked ? .green : .indigo)
+            .controlSize(.small)
+
+            if isLinked {
+                Button(action: onReset) {
+                    Image(systemName: "arrow.uturn.backward")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Reset \(name) proxy configuration")
+            }
+        }
+    }
+
+    // MARK: - Upstreams (Antigravity Pool + Custom API Providers)
+
+    private var upstreamsCard: some View {
+        let healthyAccounts = accounts.accounts.filter(\.isHealthyForUse)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Upstream Providers", systemImage: "network")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Button {
+                    resetProviderForm()
+                    showAddProvider = true
+                } label: {
+                    Label("Add Provider", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            // Built-in Antigravity Pool row
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.indigo.opacity(engine.config.antigravityEnabled ? 0.14 : 0.06))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "sparkles")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(engine.config.antigravityEnabled ? .indigo : .secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Antigravity Account Pool")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(engine.config.antigravityEnabled ? .primary : .secondary)
+                        Text("\(healthyAccounts.count) ready")
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(healthyAccounts.isEmpty ? .orange : .green)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .background((healthyAccounts.isEmpty ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+                        if engine.config.antigravityEnabled && engine.config.defaultTargetId == ProxyConfig.antigravityTargetId {
+                            Text("DEFAULT")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.indigo.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text("Auto-rotates non-trial Pro accounts & fails over on 429/403")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Picker("Default", selection: Binding(
+                    get: { engine.config.defaultAntigravityModel },
+                    set: { engine.updateDefaultAntigravityModel($0) }
+                )) {
+                    ForEach(antigravityModels, id: \.id) { item in
+                        Text(item.label).tag(item.id)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 145)
+                .disabled(!engine.config.antigravityEnabled)
+
+                if engine.config.antigravityEnabled && engine.config.defaultTargetId != ProxyConfig.antigravityTargetId {
+                    Button("Set Default") {
+                        engine.updateDefaultTarget(ProxyConfig.antigravityTargetId)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Toggle("", isOn: Binding(
+                    get: { engine.config.antigravityEnabled },
+                    set: { engine.setAntigravityEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
+
+            // Built-in Native Codex (ChatGPT Subscription — replaces external daemon)
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.green.opacity(engine.config.codexEnabled ? 0.14 : 0.06))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "cpu.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(engine.config.codexEnabled ? .green : .secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Native Codex (ChatGPT)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(engine.config.codexEnabled ? .primary : .secondary)
+                        if let auth = engine.codexAuth {
+                            Text(auth.email ?? "Connected")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.green)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.green.opacity(0.14), in: Capsule())
+                        } else {
+                            Text("No token")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
+                        if engine.config.codexEnabled && engine.config.defaultTargetId == ProxyConfig.codexTargetId {
+                            Text("DEFAULT")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.indigo.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text("Direct ChatGPT Responses API · auto-refreshes OAuth (no external daemon)")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Picker("Codex Model", selection: Binding(
+                    get: { engine.config.defaultCodexModel },
+                    set: { engine.updateDefaultCodexModel($0) }
+                )) {
+                    ForEach(codexModels, id: \.id) { item in
+                        Text(item.label).tag(item.id)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 128)
+                .disabled(!engine.config.codexEnabled)
+
+                Button {
+                    engine.reloadCodexAuth()
+                } label: {
+                    Image(systemName: "arrow.clockwise")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Reload Codex OAuth token from ~/.codex/auth.json")
+
+                if engine.config.codexEnabled && engine.config.defaultTargetId != ProxyConfig.codexTargetId {
+                    Button("Set Default") {
+                        engine.updateDefaultTarget(ProxyConfig.codexTargetId)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Toggle("", isOn: Binding(
+                    get: { engine.config.codexEnabled },
+                    set: { engine.setCodexEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
+
+            // Custom Providers
+            ForEach(engine.config.providers) { prov in
+                HStack(spacing: 10) {
+                    ZStack {
+                        RoundedRectangle(cornerRadius: 8, style: .continuous)
+                            .fill(Color.teal.opacity(0.14))
+                            .frame(width: 30, height: 30)
+                        Image(systemName: "key.fill")
+                            .font(.system(size: 12, weight: .semibold))
+                            .foregroundStyle(.teal)
+                    }
+
+                    VStack(alignment: .leading, spacing: 2) {
+                        HStack(spacing: 6) {
+                            Text(prov.name)
+                                .font(.system(size: 12.5, weight: .semibold))
+                                .foregroundStyle(prov.enabled ? .primary : .secondary)
+                            Text(prov.protocolKind == .anthropic ? "Anthropic" : "OpenAI")
+                                .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.secondary.opacity(0.12), in: Capsule())
+                            if engine.config.defaultTargetId == prov.id {
+                                Text("DEFAULT")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.indigo)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.indigo.opacity(0.14), in: Capsule())
+                            }
+                        }
+                        Text("\(prov.normalizedBaseURL)\(prov.defaultModel.isEmpty ? "" : " · \(prov.defaultModel)")")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                    }
+
+                    Spacer()
+
+                    if prov.enabled && engine.config.defaultTargetId != prov.id {
+                        Button("Set Default") {
+                            engine.updateDefaultTarget(prov.id)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+
+                    Toggle("", isOn: Binding(
+                        get: { prov.enabled },
+                        set: { _ in engine.toggleProvider(id: prov.id) }
+                    ))
+                    .toggleStyle(.switch)
+                    .labelsHidden()
+                    .controlSize(.small)
+
+                    Button {
+                        engine.deleteProvider(id: prov.id)
+                    } label: {
+                        Image(systemName: "trash")
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Remove provider")
+                }
+                .padding(10)
+                .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    // MARK: - Model Routing Rules
+
+    private var routingCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Model Routing Rules", systemImage: "arrow.triangle.branch")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Button {
+                    routePattern = ""
+                    routeTargetId = ProxyConfig.antigravityTargetId
+                    routeRewriteModel = ""
+                    showAddRoute = true
+                } label: {
+                    Label("Add Rule", systemImage: "plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+
+            if engine.config.modelRoutes.isEmpty {
+                Text("All models route to the default upstream (\(engine.targetDisplayName(engine.config.defaultTargetId))). Add rules to route prefixes like deepseek* or gpt-* to a specific provider.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+            } else {
+                ForEach(engine.config.modelRoutes) { rule in
+                    HStack(spacing: 8) {
+                        Text(rule.pattern)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 2)
+                            .background(Color.accentColor.opacity(0.12), in: RoundedRectangle(cornerRadius: 5))
+                        Image(systemName: "arrow.right")
+                            .font(.system(size: 10))
+                            .foregroundStyle(.tertiary)
+                        Text(engine.targetDisplayName(rule.targetId))
+                            .font(.system(size: 11.5, weight: .medium))
+                        if let rw = rule.targetModel, !rw.isEmpty {
+                            Text("as \(rw)")
+                                .font(.system(size: 11, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                        Spacer()
+                        Button {
+                            engine.deleteRoute(id: rule.id)
+                        } label: {
+                            Image(systemName: "xmark")
+                                .font(.system(size: 10))
+                                .foregroundStyle(.secondary)
+                        }
+                        .buttonStyle(.plain)
+                    }
+                    .padding(.vertical, 3)
+                }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    // MARK: - Live Traffic
+
+    private var trafficCard: some View {
+        VStack(alignment: .leading, spacing: 8) {
+            HStack {
+                Label("Recent Requests", systemImage: "waveform.path.ecg")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Text("\(engine.totalRequests)")
+                    .font(.system(size: 10.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1)
+                    .background(Color.secondary.opacity(0.12), in: Capsule())
+                Spacer()
+                if !engine.recentLogs.isEmpty {
+                    Button("Clear") { engine.clearLogs() }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            if engine.recentLogs.isEmpty {
+                Text(engine.isRunning
+                     ? "Listening for requests on \(engine.baseURL)…"
+                     : "Start the proxy to serve Claude Code, OpenCode, Pi, or OpenAI/Anthropic clients.")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.tertiary)
+            } else {
+                VStack(spacing: 4) {
+                    ForEach(engine.recentLogs.prefix(12)) { log in
+                        HStack(spacing: 8) {
+                            Text("\(log.statusCode)")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(log.statusCode < 300 ? .green : .orange)
+                                .frame(width: 30, alignment: .leading)
+                            Text(log.requestedModel)
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .lineLimit(1)
+                            Image(systemName: "arrow.right")
+                                .font(.system(size: 9))
+                                .foregroundStyle(.tertiary)
+                            Text(log.routeLabel)
+                                .font(.system(size: 10.5))
+                                .foregroundStyle(.secondary)
+                                .lineLimit(1)
+                                .truncationMode(.middle)
+                            Spacer()
+                            Text("\(log.durationMs) ms")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
+        .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    // MARK: - Sheets
+
+    private var addProviderSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Custom API Provider")
+                .font(.system(size: 15, weight: .semibold))
+
+            HStack(spacing: 6) {
+                Text("Presets:")
+                    .font(.system(size: 11))
+                    .foregroundStyle(.secondary)
+                Button("DeepSeek") {
+                    provName = "DeepSeek"
+                    provProtocol = .openai
+                    provBaseURL = "https://api.deepseek.com"
+                    provDefaultModel = "deepseek-v4-pro"
+                }
+                .controlSize(.mini)
+                Button("OpenRouter") {
+                    provName = "OpenRouter"
+                    provProtocol = .openai
+                    provBaseURL = "https://openrouter.ai/api/v1"
+                    provDefaultModel = "anthropic/claude-sonnet-4"
+                }
+                .controlSize(.mini)
+                Button("Anthropic API") {
+                    provName = "Anthropic Custom"
+                    provProtocol = .anthropic
+                    provBaseURL = "https://api.anthropic.com"
+                    provDefaultModel = "claude-sonnet-4-5"
+                }
+                .controlSize(.mini)
+            }
+
+            Form {
+                TextField("Name", text: $provName)
+                Picker("Protocol", selection: $provProtocol) {
+                    ForEach(ProviderProtocol.allCases) { proto in
+                        Text(proto.displayName).tag(proto)
+                    }
+                }
+                TextField("Base URL", text: $provBaseURL)
+                    .font(.system(size: 12, design: .monospaced))
+                SecureField("API Key", text: $provAPIKey)
+                TextField("Default Model", text: $provDefaultModel)
+                    .font(.system(size: 12, design: .monospaced))
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { showAddProvider = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Add") {
+                    let p = CustomAPIProvider(
+                        name: provName.trimmingCharacters(in: .whitespacesAndNewlines),
+                        protocolKind: provProtocol,
+                        baseURL: provBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
+                        apiKey: provAPIKey.trimmingCharacters(in: .whitespacesAndNewlines),
+                        defaultModel: provDefaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                    engine.addProvider(p)
+                    showAddProvider = false
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(provName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
+                          provBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 440)
+    }
+
+    private var addRouteSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Text("Add Model Route Rule")
+                .font(.system(size: 15, weight: .semibold))
+            Text("Route matching model prefixes (e.g. deepseek*, gpt-*, claude-opus*) to a specific upstream.")
+                .font(.system(size: 11.5))
+                .foregroundStyle(.secondary)
+
+            Form {
+                TextField("Model pattern (e.g. deepseek*)", text: $routePattern)
+                    .font(.system(size: 12, design: .monospaced))
+                Picker("Target", selection: $routeTargetId) {
+                    Text("Antigravity Pool").tag(ProxyConfig.antigravityTargetId)
+                    Text("Native Codex (ChatGPT)").tag(ProxyConfig.codexTargetId)
+                    ForEach(engine.config.providers.filter(\.enabled)) { prov in
+                        Text(prov.name).tag(prov.id)
+                    }
+                }
+                TextField("Rewrite model (optional)", text: $routeRewriteModel)
+                    .font(.system(size: 12, design: .monospaced))
+            }
+            .formStyle(.grouped)
+
+            HStack {
+                Spacer()
+                Button("Cancel") { showAddRoute = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Add Rule") {
+                    let rule = ModelRouteRule(
+                        pattern: routePattern.trimmingCharacters(in: .whitespacesAndNewlines),
+                        targetId: routeTargetId,
+                        targetModel: routeRewriteModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? nil : routeRewriteModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                    )
+                    engine.addRoute(rule)
+                    showAddRoute = false
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(routePattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .keyboardShortcut(.defaultAction)
+            }
+        }
+        .padding(18)
+        .frame(width: 420)
+    }
+
+    private func resetProviderForm() {
+        provName = ""
+        provProtocol = .openai
+        provBaseURL = ""
+        provAPIKey = ""
+        provDefaultModel = ""
+    }
+}

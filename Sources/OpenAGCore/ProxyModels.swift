@@ -1,0 +1,826 @@
+import Foundation
+
+// MARK: - Proxy Configuration Models
+
+public enum ProviderProtocol: String, Codable, CaseIterable, Identifiable, Sendable {
+    case openai = "openai"
+    case anthropic = "anthropic"
+
+    public var id: String { rawValue }
+
+    public var displayName: String {
+        switch self {
+        case .openai: return "OpenAI-compatible"
+        case .anthropic: return "Anthropic-compatible"
+        }
+    }
+}
+
+public struct CustomAPIProvider: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var name: String
+    public var protocolKind: ProviderProtocol
+    public var baseURL: String
+    public var apiKey: String
+    public var defaultModel: String
+    public var enabled: Bool
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        name: String,
+        protocolKind: ProviderProtocol = .openai,
+        baseURL: String,
+        apiKey: String = "",
+        defaultModel: String = "",
+        enabled: Bool = true
+    ) {
+        self.id = id
+        self.name = name
+        self.protocolKind = protocolKind
+        self.baseURL = baseURL
+        self.apiKey = apiKey
+        self.defaultModel = defaultModel
+        self.enabled = enabled
+    }
+
+    public var normalizedBaseURL: String {
+        var s = baseURL.trimmingCharacters(in: .whitespacesAndNewlines)
+        while s.hasSuffix("/") { s.removeLast() }
+        return s
+    }
+}
+
+public struct ModelRouteRule: Codable, Equatable, Identifiable, Sendable {
+    public var id: String
+    public var pattern: String // prefix match (case-insensitive) or "*" wildcard
+    public var targetId: String // "antigravity" or CustomAPIProvider.id
+    public var targetModel: String? // optional model rewrite
+
+    public init(
+        id: String = UUID().uuidString.lowercased(),
+        pattern: String,
+        targetId: String,
+        targetModel: String? = nil
+    ) {
+        self.id = id
+        self.pattern = pattern
+        self.targetId = targetId
+        self.targetModel = targetModel
+    }
+
+    public func matches(model: String) -> Bool {
+        let p = pattern.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !p.isEmpty else { return false }
+        let m = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if p == "*" { return true }
+        if p.hasSuffix("*") {
+            return m.hasPrefix(String(p.dropLast()))
+        }
+        return m == p || m.hasPrefix(p)
+    }
+}
+
+public struct CatalogModel: Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let providerLabel: String
+    public let reasoning: Bool
+    public let behavesAs: String
+
+    public init(
+        id: String,
+        name: String,
+        providerLabel: String,
+        reasoning: Bool = true,
+        behavesAs: String = "claude-sonnet-4-6"
+    ) {
+        self.id = id
+        self.name = name
+        self.providerLabel = providerLabel
+        self.reasoning = reasoning
+        self.behavesAs = behavesAs
+    }
+}
+
+public struct ProxyConfig: Codable, Equatable, Sendable {
+    public static let antigravityTargetId = "antigravity"
+    public static let codexTargetId = "codex"
+
+    public var port: Int
+    public var apiKey: String
+    public var requireAuth: Bool
+    public var defaultTargetId: String
+    public var defaultAntigravityModel: String
+    public var defaultCodexModel: String
+    public var antigravityEnabled: Bool
+    public var codexEnabled: Bool
+    public var providers: [CustomAPIProvider]
+    public var modelRoutes: [ModelRouteRule]
+
+    public init(
+        port: Int = 8317,
+        apiKey: String = "sk-openag-local",
+        requireAuth: Bool = false,
+        defaultTargetId: String = ProxyConfig.antigravityTargetId,
+        defaultAntigravityModel: String = "claude-sonnet-5-5-high",
+        defaultCodexModel: String = "gpt-6.2-sol",
+        antigravityEnabled: Bool = true,
+        codexEnabled: Bool = true,
+        providers: [CustomAPIProvider] = [],
+        modelRoutes: [ModelRouteRule] = []
+    ) {
+        self.port = max(1024, min(65535, port))
+        self.apiKey = apiKey
+        self.requireAuth = requireAuth
+        self.defaultTargetId = defaultTargetId
+        self.defaultAntigravityModel = defaultAntigravityModel
+        self.defaultCodexModel = defaultCodexModel
+        self.antigravityEnabled = antigravityEnabled
+        self.codexEnabled = codexEnabled
+        self.providers = providers
+        self.modelRoutes = modelRoutes
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.port = max(1024, min(65535, try c.decodeIfPresent(Int.self, forKey: .port) ?? 8317))
+        self.apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? "sk-openag-local"
+        self.requireAuth = try c.decodeIfPresent(Bool.self, forKey: .requireAuth) ?? false
+        self.defaultTargetId = try c.decodeIfPresent(String.self, forKey: .defaultTargetId) ?? Self.antigravityTargetId
+        self.defaultAntigravityModel = try c.decodeIfPresent(String.self, forKey: .defaultAntigravityModel) ?? "claude-sonnet-5-5-high"
+        self.defaultCodexModel = try c.decodeIfPresent(String.self, forKey: .defaultCodexModel) ?? "gpt-6.2-sol"
+        self.antigravityEnabled = try c.decodeIfPresent(Bool.self, forKey: .antigravityEnabled) ?? true
+        self.codexEnabled = try c.decodeIfPresent(Bool.self, forKey: .codexEnabled) ?? true
+        self.providers = try c.decodeIfPresent([CustomAPIProvider].self, forKey: .providers) ?? []
+        self.modelRoutes = try c.decodeIfPresent([ModelRouteRule].self, forKey: .modelRoutes) ?? []
+    }
+
+    public var baseURL: String {
+        "http://127.0.0.1:\(port)"
+    }
+
+    public func isTargetEnabled(_ targetId: String) -> Bool {
+        if targetId == Self.antigravityTargetId { return antigravityEnabled }
+        if targetId == Self.codexTargetId { return codexEnabled }
+        return providers.contains(where: { $0.id == targetId && $0.enabled })
+    }
+
+    public var activeDefaultModel: String {
+        if defaultTargetId == Self.codexTargetId && codexEnabled {
+            return defaultCodexModel
+        }
+        if defaultTargetId == Self.antigravityTargetId && antigravityEnabled {
+            return defaultAntigravityModel
+        }
+        if let prov = providers.first(where: { $0.id == defaultTargetId && $0.enabled }),
+           !prov.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return prov.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        if codexEnabled { return defaultCodexModel }
+        if antigravityEnabled { return defaultAntigravityModel }
+        if let first = providers.first(where: { $0.enabled && !$0.defaultModel.isEmpty }) {
+            return first.defaultModel
+        }
+        return defaultAntigravityModel
+    }
+
+    public func catalogModels(accounts: [ManagedAccount] = []) -> [CatalogModel] {
+        var list: [CatalogModel] = []
+        var seenIds = Set<String>()
+        var seenAntigravityFamilies = Set<String>()
+
+        func normalizeFamily(_ id: String) -> String {
+            var s = id.lowercased()
+            for suffix in ["-xhigh", "-high", "-medium", "-low"] {
+                if s.hasSuffix(suffix) {
+                    s = String(s.dropLast(suffix.count))
+                    break
+                }
+            }
+            return s
+        }
+
+        func add(_ item: CatalogModel, trackAGFamily: Bool = false) {
+            let key = item.id.lowercased()
+            guard !key.isEmpty, !seenIds.contains(key) else { return }
+            if trackAGFamily {
+                let fam = normalizeFamily(key)
+                guard !seenAntigravityFamilies.contains(fam) else { return }
+                seenAntigravityFamilies.insert(fam)
+            }
+            seenIds.insert(key)
+            list.append(item)
+        }
+
+        if antigravityEnabled {
+            add(CatalogModel(id: "gemini-4-neon-high", name: "Gemini 4 Neon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
+            add(CatalogModel(id: "gemini-4-carbon-high", name: "Gemini 4 Carbon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
+            add(CatalogModel(id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
+            add(CatalogModel(id: "claude-opus-5-5-high", name: "Claude Opus 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
+            add(CatalogModel(id: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
+            add(CatalogModel(id: "gemini-3-flash", name: "Gemini 3 Flash", providerLabel: "Antigravity", reasoning: false, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
+        }
+
+        if codexEnabled {
+            add(CatalogModel(id: "gpt-6.2-sol", name: "GPT 6.2 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
+            add(CatalogModel(id: "gpt-6.2-astra", name: "GPT 6.2 Astra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
+            add(CatalogModel(id: "gpt-6.1-sol", name: "GPT 6.1 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
+            add(CatalogModel(id: "gpt-6-luna", name: "GPT 6 Luna", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
+            add(CatalogModel(id: "gpt-5.4", name: "GPT 5.4", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
+            add(CatalogModel(id: "gpt-5.3-codex", name: "GPT 5.3 Codex", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
+        }
+
+        for prov in providers where prov.enabled {
+            let m = prov.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            let provLower = "\(prov.name) \(prov.baseURL)".lowercased()
+            let isDeepSeek = provLower.contains("deepseek")
+
+            if isDeepSeek {
+                add(CatalogModel(id: "deepseek-v4-pro", name: "DeepSeek V4 Pro", providerLabel: prov.name, reasoning: true, behavesAs: "claude-opus-4-8"))
+                add(CatalogModel(id: "deepseek-flash", name: "DeepSeek V4.1 Flash", providerLabel: prov.name, reasoning: true, behavesAs: "claude-sonnet-4-6"))
+            }
+
+            if !m.isEmpty {
+                let lower = m.lowercased()
+                // Skip legacy DeepSeek aliases when modern V4 models are already registered
+                if isDeepSeek && (lower == "deepseek-chat" || lower == "deepseek-reasoner") {
+                    continue
+                }
+                let isReasoning = lower.contains("reasoner") || lower.contains("v4-pro") || lower.contains("opus") || lower.contains("sonnet") || lower.contains("gpt-6") || lower.contains("gemini-4")
+                let behaves = (lower.contains("opus") || lower.contains("v4-pro") || lower.contains("reasoner") || lower.contains("6.2-sol")) ? "claude-opus-4-8" : "claude-sonnet-4-6"
+                let niceName: String
+                if lower == "deepseek-v4-pro" { niceName = "DeepSeek V4 Pro" }
+                else if lower == "deepseek-flash" { niceName = "DeepSeek V4.1 Flash" }
+                else if lower == "claude-opus-5-5" { niceName = "Claude Opus 5.5" }
+                else { niceName = m }
+                add(CatalogModel(id: m, name: niceName, providerLabel: prov.name, reasoning: isReasoning, behavesAs: behaves))
+            }
+        }
+
+        if antigravityEnabled {
+            for acc in accounts {
+                for m in acc.quota?.models ?? [] {
+                    add(CatalogModel(id: m.name, name: m.label, providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
+                }
+            }
+        }
+        return list
+    }
+
+    public func resolveRoute(for requestedModel: String) -> (targetId: String, mappedModel: String) {
+        let trimmed = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        let lower = trimmed.lowercased()
+
+        // 1. Explicit user routing rules always take top priority (if target is enabled)
+        for rule in modelRoutes where rule.matches(model: trimmed) {
+            if isTargetEnabled(rule.targetId) {
+                let mapped = (rule.targetModel?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? trimmed
+                return (rule.targetId, mapped)
+            }
+        }
+
+        // 2. Exact match on an enabled custom provider's default model (e.g. "deepseek-chat", "claude-opus-5-5")
+        if !lower.isEmpty,
+           let matchedProvider = providers.first(where: {
+               $0.enabled && !$0.defaultModel.isEmpty && $0.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == lower
+           }) {
+            return (matchedProvider.id, trimmed)
+        }
+
+        // 3. Family auto-routing for DeepSeek custom providers (deepseek-chat, deepseek-reasoner, etc.)
+        if lower.hasPrefix("deepseek"),
+           let dsProvider = providers.first(where: {
+               $0.enabled && ($0.baseURL.lowercased().contains("deepseek") || $0.name.lowercased().contains("deepseek"))
+           }) {
+            return (dsProvider.id, trimmed)
+        }
+
+        // 4. Built-in families (only when enabled)
+        if codexEnabled && (lower.hasPrefix("gpt-5") || lower.hasPrefix("gpt-6") || lower.hasPrefix("codex")) {
+            return (Self.codexTargetId, trimmed)
+        }
+        if antigravityEnabled && (lower.hasPrefix("gemini-4-") || lower == "gemini-3-flash" || lower.hasSuffix("-high") || lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-xhigh")) {
+            if lower.hasPrefix("gemini-") || lower.hasPrefix("claude-") {
+                return (Self.antigravityTargetId, trimmed)
+            }
+        }
+
+        // 5. Default upstream target (if enabled)
+        if isTargetEnabled(defaultTargetId) {
+            if defaultTargetId == Self.codexTargetId {
+                return (Self.codexTargetId, trimmed.isEmpty ? defaultCodexModel : trimmed)
+            }
+            if defaultTargetId == Self.antigravityTargetId {
+                return (Self.antigravityTargetId, trimmed)
+            }
+            if let prov = providers.first(where: { $0.id == defaultTargetId && $0.enabled }) {
+                return (prov.id, trimmed.isEmpty ? prov.defaultModel : trimmed)
+            }
+        }
+
+        // 6. Fallback to any enabled upstream
+        if antigravityEnabled { return (Self.antigravityTargetId, trimmed) }
+        if codexEnabled { return (Self.codexTargetId, trimmed.isEmpty ? defaultCodexModel : trimmed) }
+        if let prov = providers.first(where: \.enabled) {
+            return (prov.id, trimmed.isEmpty ? prov.defaultModel : trimmed)
+        }
+        return ("", trimmed)
+    }
+
+    public func provider(for id: String) -> CustomAPIProvider? {
+        providers.first { $0.id == id && $0.enabled }
+    }
+}
+
+public struct ProxyRequestLog: Identifiable, Equatable, Sendable {
+    public let id: UUID
+    public let timestamp: Date
+    public let method: String
+    public let path: String
+    public let requestedModel: String
+    public let resolvedModel: String
+    public let routeLabel: String
+    public let statusCode: Int
+    public let durationMs: Int
+    public let error: String?
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Date = Date(),
+        method: String,
+        path: String,
+        requestedModel: String,
+        resolvedModel: String,
+        routeLabel: String,
+        statusCode: Int,
+        durationMs: Int,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.method = method
+        self.path = path
+        self.requestedModel = requestedModel
+        self.resolvedModel = resolvedModel
+        self.routeLabel = routeLabel
+        self.statusCode = statusCode
+        self.durationMs = durationMs
+        self.error = error
+    }
+}
+
+// MARK: - Persistence
+
+public final class ProxyConfigStore: Sendable {
+    public let fileURL: URL
+
+    public static var defaultFileURL: URL {
+        let appSupport = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
+            ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
+        return appSupport
+            .appendingPathComponent("OpenAGPatcher", isDirectory: true)
+            .appendingPathComponent("proxy_config.json")
+    }
+
+    public init(fileURL: URL = ProxyConfigStore.defaultFileURL) {
+        self.fileURL = fileURL
+    }
+
+    public func load() -> ProxyConfig {
+        guard let data = try? Data(contentsOf: fileURL),
+              let cfg = try? JSONDecoder().decode(ProxyConfig.self, from: data) else {
+            return ProxyConfig()
+        }
+        return cfg
+    }
+
+    public func save(_ config: ProxyConfig) throws {
+        let dir = fileURL.deletingLastPathComponent()
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try enc.encode(config)
+
+        let tmp = dir.appendingPathComponent(".proxy_config.json.tmp.\(UUID().uuidString)")
+        try data.write(to: tmp, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+        _ = try FileManager.default.replaceItemAt(fileURL, withItemAt: tmp)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+    }
+}
+
+// MARK: - Client Configuration Helpers (Claude Code / OpenCode / Pi)
+
+public enum ClientConfigHelper {
+    private static let managedClaudeEnvKeys: [String] = [
+        "ANTHROPIC_BASE_URL",
+        "ANTHROPIC_API_KEY",
+        "ANTHROPIC_AUTH_TOKEN",
+        "ANTHROPIC_MODEL",
+        "ANTHROPIC_DEFAULT_OPUS_MODEL",
+        "ANTHROPIC_DEFAULT_SONNET_MODEL",
+        "ANTHROPIC_DEFAULT_HAIKU_MODEL",
+        "ANTHROPIC_SMALL_FAST_MODEL",
+        "CLAUDE_CODE_OAUTH_TOKEN",
+        "CLAUDE_CODE_AUTO_COMPACT_WINDOW",
+        "CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC",
+        "CLAUDE_CODE_DISABLE_NONSTREAMING_FALLBACK"
+    ]
+
+    public static func isClaudeCodeConfiguredForProxy(
+        port: Int,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let path = homeDirectory.appendingPathComponent(".claude/settings.json")
+        guard let data = try? Data(contentsOf: path),
+              let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let env = obj["env"] as? [String: Any],
+              let base = env["ANTHROPIC_BASE_URL"] as? String else {
+            return false
+        }
+        let cleaned = base.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return cleaned == "http://127.0.0.1:\(port)"
+    }
+
+    public static func applyToClaudeCode(
+        baseURL: String,
+        apiKey: String,
+        model: String,
+        models: [CatalogModel] = [],
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        let claudeDir = homeDirectory.appendingPathComponent(".claude", isDirectory: true)
+        try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
+        let settingsURL = claudeDir.appendingPathComponent("settings.json")
+
+        var root: [String: Any] = [:]
+        if let existing = try? Data(contentsOf: settingsURL),
+           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+            root = parsed
+            let backupURL = claudeDir.appendingPathComponent("settings.openag.bak")
+            if !FileManager.default.fileExists(atPath: backupURL.path) {
+                try? existing.write(to: backupURL)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+            }
+        }
+
+        var env = (root["env"] as? [String: Any]) ?? [:]
+        for k in managedClaudeEnvKeys {
+            env.removeValue(forKey: k)
+        }
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let effectiveKey = apiKey.isEmpty ? "sk-openag-local" : apiKey
+        let effectiveModel = model.isEmpty ? "claude-sonnet-5-5-high" : model
+
+        env["ANTHROPIC_BASE_URL"] = cleanBase
+        env["ANTHROPIC_API_KEY"] = effectiveKey
+        env["ANTHROPIC_MODEL"] = effectiveModel
+        env["CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC"] = "1"
+        root["env"] = env
+        root["model"] = effectiveModel
+
+        // Populate Claude Code's native /model picker so every enabled proxy model is switchable mid-chat
+        if !models.isEmpty {
+            let pickerOptions: [[String: Any]] = models.map { item in
+                [
+                    "model": item.id,
+                    "label": "\(item.name) · \(item.providerLabel)",
+                    "description": item.id,
+                    "behavesAs": item.behavesAs
+                ]
+            }
+            root["modelPicker"] = [
+                "replaceBuiltInOptions": true,
+                "options": pickerOptions
+            ]
+        }
+
+        try writeJSONAtomic(root, to: settingsURL)
+
+        // Sync ~/.claude/provider-switch/env.sh if user has Claude Switch sourced from .zshrc
+        let switchEnvURL = claudeDir.appendingPathComponent("provider-switch/env.sh")
+        if FileManager.default.fileExists(atPath: switchEnvURL.path) {
+            let lines = [
+                "# Managed by Open AG Patcher Proxy",
+                "unset " + managedClaudeEnvKeys.joined(separator: " "),
+                "export ANTHROPIC_BASE_URL=\(shellQuote(cleanBase))",
+                "export ANTHROPIC_API_KEY=\(shellQuote(effectiveKey))",
+                "export ANTHROPIC_MODEL=\(shellQuote(effectiveModel))",
+                "export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"
+            ]
+            try writeDataAtomic(Data((lines.joined(separator: "\n") + "\n").utf8), to: switchEnvURL)
+        }
+    }
+
+    public static func resetClaudeCodeToPro(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        let claudeDir = homeDirectory.appendingPathComponent(".claude", isDirectory: true)
+        let settingsURL = claudeDir.appendingPathComponent("settings.json")
+        if let existing = try? Data(contentsOf: settingsURL),
+           var root = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] {
+            if var env = root["env"] as? [String: Any] {
+                for k in managedClaudeEnvKeys {
+                    env.removeValue(forKey: k)
+                }
+                root["env"] = env
+            }
+            root.removeValue(forKey: "model")
+            root.removeValue(forKey: "modelPicker")
+            try writeJSONAtomic(root, to: settingsURL)
+        }
+
+        let switchEnvURL = claudeDir.appendingPathComponent("provider-switch/env.sh")
+        if FileManager.default.fileExists(atPath: switchEnvURL.path) {
+            let content = "# Cleared by Open AG Patcher (Claude Pro default)\nunset " + managedClaudeEnvKeys.joined(separator: " ") + "\n"
+            try writeDataAtomic(Data(content.utf8), to: switchEnvURL)
+        }
+    }
+
+    // MARK: - OpenCode (~/.config/opencode/opencode.json)
+
+    public static func isOpenCodeConfiguredForProxy(
+        port: Int,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let path = homeDirectory.appendingPathComponent(".config/opencode/opencode.json")
+        guard let data = try? Data(contentsOf: path),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let providers = root["provider"] as? [String: Any],
+              let openag = providers["openag"] as? [String: Any],
+              let opts = openag["options"] as? [String: Any],
+              let base = opts["baseURL"] as? String else {
+            return false
+        }
+        let cleaned = base.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return cleaned == "http://127.0.0.1:\(port)/v1"
+    }
+
+    public static func applyToOpenCode(
+        baseURL: String,
+        apiKey: String,
+        defaultModel: String,
+        models: [CatalogModel],
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        let dir = homeDirectory.appendingPathComponent(".config/opencode", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let configURL = dir.appendingPathComponent("opencode.json")
+
+        var root: [String: Any] = ["$schema": "https://opencode.ai/config.json"]
+        if let existing = try? Data(contentsOf: configURL),
+           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+            root = parsed
+            let backupURL = dir.appendingPathComponent("opencode.openag.bak")
+            if !FileManager.default.fileExists(atPath: backupURL.path) {
+                try? existing.write(to: backupURL)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+            }
+        }
+
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let effectiveKey = apiKey.isEmpty ? "sk-openag-local" : apiKey
+        let effectiveModel = defaultModel.isEmpty ? "claude-sonnet-5-5-high" : defaultModel
+
+        var modelsDict: [String: Any] = [:]
+        for item in models {
+            modelsDict[item.id] = ["name": "\(item.name) · \(item.providerLabel)"]
+        }
+        if modelsDict[effectiveModel] == nil {
+            modelsDict[effectiveModel] = ["name": effectiveModel]
+        }
+
+        var providers = (root["provider"] as? [String: Any]) ?? [:]
+        providers["openag"] = [
+            "npm": "@ai-sdk/openai-compatible",
+            "name": "Open AG Proxy",
+            "options": [
+                "baseURL": "\(cleanBase)/v1",
+                "apiKey": effectiveKey
+            ],
+            "models": modelsDict
+        ]
+        root["provider"] = providers
+        root["enabled_providers"] = ["openag"]
+        root["model"] = "openag/\(effectiveModel)"
+
+        try writeJSONAtomic(root, to: configURL)
+    }
+
+    public static func resetOpenCode(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        let configURL = homeDirectory.appendingPathComponent(".config/opencode/opencode.json")
+        guard let existing = try? Data(contentsOf: configURL),
+              var root = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] else {
+            return
+        }
+        if var providers = root["provider"] as? [String: Any] {
+            providers.removeValue(forKey: "openag")
+            if providers.isEmpty {
+                root.removeValue(forKey: "provider")
+            } else {
+                root["provider"] = providers
+            }
+        }
+        if let enabled = root["enabled_providers"] as? [String], enabled == ["openag"] {
+            root.removeValue(forKey: "enabled_providers")
+        }
+        if let model = root["model"] as? String, model.hasPrefix("openag/") {
+            root.removeValue(forKey: "model")
+        }
+        try writeJSONAtomic(root, to: configURL)
+    }
+
+    // MARK: - Pi (~/.pi/agent/models.json + ~/.pi/agent/settings.json)
+
+    public static func isPiConfiguredForProxy(
+        port: Int,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> Bool {
+        let modelsURL = homeDirectory.appendingPathComponent(".pi/agent/models.json")
+        guard let data = try? Data(contentsOf: modelsURL),
+              let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              let providers = root["providers"] as? [String: Any],
+              let openag = providers["openag"] as? [String: Any],
+              let base = openag["baseUrl"] as? String else {
+            return false
+        }
+        let cleaned = base.trimmingCharacters(in: .whitespacesAndNewlines).trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        return cleaned == "http://127.0.0.1:\(port)"
+    }
+
+    public static func applyToPi(
+        baseURL: String,
+        apiKey: String,
+        defaultModel: String,
+        models: [CatalogModel],
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        let dir = homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let effectiveKey = apiKey.isEmpty ? "sk-openag-local" : apiKey
+        let effectiveModel = defaultModel.isEmpty ? "claude-sonnet-5-5-high" : defaultModel
+
+        // 1. Update ~/.pi/agent/models.json
+        let modelsURL = dir.appendingPathComponent("models.json")
+        var modelsRoot: [String: Any] = [:]
+        if let existing = try? Data(contentsOf: modelsURL),
+           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+            modelsRoot = parsed
+            let bak = dir.appendingPathComponent("models.openag.bak")
+            if !FileManager.default.fileExists(atPath: bak.path) {
+                try? existing.write(to: bak)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bak.path)
+            }
+        }
+
+        var piModels: [[String: Any]] = []
+        var seen = Set<String>()
+        for item in models {
+            seen.insert(item.id.lowercased())
+            let idLower = item.id.lowercased()
+            let has1M = idLower.contains("gemini-4") || idLower == "deepseek-v4-pro" || idLower == "deepseek-flash"
+            let supportsImage = idLower != "deepseek-v4-pro"
+            piModels.append([
+                "id": item.id,
+                "name": "\(item.name) · \(item.providerLabel)",
+                "reasoning": item.reasoning,
+                "input": supportsImage ? ["text", "image"] : ["text"],
+                "contextWindow": has1M ? 1_000_000 : 200_000,
+                "maxTokens": 32_768
+            ])
+        }
+        if !seen.contains(effectiveModel.lowercased()) {
+            piModels.insert([
+                "id": effectiveModel,
+                "name": effectiveModel,
+                "reasoning": true,
+                "input": ["text", "image"],
+                "contextWindow": 200_000,
+                "maxTokens": 32_768
+            ], at: 0)
+        }
+
+        var providers = (modelsRoot["providers"] as? [String: Any]) ?? [:]
+        providers["openag"] = [
+            "name": "Open AG Proxy",
+            "baseUrl": cleanBase,
+            "apiKey": effectiveKey,
+            "api": "anthropic-messages",
+            "models": piModels
+        ]
+        modelsRoot["providers"] = providers
+        try writeJSONAtomic(modelsRoot, to: modelsURL)
+
+        // 2. Update ~/.pi/agent/settings.json defaultProvider / defaultModel / enabledModels
+        let settingsURL = dir.appendingPathComponent("settings.json")
+        var settingsRoot: [String: Any] = [:]
+        if let existing = try? Data(contentsOf: settingsURL),
+           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+            settingsRoot = parsed
+            let bak = dir.appendingPathComponent("settings.openag.bak")
+            if !FileManager.default.fileExists(atPath: bak.path) {
+                try? existing.write(to: bak)
+                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bak.path)
+            }
+        }
+        settingsRoot["defaultProvider"] = "openag"
+        settingsRoot["defaultModel"] = effectiveModel
+        settingsRoot["enabledModels"] = ["openag/*"]
+        try writeJSONAtomic(settingsRoot, to: settingsURL)
+    }
+
+    public static func resetPi(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        let dir = homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
+        let modelsURL = dir.appendingPathComponent("models.json")
+        if let existing = try? Data(contentsOf: modelsURL),
+           var root = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any],
+           var providers = root["providers"] as? [String: Any] {
+            providers.removeValue(forKey: "openag")
+            if providers.isEmpty {
+                try? FileManager.default.removeItem(at: modelsURL)
+            } else {
+                root["providers"] = providers
+                try writeJSONAtomic(root, to: modelsURL)
+            }
+        }
+
+        let settingsURL = dir.appendingPathComponent("settings.json")
+        if let existing = try? Data(contentsOf: settingsURL),
+           var root = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] {
+            if (root["defaultProvider"] as? String) == "openag" {
+                root.removeValue(forKey: "defaultProvider")
+                root.removeValue(forKey: "defaultModel")
+            }
+            if let enabled = root["enabledModels"] as? [String], enabled == ["openag/*"] {
+                root.removeValue(forKey: "enabledModels")
+            }
+            try writeJSONAtomic(root, to: settingsURL)
+        }
+    }
+
+    public static func openCodeConfigSnippet(baseURL: String, apiKey: String, defaultModel: String) -> String {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let key = apiKey.isEmpty ? "sk-openag-local" : apiKey
+        return """
+        {
+          "$schema": "https://opencode.ai/config.json",
+          "provider": {
+            "openag": {
+              "npm": "@ai-sdk/openai-compatible",
+              "name": "Open AG Proxy",
+              "options": {
+                "baseURL": "\(cleanBase)/v1",
+                "apiKey": "\(key)"
+              },
+              "models": {
+                "claude-opus-5-5-high": { "name": "Claude Opus 5.5" },
+                "claude-sonnet-5-5-high": { "name": "Claude Sonnet 5.5" },
+                "gemini-4-neon-high": { "name": "Gemini 4 Neon" },
+                "gemini-4-carbon-high": { "name": "Gemini 4 Carbon" },
+                "gemini-4-hydrogen-high": { "name": "Gemini 4 Hydrogen" }
+              }
+            }
+          },
+          "model": "openag/\(defaultModel)"
+        }
+        """
+    }
+
+    public static func piEnvSnippet(baseURL: String, apiKey: String, defaultModel: String) -> String {
+        let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
+        let key = apiKey.isEmpty ? "sk-openag-local" : apiKey
+        return """
+        export ANTHROPIC_BASE_URL="\(cleanBase)"
+        export ANTHROPIC_API_KEY="\(key)"
+        export OPENAI_BASE_URL="\(cleanBase)/v1"
+        export OPENAI_API_KEY="\(key)"
+        # Model: \(defaultModel)
+        """
+    }
+
+    private static func shellQuote(_ value: String) -> String {
+        "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func writeJSONAtomic(_ obj: [String: Any], to url: URL) throws {
+        let data = try JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes])
+        var out = data
+        out.append(0x0A)
+        try writeDataAtomic(out, to: url)
+    }
+
+    private static func writeDataAtomic(_ data: Data, to url: URL) throws {
+        let dir = url.deletingLastPathComponent()
+        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
+        try data.write(to: tmp, options: .atomic)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
+        _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
+        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+    }
+}

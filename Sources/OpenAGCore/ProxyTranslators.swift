@@ -1,0 +1,1428 @@
+import Foundation
+
+public enum ProxyTranslators {
+
+    // MARK: - Model Alias Resolution
+
+    public static func resolveAntigravityModel(_ requested: String, defaultModel: String = "claude-sonnet-5-5-high") -> String {
+        let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return defaultModel }
+        let lower = trimmed.lowercased()
+
+        // Already includes explicit effort suffix
+        let effortSuffixes = ["-low", "-medium", "-high", "-xhigh"]
+        if effortSuffixes.contains(where: { lower.hasSuffix($0) }) {
+            return lower
+        }
+
+        // Exact known base families -> default to -high
+        switch lower {
+        case "gemini-4-neon": return "gemini-4-neon-high"
+        case "gemini-4-carbon": return "gemini-4-carbon-high"
+        case "gemini-4-hydrogen": return "gemini-4-hydrogen-high"
+        case "claude-opus-5-5", "opus": return "claude-opus-5-5-high"
+        case "claude-sonnet-5-5", "sonnet": return "claude-sonnet-5-5-high"
+        case "haiku": return "gemini-3-flash"
+        case "gemini-3-flash": return "gemini-3-flash"
+        default: break
+        }
+
+        if lower.contains("claude") && lower.contains("opus") {
+            return "claude-opus-5-5-high"
+        }
+        if lower.contains("claude") && lower.contains("sonnet") {
+            return "claude-sonnet-5-5-high"
+        }
+        if lower.contains("claude") && lower.contains("haiku") {
+            return "gemini-3-flash"
+        }
+        if lower.hasPrefix("gemini-4-neon") { return "gemini-4-neon-high" }
+        if lower.hasPrefix("gemini-4-carbon") { return "gemini-4-carbon-high" }
+        if lower.hasPrefix("gemini-4-hydrogen") { return "gemini-4-hydrogen-high" }
+
+        return trimmed
+    }
+
+    // MARK: - JSON Schema Sanitizer for Gemini functionDeclarations
+
+    public static func sanitizeSchemaForGemini(_ raw: Any) -> Any {
+        if let arr = raw as? [Any] {
+            return arr.map { sanitizeSchemaForGemini($0) }
+        }
+        guard let dict = raw as? [String: Any] else { return raw }
+
+        let unsupportedKeys: Set<String> = [
+            "$schema", "$id", "$defs", "$ref", "$comment",
+            "additionalProperties", "default", "examples",
+            "propertyNames", "const", "exclusiveMinimum", "exclusiveMaximum",
+            "minLength", "maxLength", "pattern", "format", "title"
+        ]
+
+        var out: [String: Any] = [:]
+        for (k, v) in dict {
+            if unsupportedKeys.contains(k) { continue }
+            if k == "type", let types = v as? [String] {
+                if let nonNull = types.first(where: { $0.lowercased() != "null" }) {
+                    out["type"] = nonNull
+                }
+                continue
+            }
+            if k == "properties", let props = v as? [String: Any] {
+                var cleanProps: [String: Any] = [:]
+                for (pk, pv) in props {
+                    cleanProps[pk] = sanitizeSchemaForGemini(pv)
+                }
+                out["properties"] = cleanProps
+                continue
+            }
+            if k == "items" {
+                out["items"] = sanitizeSchemaForGemini(v)
+                continue
+            }
+            if k == "anyOf" || k == "oneOf" {
+                if let variants = v as? [[String: Any]],
+                   let firstNonNull = variants.first(where: { ($0["type"] as? String)?.lowercased() != "null" }) {
+                    if let cleaned = sanitizeSchemaForGemini(firstNonNull) as? [String: Any] {
+                        for (ck, cv) in cleaned where out[ck] == nil {
+                            out[ck] = cv
+                        }
+                    }
+                }
+                continue
+            }
+            out[k] = sanitizeSchemaForGemini(v)
+        }
+        if out["type"] == nil && out["properties"] != nil {
+            out["type"] = "object"
+        }
+        return out
+    }
+
+    // MARK: - Anthropic Messages -> Antigravity v1internal
+
+    public static func anthropicToAntigravity(
+        body: [String: Any],
+        resolvedModel: String,
+        projectId: String?
+    ) -> [String: Any] {
+        var inner: [String: Any] = [:]
+
+        // 1. System prompt
+        var systemParts: [[String: Any]] = []
+        if let sysStr = body["system"] as? String, !sysStr.isEmpty {
+            systemParts.append(["text": sysStr])
+        } else if let sysBlocks = body["system"] as? [[String: Any]] {
+            for block in sysBlocks {
+                if let text = block["text"] as? String, !text.isEmpty {
+                    systemParts.append(["text": text])
+                }
+            }
+        }
+        if !systemParts.isEmpty {
+            inner["systemInstruction"] = ["parts": systemParts]
+        }
+
+        // 2. Build tool_use id -> name lookup for tool_result association
+        var toolIdToName: [String: String] = [:]
+        let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
+        for msg in rawMessages {
+            if let blocks = msg["content"] as? [[String: Any]] {
+                for b in blocks {
+                    if (b["type"] as? String) == "tool_use",
+                       let id = b["id"] as? String,
+                       let name = b["name"] as? String {
+                        toolIdToName[id] = name
+                    }
+                }
+            }
+        }
+
+        // 3. Convert messages to Gemini contents
+        var contents: [[String: Any]] = []
+        for msg in rawMessages {
+            let roleRaw = (msg["role"] as? String) ?? "user"
+            let role = (roleRaw == "assistant") ? "model" : "user"
+            var parts: [[String: Any]] = []
+
+            if let text = msg["content"] as? String {
+                parts.append(["text": text])
+            } else if let blocks = msg["content"] as? [[String: Any]] {
+                for b in blocks {
+                    let bType = (b["type"] as? String) ?? ""
+                    switch bType {
+                    case "text":
+                        if let t = b["text"] as? String {
+                            parts.append(["text": t])
+                        }
+                    case "image":
+                        if let src = b["source"] as? [String: Any],
+                           (src["type"] as? String) == "base64",
+                           let mediaType = src["media_type"] as? String,
+                           let data = src["data"] as? String {
+                            parts.append(["inlineData": ["mimeType": mediaType, "data": data]])
+                        }
+                    case "tool_use":
+                        let name = (b["name"] as? String) ?? "tool"
+                        let id = (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(8))"
+                        let input = (b["input"] as? [String: Any]) ?? [:]
+                        parts.append(["functionCall": ["id": id, "name": name, "args": input]])
+                    case "tool_result":
+                        let toolUseId = (b["tool_use_id"] as? String) ?? ""
+                        let name = toolIdToName[toolUseId] ?? "tool"
+                        let resultText = extractAnthropicToolResultText(b["content"])
+                        parts.append([
+                            "functionResponse": [
+                                "id": toolUseId,
+                                "name": name,
+                                "response": ["result": resultText]
+                            ]
+                        ])
+                    default:
+                        break
+                    }
+                }
+            }
+
+            if !parts.isEmpty {
+                // Merge adjacent turns with the same role for Gemini strict alternation
+                if var last = contents.last, (last["role"] as? String) == role,
+                   var lastParts = last["parts"] as? [[String: Any]] {
+                    lastParts.append(contentsOf: parts)
+                    last["parts"] = lastParts
+                    contents[contents.count - 1] = last
+                } else {
+                    contents.append(["role": role, "parts": parts])
+                }
+            }
+        }
+        if contents.isEmpty {
+            contents.append(["role": "user", "parts": [["text": " "]]])
+        }
+        inner["contents"] = contents
+
+        // 4. Tools
+        if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
+            var decls: [[String: Any]] = []
+            for t in tools {
+                guard let name = t["name"] as? String, !name.isEmpty else { continue }
+                var decl: [String: Any] = ["name": name]
+                if let desc = t["description"] as? String, !desc.isEmpty {
+                    decl["description"] = desc
+                }
+                if let schema = t["input_schema"] {
+                    decl["parameters"] = sanitizeSchemaForGemini(schema)
+                }
+                decls.append(decl)
+            }
+            if !decls.isEmpty {
+                inner["tools"] = [["functionDeclarations": decls]]
+            }
+        }
+
+        // 5. Generation config
+        var genCfg: [String: Any] = [:]
+        if let maxTokens = (body["max_tokens"] as? NSNumber)?.intValue, maxTokens > 0 {
+            genCfg["maxOutputTokens"] = maxTokens
+        }
+        if let temp = (body["temperature"] as? NSNumber)?.doubleValue {
+            genCfg["temperature"] = temp
+        }
+        if let topP = (body["top_p"] as? NSNumber)?.doubleValue {
+            genCfg["topP"] = topP
+        }
+        if let stops = body["stop_sequences"] as? [String], !stops.isEmpty {
+            genCfg["stopSequences"] = stops
+        }
+        if !genCfg.isEmpty {
+            inner["generationConfig"] = genCfg
+        }
+
+        return wrapV1Internal(inner: inner, model: resolvedModel, projectId: projectId)
+    }
+
+    // MARK: - OpenAI Chat Completions -> Antigravity v1internal
+
+    public static func openAIToAntigravity(
+        body: [String: Any],
+        resolvedModel: String,
+        projectId: String?
+    ) -> [String: Any] {
+        var inner: [String: Any] = [:]
+        var systemParts: [[String: Any]] = []
+        var toolIdToName: [String: String] = [:]
+
+        let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
+        for msg in rawMessages {
+            if let tcs = msg["tool_calls"] as? [[String: Any]] {
+                for tc in tcs {
+                    if let id = tc["id"] as? String,
+                       let fn = tc["function"] as? [String: Any],
+                       let name = fn["name"] as? String {
+                        toolIdToName[id] = name
+                    }
+                }
+            }
+        }
+
+        var contents: [[String: Any]] = []
+        for msg in rawMessages {
+            let roleRaw = ((msg["role"] as? String) ?? "user").lowercased()
+            if roleRaw == "system" || roleRaw == "developer" {
+                let text = extractOpenAIContentText(msg["content"])
+                if !text.isEmpty {
+                    systemParts.append(["text": text])
+                }
+                continue
+            }
+
+            if roleRaw == "tool" {
+                let callId = (msg["tool_call_id"] as? String) ?? ""
+                let name = (msg["name"] as? String) ?? toolIdToName[callId] ?? "tool"
+                let text = extractOpenAIContentText(msg["content"])
+                let part: [String: Any] = [
+                    "functionResponse": [
+                        "id": callId,
+                        "name": name,
+                        "response": ["result": text]
+                    ]
+                ]
+                appendContent(&contents, role: "user", parts: [part])
+                continue
+            }
+
+            let role = (roleRaw == "assistant") ? "model" : "user"
+            var parts: [[String: Any]] = []
+
+            if let text = msg["content"] as? String, !text.isEmpty {
+                parts.append(["text": text])
+            } else if let blocks = msg["content"] as? [[String: Any]] {
+                for b in blocks {
+                    let bType = (b["type"] as? String) ?? ""
+                    if bType == "text", let t = b["text"] as? String {
+                        parts.append(["text": t])
+                    } else if bType == "image_url",
+                              let imgObj = b["image_url"] as? [String: Any],
+                              let urlStr = imgObj["url"] as? String,
+                              let parsed = parseDataURI(urlStr) {
+                        parts.append(["inlineData": ["mimeType": parsed.mimeType, "data": parsed.base64]])
+                    }
+                }
+            }
+
+            if let tcs = msg["tool_calls"] as? [[String: Any]] {
+                for tc in tcs {
+                    let id = (tc["id"] as? String) ?? "call_\(UUID().uuidString.prefix(8))"
+                    let fn = (tc["function"] as? [String: Any]) ?? [:]
+                    let name = (fn["name"] as? String) ?? "tool"
+                    let argsStr = (fn["arguments"] as? String) ?? "{}"
+                    let argsObj = (try? JSONSerialization.jsonObject(with: Data(argsStr.utf8)) as? [String: Any]) ?? [:]
+                    parts.append(["functionCall": ["id": id, "name": name, "args": argsObj]])
+                }
+            }
+
+            if !parts.isEmpty {
+                appendContent(&contents, role: role, parts: parts)
+            }
+        }
+
+        if !systemParts.isEmpty {
+            inner["systemInstruction"] = ["parts": systemParts]
+        }
+        if contents.isEmpty {
+            contents.append(["role": "user", "parts": [["text": " "]]])
+        }
+        inner["contents"] = contents
+
+        if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
+            var decls: [[String: Any]] = []
+            for t in tools {
+                guard let fn = t["function"] as? [String: Any],
+                      let name = fn["name"] as? String, !name.isEmpty else { continue }
+                var decl: [String: Any] = ["name": name]
+                if let desc = fn["description"] as? String, !desc.isEmpty {
+                    decl["description"] = desc
+                }
+                if let params = fn["parameters"] {
+                    decl["parameters"] = sanitizeSchemaForGemini(params)
+                }
+                decls.append(decl)
+            }
+            if !decls.isEmpty {
+                inner["tools"] = [["functionDeclarations": decls]]
+            }
+        }
+
+        var genCfg: [String: Any] = [:]
+        if let maxTokens = ((body["max_completion_tokens"] ?? body["max_tokens"]) as? NSNumber)?.intValue, maxTokens > 0 {
+            genCfg["maxOutputTokens"] = maxTokens
+        }
+        if let temp = (body["temperature"] as? NSNumber)?.doubleValue {
+            genCfg["temperature"] = temp
+        }
+        if let topP = (body["top_p"] as? NSNumber)?.doubleValue {
+            genCfg["topP"] = topP
+        }
+        if let stopStr = body["stop"] as? String, !stopStr.isEmpty {
+            genCfg["stopSequences"] = [stopStr]
+        } else if let stops = body["stop"] as? [String], !stops.isEmpty {
+            genCfg["stopSequences"] = stops
+        }
+        if !genCfg.isEmpty {
+            inner["generationConfig"] = genCfg
+        }
+
+        return wrapV1Internal(inner: inner, model: resolvedModel, projectId: projectId)
+    }
+
+    // MARK: - Antigravity Response -> Anthropic Messages JSON
+
+    public static func antigravityToAnthropicResponse(_ data: Data, requestedModel: String) -> Data {
+        let parsed = extractAntigravityParts(data)
+        var contentBlocks: [[String: Any]] = []
+        var hasToolUse = false
+
+        for part in parsed.parts {
+            if part.isThought, let text = part.text, !text.isEmpty {
+                contentBlocks.append(["type": "thinking", "thinking": text])
+            } else if let text = part.text {
+                contentBlocks.append(["type": "text", "text": text])
+            } else if let fnName = part.functionName {
+                hasToolUse = true
+                contentBlocks.append([
+                    "type": "tool_use",
+                    "id": part.functionId ?? "toolu_\(UUID().uuidString.prefix(12))",
+                    "name": fnName,
+                    "input": part.functionArgs ?? [:]
+                ])
+            }
+        }
+        if contentBlocks.isEmpty {
+            contentBlocks.append(["type": "text", "text": ""])
+        }
+
+        let stopReason = mapAnthropicStopReason(parsed.finishReason, hasToolUse: hasToolUse)
+        let response: [String: Any] = [
+            "id": parsed.responseId ?? "msg_\(UUID().uuidString.prefix(16))",
+            "type": "message",
+            "role": "assistant",
+            "model": requestedModel,
+            "content": contentBlocks,
+            "stop_reason": stopReason,
+            "stop_sequence": NSNull(),
+            "usage": [
+                "input_tokens": parsed.inputTokens,
+                "output_tokens": parsed.outputTokens
+            ]
+        ]
+        return (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{}".utf8)
+    }
+
+    // MARK: - Antigravity Response -> OpenAI Chat Completion JSON
+
+    public static func antigravityToOpenAIResponse(_ data: Data, requestedModel: String) -> Data {
+        let parsed = extractAntigravityParts(data)
+        var textChunks: [String] = []
+        var thoughtChunks: [String] = []
+        var toolCalls: [[String: Any]] = []
+
+        for part in parsed.parts {
+            if part.isThought, let t = part.text {
+                thoughtChunks.append(t)
+            } else if let t = part.text {
+                textChunks.append(t)
+            } else if let fnName = part.functionName {
+                let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:])) ?? Data("{}".utf8)
+                let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                toolCalls.append([
+                    "id": part.functionId ?? "call_\(UUID().uuidString.prefix(12))",
+                    "type": "function",
+                    "function": [
+                        "name": fnName,
+                        "arguments": argsStr
+                    ]
+                ])
+            }
+        }
+
+        var message: [String: Any] = ["role": "assistant"]
+        let joinedText = textChunks.joined()
+        message["content"] = joinedText.isEmpty && !toolCalls.isEmpty ? NSNull() : joinedText
+        if !thoughtChunks.isEmpty {
+            message["reasoning_content"] = thoughtChunks.joined()
+        }
+        if !toolCalls.isEmpty {
+            message["tool_calls"] = toolCalls
+        }
+
+        let finishReason = mapOpenAIFinishReason(parsed.finishReason, hasToolUse: !toolCalls.isEmpty)
+        let response: [String: Any] = [
+            "id": parsed.responseId ?? "chatcmpl-\(UUID().uuidString.prefix(16))",
+            "object": "chat.completion",
+            "created": Int(Date().timeIntervalSince1970),
+            "model": requestedModel,
+            "choices": [[
+                "index": 0,
+                "message": message,
+                "finish_reason": finishReason
+            ]],
+            "usage": [
+                "prompt_tokens": parsed.inputTokens,
+                "completion_tokens": parsed.outputTokens,
+                "total_tokens": parsed.inputTokens + parsed.outputTokens
+            ]
+        ]
+        return (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{}".utf8)
+    }
+
+    // MARK: - /v1/models Response
+
+    public static func buildModelsListResponse(accounts: [ManagedAccount], config: ProxyConfig) -> Data {
+        let catalog = config.catalogModels(accounts: accounts)
+        let now = Int(Date().timeIntervalSince1970)
+        let items: [[String: Any]] = catalog.map { item in
+            [
+                "id": item.id,
+                "object": "model",
+                "type": "model",
+                "display_name": "\(item.name) · \(item.providerLabel)",
+                "created": now,
+                "owned_by": item.providerLabel
+            ]
+        }
+        let body: [String: Any] = ["object": "list", "data": items]
+        return (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{\"object\":\"list\",\"data\":[]}".utf8)
+    }
+
+    /// Strips unsigned thinking blocks from Anthropic message history so switching mid-chat from
+    /// Gemini/Codex/DeepSeek to a real Anthropic upstream (e.g. SKD API) never fails signature validation.
+    public static func sanitizeAnthropicHistoryForPassthrough(_ body: [String: Any]) -> [String: Any] {
+        guard let rawMessages = body["messages"] as? [[String: Any]] else { return body }
+        var cleanedMessages: [[String: Any]] = []
+        for var msg in rawMessages {
+            if let blocks = msg["content"] as? [[String: Any]] {
+                let kept = blocks.filter { b in
+                    let t = (b["type"] as? String) ?? ""
+                    if t == "thinking" || t == "redacted_thinking" {
+                        let sig = (b["signature"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        return !sig.isEmpty
+                    }
+                    return true
+                }
+                if kept.isEmpty {
+                    msg["content"] = [["type": "text", "text": " "]]
+                } else {
+                    msg["content"] = kept
+                }
+            }
+            cleanedMessages.append(msg)
+        }
+        var out = body
+        out["messages"] = cleanedMessages
+        return out
+    }
+
+    // MARK: - Streaming SSE Converters
+
+    public final class AnthropicSSEConverter {
+        private let requestedModel: String
+        private let messageId: String
+        private var started = false
+        private var blockIndex = 0
+        private var openBlockType: String? = nil // "thinking" or "text"
+        private var hasToolUse = false
+        private var inputTokens = 0
+        private var outputTokens = 0
+        private var lastFinishReason: String? = nil
+
+        public init(requestedModel: String, messageId: String = "msg_\(UUID().uuidString.prefix(16))") {
+            self.requestedModel = requestedModel
+            self.messageId = messageId
+        }
+
+        public func processAntigravityChunk(_ data: Data) -> [String] {
+            let parsed = extractAntigravityParts(data)
+            if parsed.inputTokens > 0 { inputTokens = parsed.inputTokens }
+            if parsed.outputTokens > 0 { outputTokens = parsed.outputTokens }
+            if let fr = parsed.finishReason { lastFinishReason = fr }
+
+            var events: [String] = []
+            if !started {
+                started = true
+                let startPayload: [String: Any] = [
+                    "type": "message_start",
+                    "message": [
+                        "id": parsed.responseId ?? messageId,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": requestedModel,
+                        "content": [],
+                        "stop_reason": NSNull(),
+                        "stop_sequence": NSNull(),
+                        "usage": ["input_tokens": inputTokens, "output_tokens": 0]
+                    ]
+                ]
+                events.append(formatSSE(event: "message_start", json: startPayload))
+            }
+
+            for part in parsed.parts {
+                if part.isThought, let t = part.text, !t.isEmpty {
+                    if openBlockType != "thinking" {
+                        closeCurrentBlock(&events)
+                        openBlockType = "thinking"
+                        events.append(formatSSE(event: "content_block_start", json: [
+                            "type": "content_block_start",
+                            "index": blockIndex,
+                            "content_block": ["type": "thinking", "thinking": ""]
+                        ]))
+                    }
+                    events.append(formatSSE(event: "content_block_delta", json: [
+                        "type": "content_block_delta",
+                        "index": blockIndex,
+                        "delta": ["type": "thinking_delta", "thinking": t]
+                    ]))
+                } else if let t = part.text, !t.isEmpty {
+                    if openBlockType != "text" {
+                        closeCurrentBlock(&events)
+                        openBlockType = "text"
+                        events.append(formatSSE(event: "content_block_start", json: [
+                            "type": "content_block_start",
+                            "index": blockIndex,
+                            "content_block": ["type": "text", "text": ""]
+                        ]))
+                    }
+                    events.append(formatSSE(event: "content_block_delta", json: [
+                        "type": "content_block_delta",
+                        "index": blockIndex,
+                        "delta": ["type": "text_delta", "text": t]
+                    ]))
+                } else if let fnName = part.functionName {
+                    closeCurrentBlock(&events)
+                    hasToolUse = true
+                    let toolId = part.functionId ?? "toolu_\(UUID().uuidString.prefix(12))"
+                    events.append(formatSSE(event: "content_block_start", json: [
+                        "type": "content_block_start",
+                        "index": blockIndex,
+                        "content_block": [
+                            "type": "tool_use",
+                            "id": toolId,
+                            "name": fnName,
+                            "input": [String: Any]()
+                        ]
+                    ]))
+                    let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:])) ?? Data("{}".utf8)
+                    let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                    events.append(formatSSE(event: "content_block_delta", json: [
+                        "type": "content_block_delta",
+                        "index": blockIndex,
+                        "delta": ["type": "input_json_delta", "partial_json": argsStr]
+                    ]))
+                    events.append(formatSSE(event: "content_block_stop", json: [
+                        "type": "content_block_stop",
+                        "index": blockIndex
+                    ]))
+                    blockIndex += 1
+                }
+            }
+            return events
+        }
+
+        public func finish() -> [String] {
+            var events: [String] = []
+            if !started {
+                started = true
+                events.append(formatSSE(event: "message_start", json: [
+                    "type": "message_start",
+                    "message": [
+                        "id": messageId,
+                        "type": "message",
+                        "role": "assistant",
+                        "model": requestedModel,
+                        "content": [],
+                        "stop_reason": NSNull(),
+                        "stop_sequence": NSNull(),
+                        "usage": ["input_tokens": inputTokens, "output_tokens": 0]
+                    ]
+                ]))
+            }
+            closeCurrentBlock(&events)
+            let stopReason = ProxyTranslators.mapAnthropicStopReason(lastFinishReason, hasToolUse: hasToolUse)
+            events.append(formatSSE(event: "message_delta", json: [
+                "type": "message_delta",
+                "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
+                "usage": ["output_tokens": outputTokens]
+            ]))
+            events.append(formatSSE(event: "message_stop", json: ["type": "message_stop"]))
+            return events
+        }
+
+        private func closeCurrentBlock(_ events: inout [String]) {
+            if openBlockType != nil {
+                events.append(formatSSE(event: "content_block_stop", json: [
+                    "type": "content_block_stop",
+                    "index": blockIndex
+                ]))
+                blockIndex += 1
+                openBlockType = nil
+            }
+        }
+
+        private func formatSSE(event: String, json: [String: Any]) -> String {
+            let data = (try? JSONSerialization.data(withJSONObject: json)) ?? Data("{}".utf8)
+            let str = String(data: data, encoding: .utf8) ?? "{}"
+            return "event: \(event)\ndata: \(str)\n\n"
+        }
+    }
+
+    public final class OpenAISSEConverter {
+        private let requestedModel: String
+        private let completionId: String
+        private let created: Int
+        private var sentRole = false
+        private var toolIndex = 0
+        private var hasToolUse = false
+        private var lastFinishReason: String? = nil
+
+        public init(requestedModel: String, completionId: String = "chatcmpl-\(UUID().uuidString.prefix(16))") {
+            self.requestedModel = requestedModel
+            self.completionId = completionId
+            self.created = Int(Date().timeIntervalSince1970)
+        }
+
+        public func processAntigravityChunk(_ data: Data) -> [String] {
+            let parsed = extractAntigravityParts(data)
+            if let fr = parsed.finishReason { lastFinishReason = fr }
+
+            var events: [String] = []
+            for part in parsed.parts {
+                var delta: [String: Any] = [:]
+                if !sentRole {
+                    delta["role"] = "assistant"
+                    sentRole = true
+                }
+                if part.isThought, let t = part.text, !t.isEmpty {
+                    delta["reasoning_content"] = t
+                } else if let t = part.text, !t.isEmpty {
+                    delta["content"] = t
+                } else if let fnName = part.functionName {
+                    hasToolUse = true
+                    let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:])) ?? Data("{}".utf8)
+                    let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                    delta["tool_calls"] = [[
+                        "index": toolIndex,
+                        "id": part.functionId ?? "call_\(UUID().uuidString.prefix(12))",
+                        "type": "function",
+                        "function": ["name": fnName, "arguments": argsStr]
+                    ]]
+                    toolIndex += 1
+                } else {
+                    continue
+                }
+                events.append(formatChunk(delta: delta, finishReason: nil))
+            }
+            return events
+        }
+
+        public func finish() -> [String] {
+            let reason = ProxyTranslators.mapOpenAIFinishReason(lastFinishReason, hasToolUse: hasToolUse)
+            return [
+                formatChunk(delta: [:], finishReason: reason),
+                "data: [DONE]\n\n"
+            ]
+        }
+
+        private func formatChunk(delta: [String: Any], finishReason: String?) -> String {
+            let frValue: Any = finishReason ?? NSNull()
+            let payload: [String: Any] = [
+                "id": completionId,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": requestedModel,
+                "choices": [[
+                    "index": 0,
+                    "delta": delta,
+                    "finish_reason": frValue
+                ]]
+            ]
+            let data = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+            let str = String(data: data, encoding: .utf8) ?? "{}"
+            return "data: \(str)\n\n"
+        }
+    }
+
+    // MARK: - Cross-Protocol Translation (Anthropic <-> OpenAI)
+
+    /// Translates an Anthropic `/v1/messages` request into an OpenAI `/v1/chat/completions` request.
+    public static func anthropicRequestToOpenAI(_ body: [String: Any], model: String, stream: Bool) -> [String: Any] {
+        var outMessages: [[String: Any]] = []
+
+        // System prompt
+        if let sysStr = body["system"] as? String, !sysStr.isEmpty {
+            outMessages.append(["role": "system", "content": sysStr])
+        } else if let sysBlocks = body["system"] as? [[String: Any]] {
+            let joined = sysBlocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
+            if !joined.isEmpty {
+                outMessages.append(["role": "system", "content": joined])
+            }
+        }
+
+        let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
+        for msg in rawMessages {
+            let role = (msg["role"] as? String) ?? "user"
+            if let text = msg["content"] as? String {
+                outMessages.append(["role": role, "content": text])
+                continue
+            }
+            guard let blocks = msg["content"] as? [[String: Any]] else { continue }
+
+            if role == "assistant" {
+                var textParts: [String] = []
+                var toolCalls: [[String: Any]] = []
+                for b in blocks {
+                    let bType = (b["type"] as? String) ?? ""
+                    if bType == "text", let t = b["text"] as? String {
+                        textParts.append(t)
+                    } else if bType == "tool_use" {
+                        let id = (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))"
+                        let name = (b["name"] as? String) ?? "tool"
+                        let input = (b["input"] as? [String: Any]) ?? [:]
+                        let argsData = (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8)
+                        let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                        toolCalls.append([
+                            "id": id,
+                            "type": "function",
+                            "function": ["name": name, "arguments": argsStr]
+                        ])
+                    }
+                }
+                let joined = textParts.joined()
+                if !joined.isEmpty || !toolCalls.isEmpty {
+                    var m: [String: Any] = ["role": "assistant"]
+                    m["content"] = joined.isEmpty && !toolCalls.isEmpty ? NSNull() : joined
+                    if !toolCalls.isEmpty { m["tool_calls"] = toolCalls }
+                    outMessages.append(m)
+                }
+            } else {
+                // User message: emit tool_result blocks as separate `role: "tool"` messages, then user text/image
+                var userContent: [[String: Any]] = []
+                for b in blocks {
+                    let bType = (b["type"] as? String) ?? ""
+                    if bType == "tool_result" {
+                        let tid = (b["tool_use_id"] as? String) ?? ""
+                        let txt = extractAnthropicToolResultText(b["content"])
+                        outMessages.append(["role": "tool", "tool_call_id": tid, "content": txt])
+                    } else if bType == "text", let t = b["text"] as? String {
+                        userContent.append(["type": "text", "text": t])
+                    } else if bType == "image",
+                              let src = b["source"] as? [String: Any],
+                              (src["type"] as? String) == "base64",
+                              let mt = src["media_type"] as? String,
+                              let data = src["data"] as? String {
+                        userContent.append(["type": "image_url", "image_url": ["url": "data:\(mt);base64,\(data)"]])
+                    }
+                }
+                if !userContent.isEmpty {
+                    if userContent.count == 1, let onlyText = userContent[0]["text"] as? String {
+                        outMessages.append(["role": "user", "content": onlyText])
+                    } else {
+                        outMessages.append(["role": "user", "content": userContent])
+                    }
+                }
+            }
+        }
+
+        var req: [String: Any] = [
+            "model": model,
+            "messages": outMessages,
+            "stream": stream
+        ]
+        if let maxTokens = (body["max_tokens"] as? NSNumber)?.intValue, maxTokens > 0 {
+            req["max_tokens"] = maxTokens
+        }
+        let isReasoner = model.lowercased().contains("reasoner")
+        if !isReasoner {
+            if let temp = (body["temperature"] as? NSNumber)?.doubleValue { req["temperature"] = temp }
+            if let topP = (body["top_p"] as? NSNumber)?.doubleValue { req["top_p"] = topP }
+        }
+        if let stops = body["stop_sequences"] as? [String], !stops.isEmpty { req["stop"] = stops }
+        if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
+            let oTools: [[String: Any]] = tools.compactMap { t in
+                guard let name = t["name"] as? String, !name.isEmpty else { return nil }
+                var fn: [String: Any] = ["name": name]
+                if let desc = t["description"] as? String { fn["description"] = desc }
+                if let schema = t["input_schema"] { fn["parameters"] = schema }
+                return ["type": "function", "function": fn]
+            }
+            if !oTools.isEmpty { req["tools"] = oTools }
+        }
+        return req
+    }
+
+    /// Translates an OpenAI `/v1/chat/completions` JSON response into an Anthropic `/v1/messages` JSON response.
+    public static func openAIResponseToAnthropic(_ data: Data, requestedModel: String) -> Data {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return data
+        }
+        let id = (root["id"] as? String) ?? "msg_\(UUID().uuidString.prefix(16))"
+        let choices = (root["choices"] as? [[String: Any]]) ?? []
+        let first = choices.first
+        let msg = (first?["message"] as? [String: Any]) ?? [:]
+        let finishRaw = (first?["finish_reason"] as? String) ?? "stop"
+
+        var blocks: [[String: Any]] = []
+        if let reasoning = msg["reasoning_content"] as? String, !reasoning.isEmpty {
+            blocks.append(["type": "thinking", "thinking": reasoning])
+        }
+        if let text = msg["content"] as? String, !text.isEmpty {
+            blocks.append(["type": "text", "text": text])
+        }
+        var hasTools = false
+        if let tcs = msg["tool_calls"] as? [[String: Any]] {
+            for tc in tcs {
+                hasTools = true
+                let fn = (tc["function"] as? [String: Any]) ?? [:]
+                let argsStr = (fn["arguments"] as? String) ?? "{}"
+                let inputObj = (try? JSONSerialization.jsonObject(with: Data(argsStr.utf8)) as? [String: Any]) ?? [:]
+                blocks.append([
+                    "type": "tool_use",
+                    "id": (tc["id"] as? String) ?? "toolu_\(UUID().uuidString.prefix(12))",
+                    "name": (fn["name"] as? String) ?? "tool",
+                    "input": inputObj
+                ])
+            }
+        }
+        if blocks.isEmpty { blocks.append(["type": "text", "text": ""]) }
+
+        let usage = (root["usage"] as? [String: Any]) ?? [:]
+        let inTok = (usage["prompt_tokens"] as? NSNumber)?.intValue ?? 0
+        let outTok = (usage["completion_tokens"] as? NSNumber)?.intValue ?? 0
+
+        let stopReason: String
+        if hasTools || finishRaw == "tool_calls" {
+            stopReason = "tool_use"
+        } else if finishRaw == "length" {
+            stopReason = "max_tokens"
+        } else {
+            stopReason = "end_turn"
+        }
+
+        let resp: [String: Any] = [
+            "id": id,
+            "type": "message",
+            "role": "assistant",
+            "model": requestedModel,
+            "content": blocks,
+            "stop_reason": stopReason,
+            "stop_sequence": NSNull(),
+            "usage": ["input_tokens": inTok, "output_tokens": outTok]
+        ]
+        return (try? JSONSerialization.data(withJSONObject: resp)) ?? data
+    }
+
+    /// Translates an OpenAI `/v1/chat/completions` request into an Anthropic `/v1/messages` request.
+    public static func openAIRequestToAnthropic(_ body: [String: Any], model: String, stream: Bool) -> [String: Any] {
+        var systemParts: [String] = []
+        var outMessages: [[String: Any]] = []
+
+        let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
+        for msg in rawMessages {
+            let role = ((msg["role"] as? String) ?? "user").lowercased()
+            if role == "system" || role == "developer" {
+                let txt = extractOpenAIContentText(msg["content"])
+                if !txt.isEmpty { systemParts.append(txt) }
+                continue
+            }
+            if role == "tool" {
+                let tid = (msg["tool_call_id"] as? String) ?? ""
+                let txt = extractOpenAIContentText(msg["content"])
+                outMessages.append([
+                    "role": "user",
+                    "content": [["type": "tool_result", "tool_use_id": tid, "content": txt]]
+                ])
+                continue
+            }
+
+            let targetRole = (role == "assistant") ? "assistant" : "user"
+            var blocks: [[String: Any]] = []
+            if let text = msg["content"] as? String, !text.isEmpty {
+                blocks.append(["type": "text", "text": text])
+            } else if let rawBlocks = msg["content"] as? [[String: Any]] {
+                for b in rawBlocks {
+                    if (b["type"] as? String) == "text", let t = b["text"] as? String {
+                        blocks.append(["type": "text", "text": t])
+                    } else if (b["type"] as? String) == "image_url",
+                              let img = b["image_url"] as? [String: Any],
+                              let url = img["url"] as? String,
+                              let parsed = parseDataURI(url) {
+                        blocks.append([
+                            "type": "image",
+                            "source": ["type": "base64", "media_type": parsed.mimeType, "data": parsed.base64]
+                        ])
+                    }
+                }
+            }
+            if let tcs = msg["tool_calls"] as? [[String: Any]] {
+                for tc in tcs {
+                    let fn = (tc["function"] as? [String: Any]) ?? [:]
+                    let argsStr = (fn["arguments"] as? String) ?? "{}"
+                    let inputObj = (try? JSONSerialization.jsonObject(with: Data(argsStr.utf8)) as? [String: Any]) ?? [:]
+                    blocks.append([
+                        "type": "tool_use",
+                        "id": (tc["id"] as? String) ?? "toolu_\(UUID().uuidString.prefix(12))",
+                        "name": (fn["name"] as? String) ?? "tool",
+                        "input": inputObj
+                    ])
+                }
+            }
+            if !blocks.isEmpty {
+                outMessages.append(["role": targetRole, "content": blocks])
+            }
+        }
+        if outMessages.isEmpty {
+            outMessages.append(["role": "user", "content": " "])
+        }
+
+        let maxTokens = ((body["max_completion_tokens"] ?? body["max_tokens"]) as? NSNumber)?.intValue ?? 4096
+        var req: [String: Any] = [
+            "model": model,
+            "max_tokens": max(1, maxTokens),
+            "messages": outMessages,
+            "stream": stream
+        ]
+        if !systemParts.isEmpty {
+            req["system"] = systemParts.joined(separator: "\n\n")
+        }
+        if let temp = (body["temperature"] as? NSNumber)?.doubleValue { req["temperature"] = temp }
+        if let topP = (body["top_p"] as? NSNumber)?.doubleValue { req["top_p"] = topP }
+        if let stopStr = body["stop"] as? String, !stopStr.isEmpty {
+            req["stop_sequences"] = [stopStr]
+        } else if let stops = body["stop"] as? [String], !stops.isEmpty {
+            req["stop_sequences"] = stops
+        }
+        if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
+            let aTools: [[String: Any]] = tools.compactMap { t in
+                guard let fn = t["function"] as? [String: Any],
+                      let name = fn["name"] as? String, !name.isEmpty else { return nil }
+                var out: [String: Any] = [
+                    "name": name,
+                    "input_schema": fn["parameters"] ?? ["type": "object", "properties": [String: Any]()]
+                ]
+                if let desc = fn["description"] as? String { out["description"] = desc }
+                return out
+            }
+            if !aTools.isEmpty { req["tools"] = aTools }
+        }
+        return req
+    }
+
+    /// Translates an Anthropic `/v1/messages` JSON response into an OpenAI `/v1/chat/completions` JSON response.
+    public static func anthropicResponseToOpenAI(_ data: Data, requestedModel: String) -> Data {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return data
+        }
+        let id = (root["id"] as? String) ?? "chatcmpl-\(UUID().uuidString.prefix(16))"
+        let blocks = (root["content"] as? [[String: Any]]) ?? []
+        var textParts: [String] = []
+        var thoughtParts: [String] = []
+        var toolCalls: [[String: Any]] = []
+
+        for b in blocks {
+            let bType = (b["type"] as? String) ?? ""
+            if bType == "text", let t = b["text"] as? String {
+                textParts.append(t)
+            } else if bType == "thinking", let t = b["thinking"] as? String {
+                thoughtParts.append(t)
+            } else if bType == "tool_use" {
+                let argsData = (try? JSONSerialization.data(withJSONObject: b["input"] ?? [String: Any]())) ?? Data("{}".utf8)
+                let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                toolCalls.append([
+                    "id": (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))",
+                    "type": "function",
+                    "function": [
+                        "name": (b["name"] as? String) ?? "tool",
+                        "arguments": argsStr
+                    ]
+                ])
+            }
+        }
+
+        var message: [String: Any] = ["role": "assistant"]
+        let joined = textParts.joined()
+        message["content"] = joined.isEmpty && !toolCalls.isEmpty ? NSNull() : joined
+        if !thoughtParts.isEmpty { message["reasoning_content"] = thoughtParts.joined() }
+        if !toolCalls.isEmpty { message["tool_calls"] = toolCalls }
+
+        let stopRaw = (root["stop_reason"] as? String) ?? "end_turn"
+        let finishReason: String
+        if !toolCalls.isEmpty || stopRaw == "tool_use" {
+            finishReason = "tool_calls"
+        } else if stopRaw == "max_tokens" {
+            finishReason = "length"
+        } else {
+            finishReason = "stop"
+        }
+
+        let usage = (root["usage"] as? [String: Any]) ?? [:]
+        let inTok = (usage["input_tokens"] as? NSNumber)?.intValue ?? 0
+        let outTok = (usage["output_tokens"] as? NSNumber)?.intValue ?? 0
+
+        let resp: [String: Any] = [
+            "id": id,
+            "object": "chat.completion",
+            "created": Int(Date().timeIntervalSince1970),
+            "model": requestedModel,
+            "choices": [[
+                "index": 0,
+                "message": message,
+                "finish_reason": finishReason
+            ]],
+            "usage": [
+                "prompt_tokens": inTok,
+                "completion_tokens": outTok,
+                "total_tokens": inTok + outTok
+            ]
+        ]
+        return (try? JSONSerialization.data(withJSONObject: resp)) ?? data
+    }
+
+    /// Converts OpenAI SSE JSON chunks into Anthropic SSE events.
+    public final class OpenAIToAnthropicSSEConverter {
+        private let requestedModel: String
+        private let messageId: String
+        private var started = false
+        private var blockIndex = 0
+        private var openBlockType: String? = nil
+        private var activeToolIndex: Int? = nil
+        private var hasToolUse = false
+        private var finishReason = "end_turn"
+        private var outputTokens = 0
+
+        public init(requestedModel: String, messageId: String = "msg_\(UUID().uuidString.prefix(16))") {
+            self.requestedModel = requestedModel
+            self.messageId = messageId
+        }
+
+        public func processOpenAIChunk(_ data: Data) -> [String] {
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+            if let usage = root["usage"] as? [String: Any],
+               let out = (usage["completion_tokens"] as? NSNumber)?.intValue {
+                outputTokens = out
+            }
+            let choices = (root["choices"] as? [[String: Any]]) ?? []
+            guard let first = choices.first else { return [] }
+            if let fr = first["finish_reason"] as? String {
+                if fr == "tool_calls" { finishReason = "tool_use" }
+                else if fr == "length" { finishReason = "max_tokens" }
+                else { finishReason = "end_turn" }
+            }
+            let delta = (first["delta"] as? [String: Any]) ?? [:]
+            var events: [String] = []
+            ensureStarted(&events, id: root["id"] as? String)
+
+            if let reasoning = delta["reasoning_content"] as? String, !reasoning.isEmpty {
+                if openBlockType != "thinking" {
+                    closeCurrent(&events)
+                    openBlockType = "thinking"
+                    events.append(sse("content_block_start", ["type": "content_block_start", "index": blockIndex, "content_block": ["type": "thinking", "thinking": ""]]))
+                }
+                events.append(sse("content_block_delta", ["type": "content_block_delta", "index": blockIndex, "delta": ["type": "thinking_delta", "thinking": reasoning]]))
+            }
+
+            if let text = delta["content"] as? String, !text.isEmpty {
+                if openBlockType != "text" {
+                    closeCurrent(&events)
+                    openBlockType = "text"
+                    events.append(sse("content_block_start", ["type": "content_block_start", "index": blockIndex, "content_block": ["type": "text", "text": ""]]))
+                }
+                events.append(sse("content_block_delta", ["type": "content_block_delta", "index": blockIndex, "delta": ["type": "text_delta", "text": text]]))
+            }
+
+            if let tcs = delta["tool_calls"] as? [[String: Any]] {
+                for tc in tcs {
+                    hasToolUse = true
+                    let idx = (tc["index"] as? NSNumber)?.intValue ?? 0
+                    let fn = (tc["function"] as? [String: Any]) ?? [:]
+                    if openBlockType != "tool_use" || activeToolIndex != idx {
+                        closeCurrent(&events)
+                        openBlockType = "tool_use"
+                        activeToolIndex = idx
+                        let tid = (tc["id"] as? String) ?? "toolu_\(UUID().uuidString.prefix(12))"
+                        let name = (fn["name"] as? String) ?? "tool"
+                        events.append(sse("content_block_start", [
+                            "type": "content_block_start",
+                            "index": blockIndex,
+                            "content_block": ["type": "tool_use", "id": tid, "name": name, "input": [String: Any]()]
+                        ]))
+                    }
+                    if let argsDelta = fn["arguments"] as? String, !argsDelta.isEmpty {
+                        events.append(sse("content_block_delta", [
+                            "type": "content_block_delta",
+                            "index": blockIndex,
+                            "delta": ["type": "input_json_delta", "partial_json": argsDelta]
+                        ]))
+                    }
+                }
+            }
+            return events
+        }
+
+        public func finish() -> [String] {
+            var events: [String] = []
+            ensureStarted(&events, id: nil)
+            closeCurrent(&events)
+            let stop = hasToolUse ? "tool_use" : finishReason
+            events.append(sse("message_delta", [
+                "type": "message_delta",
+                "delta": ["stop_reason": stop, "stop_sequence": NSNull()],
+                "usage": ["output_tokens": outputTokens]
+            ]))
+            events.append(sse("message_stop", ["type": "message_stop"]))
+            return events
+        }
+
+        private func ensureStarted(_ events: inout [String], id: String?) {
+            guard !started else { return }
+            started = true
+            events.append(sse("message_start", [
+                "type": "message_start",
+                "message": [
+                    "id": id ?? messageId,
+                    "type": "message",
+                    "role": "assistant",
+                    "model": requestedModel,
+                    "content": [],
+                    "stop_reason": NSNull(),
+                    "stop_sequence": NSNull(),
+                    "usage": ["input_tokens": 0, "output_tokens": 0]
+                ]
+            ]))
+        }
+
+        private func closeCurrent(_ events: inout [String]) {
+            if openBlockType != nil {
+                events.append(sse("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
+                blockIndex += 1
+                openBlockType = nil
+                activeToolIndex = nil
+            }
+        }
+
+        private func sse(_ event: String, _ json: [String: Any]) -> String {
+            let d = (try? JSONSerialization.data(withJSONObject: json)) ?? Data("{}".utf8)
+            return "event: \(event)\ndata: \(String(data: d, encoding: .utf8) ?? "{}")\n\n"
+        }
+    }
+
+    /// Converts Anthropic SSE JSON payloads into OpenAI `chat.completion.chunk` SSE events.
+    public final class AnthropicToOpenAISSEConverter {
+        private let requestedModel: String
+        private let completionId: String
+        private let created: Int
+        private var sentRole = false
+        private var toolIndex = -1
+        private var hasToolUse = false
+        private var finishReason = "stop"
+
+        public init(requestedModel: String, completionId: String = "chatcmpl-\(UUID().uuidString.prefix(16))") {
+            self.requestedModel = requestedModel
+            self.completionId = completionId
+            self.created = Int(Date().timeIntervalSince1970)
+        }
+
+        public func processAnthropicChunk(_ data: Data) -> [String] {
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                  let type = root["type"] as? String else { return [] }
+
+            switch type {
+            case "content_block_start":
+                if let cb = root["content_block"] as? [String: Any], (cb["type"] as? String) == "tool_use" {
+                    hasToolUse = true
+                    toolIndex += 1
+                    var delta: [String: Any] = [
+                        "tool_calls": [[
+                            "index": toolIndex,
+                            "id": (cb["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))",
+                            "type": "function",
+                            "function": ["name": (cb["name"] as? String) ?? "tool", "arguments": ""]
+                        ]]
+                    ]
+                    if !sentRole { delta["role"] = "assistant"; sentRole = true }
+                    return [chunk(delta: delta, finishReason: nil)]
+                }
+                return []
+            case "content_block_delta":
+                guard let d = root["delta"] as? [String: Any], let dType = d["type"] as? String else { return [] }
+                var delta: [String: Any] = [:]
+                if !sentRole { delta["role"] = "assistant"; sentRole = true }
+                if dType == "text_delta", let t = d["text"] as? String {
+                    delta["content"] = t
+                } else if dType == "thinking_delta", let t = d["thinking"] as? String {
+                    delta["reasoning_content"] = t
+                } else if dType == "input_json_delta", let pj = d["partial_json"] as? String {
+                    delta["tool_calls"] = [[
+                        "index": max(0, toolIndex),
+                        "function": ["arguments": pj]
+                    ]]
+                } else {
+                    return []
+                }
+                return [chunk(delta: delta, finishReason: nil)]
+            case "message_delta":
+                if let d = root["delta"] as? [String: Any], let sr = d["stop_reason"] as? String {
+                    if sr == "tool_use" { finishReason = "tool_calls" }
+                    else if sr == "max_tokens" { finishReason = "length" }
+                    else { finishReason = "stop" }
+                }
+                return []
+            default:
+                return []
+            }
+        }
+
+        public func finish() -> [String] {
+            let fr = hasToolUse ? "tool_calls" : finishReason
+            return [chunk(delta: [:], finishReason: fr), "data: [DONE]\n\n"]
+        }
+
+        private func chunk(delta: [String: Any], finishReason: String?) -> String {
+            let frVal: Any = finishReason ?? NSNull()
+            let payload: [String: Any] = [
+                "id": completionId,
+                "object": "chat.completion.chunk",
+                "created": created,
+                "model": requestedModel,
+                "choices": [["index": 0, "delta": delta, "finish_reason": frVal]]
+            ]
+            let d = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+            return "data: \(String(data: d, encoding: .utf8) ?? "{}")\n\n"
+        }
+    }
+
+    // MARK: - Internal Helpers
+
+    private struct ParsedPart {
+        let isThought: Bool
+        let text: String?
+        let functionId: String?
+        let functionName: String?
+        let functionArgs: [String: Any]?
+    }
+
+    private struct ParsedAntigravityResponse {
+        let responseId: String?
+        let parts: [ParsedPart]
+        let finishReason: String?
+        let inputTokens: Int
+        let outputTokens: Int
+    }
+
+    private static func extractAntigravityParts(_ data: Data) -> ParsedAntigravityResponse {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return ParsedAntigravityResponse(responseId: nil, parts: [], finishReason: nil, inputTokens: 0, outputTokens: 0)
+        }
+        let resp = (root["response"] as? [String: Any]) ?? root
+        let responseId = resp["responseId"] as? String
+        let usage = resp["usageMetadata"] as? [String: Any]
+        let inTok = (usage?["promptTokenCount"] as? NSNumber)?.intValue ?? 0
+        let outTok = (usage?["candidatesTokenCount"] as? NSNumber)?.intValue ?? 0
+
+        var parts: [ParsedPart] = []
+        var finishReason: String? = nil
+
+        if let candidates = resp["candidates"] as? [[String: Any]], let first = candidates.first {
+            finishReason = first["finishReason"] as? String
+            if let content = first["content"] as? [String: Any],
+               let rawParts = content["parts"] as? [[String: Any]] {
+                for p in rawParts {
+                    let isThought = (p["thought"] as? Bool) == true
+                    if let text = p["text"] as? String {
+                        parts.append(ParsedPart(isThought: isThought, text: text, functionId: nil, functionName: nil, functionArgs: nil))
+                    } else if let fc = p["functionCall"] as? [String: Any],
+                              let name = fc["name"] as? String {
+                        parts.append(ParsedPart(
+                            isThought: false,
+                            text: nil,
+                            functionId: fc["id"] as? String,
+                            functionName: name,
+                            functionArgs: fc["args"] as? [String: Any]
+                        ))
+                    }
+                }
+            }
+        }
+        return ParsedAntigravityResponse(
+            responseId: responseId,
+            parts: parts,
+            finishReason: finishReason,
+            inputTokens: inTok,
+            outputTokens: outTok
+        )
+    }
+
+    private static func wrapV1Internal(inner: [String: Any], model: String, projectId: String?) -> [String: Any] {
+        var envelope: [String: Any] = [
+            "model": model,
+            "userAgent": "antigravity",
+            "requestType": "agent",
+            "requestId": "agent/\(Int64(Date().timeIntervalSince1970 * 1000))/\(UUID().uuidString.prefix(8).lowercased())",
+            "request": inner
+        ]
+        if let pid = projectId?.trimmingCharacters(in: .whitespacesAndNewlines), !pid.isEmpty {
+            envelope["project"] = pid
+        } else {
+            envelope["project"] = "aicode-consumers"
+        }
+        return envelope
+    }
+
+    private static func mapAnthropicStopReason(_ finishReason: String?, hasToolUse: Bool) -> String {
+        if hasToolUse { return "tool_use" }
+        switch (finishReason ?? "").uppercased() {
+        case "MAX_TOKENS": return "max_tokens"
+        case "STOP_SEQUENCE": return "stop_sequence"
+        default: return "end_turn"
+        }
+    }
+
+    private static func mapOpenAIFinishReason(_ finishReason: String?, hasToolUse: Bool) -> String {
+        if hasToolUse { return "tool_calls" }
+        switch (finishReason ?? "").uppercased() {
+        case "MAX_TOKENS": return "length"
+        default: return "stop"
+        }
+    }
+
+    private static func extractAnthropicToolResultText(_ content: Any?) -> String {
+        if let s = content as? String { return s }
+        if let blocks = content as? [[String: Any]] {
+            return blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
+        }
+        return ""
+    }
+
+    private static func extractOpenAIContentText(_ content: Any?) -> String {
+        if let s = content as? String { return s }
+        if let blocks = content as? [[String: Any]] {
+            return blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
+        }
+        return ""
+    }
+
+    private static func parseDataURI(_ uri: String) -> (mimeType: String, base64: String)? {
+        guard uri.hasPrefix("data:"), let comma = uri.firstIndex(of: ",") else { return nil }
+        let meta = String(uri[uri.index(uri.startIndex, offsetBy: 5)..<comma])
+        let base64 = String(uri[uri.index(after: comma)...])
+        let mime = meta.components(separatedBy: ";").first ?? "image/png"
+        return (mime, base64)
+    }
+
+    private static func appendContent(_ contents: inout [[String: Any]], role: String, parts: [[String: Any]]) {
+        if var last = contents.last, (last["role"] as? String) == role,
+           var lastParts = last["parts"] as? [[String: Any]] {
+            lastParts.append(contentsOf: parts)
+            last["parts"] = lastParts
+            contents[contents.count - 1] = last
+        } else {
+            contents.append(["role": role, "parts": parts])
+        }
+    }
+}
