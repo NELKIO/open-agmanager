@@ -24,8 +24,8 @@ final class AccountsEngine: ObservableObject {
     private var lastRefreshCompletedAt: Date?
     var onAccountsChanged: (([ManagedAccount]) -> Void)?
 
-    /// Background periodic quota refresh interval (5 minutes).
-    static let periodicRefreshIntervalSeconds: TimeInterval = 300
+    /// Background periodic quota refresh interval (10 minutes).
+    static let periodicRefreshIntervalSeconds: TimeInterval = 600
     /// Minimum age before foreground/window-focus triggers an automatic refresh.
     static let focusRefreshMinIntervalSeconds: TimeInterval = 45
 
@@ -54,7 +54,7 @@ final class AccountsEngine: ObservableObject {
     }
 
     private func startAutoRefresh() {
-        // 1. Immediate startup refresh + 5-minute periodic loop
+        // 1. Immediate startup refresh + 10-minute periodic loop
         autoRefreshTask?.cancel()
         autoRefreshTask = Task { [weak self] in
             guard let self else { return }
@@ -67,7 +67,7 @@ final class AccountsEngine: ObservableObject {
                 guard !Task.isCancelled else { break }
                 await self.refreshAllQuotasIfStale(
                     minInterval: Self.periodicRefreshIntervalSeconds - 15,
-                    reason: "auto (5m)"
+                    reason: "auto (10m)"
                 )
             }
         }
