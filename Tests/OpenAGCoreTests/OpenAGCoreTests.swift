@@ -138,7 +138,7 @@ struct OpenAGCoreTests {
             baseURL: "http://127.0.0.1:\(upPort)",
             apiKey: "sk-mock",
             defaultModel: "mock-fast",
-            models: ["mock-fast", "mock-slow"],
+            models: ["mock-fast", "mock-slow", "mock-drop"],
             enabled: true
         )
 
@@ -203,6 +203,20 @@ struct OpenAGCoreTests {
 
         let chunksSentByUpstream = upstream.slowChunksSent
         #expect(chunksSentByUpstream < 40)
+
+        // C) Mid-stream upstream error MUST emit a valid SSE error event inside chunked framing
+        //    and NEVER inject raw `HTTP/1.1 502` headers into the chunked body (prevents InvalidHTTPResponse)
+        var dropReq = URLRequest(url: URL(string: "http://127.0.0.1:\(proxy.activePort)/v1/messages")!)
+        dropReq.httpMethod = "POST"
+        dropReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        dropReq.httpBody = Data("""
+        {"model":"mock-drop","stream":true,"max_tokens":64,"messages":[{"role":"user","content":"drop"}]}
+        """.utf8)
+        let (dropData, dropResp) = try await URLSession.shared.data(for: dropReq)
+        #expect((dropResp as? HTTPURLResponse)?.statusCode == 200)
+        let dropText = String(data: dropData, encoding: .utf8) ?? ""
+        #expect(dropText.contains("event: error"), "Mid-stream drop must emit SSE error event: \(dropText)")
+        #expect(!dropText.contains("HTTP/1.1 502"), "Must never inject raw HTTP/1.1 502 inside chunked SSE body")
     }
 
     // MARK: - 5. QuotaFormatting & Multi-Model Custom Provider Routing
@@ -402,14 +416,47 @@ private final class MockOpenAIUpstreamServer: @unchecked Sendable {
     }
 
     private func handleClient(_ fd: Int32) {
+        var raw = Data()
         var buf = [UInt8](repeating: 0, count: 16384)
-        let n = Darwin.recv(fd, &buf, buf.count, 0)
-        guard n > 0, let text = String(bytes: buf[0..<n], encoding: .utf8) else { return }
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let delim = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        while raw.range(of: delim) == nil {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            raw.append(buf, count: n)
+        }
+        if let r = raw.range(of: delim),
+           let hdr = String(data: raw[..<r.lowerBound], encoding: .utf8) {
+            var cl = 0
+            for line in hdr.components(separatedBy: "\r\n") {
+                if line.lowercased().hasPrefix("content-length:") {
+                    cl = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                }
+            }
+            while raw.count - r.upperBound < cl {
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                raw.append(buf, count: n)
+            }
+        }
+        guard !raw.isEmpty, let text = String(data: raw, encoding: .utf8) else { return }
 
         if text.hasPrefix("GET /v1/models") {
             let body = "{\"object\":\"list\",\"data\":[{\"id\":\"mock-fast\"},{\"id\":\"mock-slow\"}]}"
             let resp = "HTTP/1.1 200 OK\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
             _ = resp.withCString { Darwin.send(fd, $0, strlen($0), 0) }
+            return
+        }
+
+        if text.contains("\"mock-drop\"") {
+            let chunk = "data: {\"id\":\"d1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{\"content\":\"partial\"},\"finish_reason\":null}]}\n\n"
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: 50000\r\nConnection: close\r\n\r\n\(chunk)"
+            _ = resp.withCString { Darwin.send(fd, $0, strlen($0), 0) }
+            usleep(40_000)
+            // Send TCP RST to force immediate mid-stream error in URLSession
+            var lin = linger(l_onoff: 1, l_linger: 0)
+            setsockopt(fd, SOL_SOCKET, SO_LINGER, &lin, socklen_t(MemoryLayout<linger>.size))
             return
         }
 

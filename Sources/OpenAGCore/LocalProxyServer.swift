@@ -98,7 +98,11 @@ private final class AsyncClientConnection: @unchecked Sendable {
                 cont.resume()
             })
         }
-        connection.cancel()
+        // Delay hard cancel slightly after TCP FIN so clients (Bun/Node) finish draining buffered chunks without receiving TCP RST.
+        let conn = connection
+        queue.asyncAfter(deadline: .now() + 1.5) {
+            conn.cancel()
+        }
     }
 
     func close() {
@@ -215,8 +219,8 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     private static let upstreamSession: URLSession = {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 300
+        cfg.timeoutIntervalForRequest = 600
+        cfg.timeoutIntervalForResource = 3600
         return URLSession(configuration: cfg)
     }()
 
@@ -405,8 +409,8 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     private static func openUpstreamStream(for request: URLRequest) async throws -> (Int, AsyncThrowingStream<Data, Error>) {
         let cfg = URLSessionConfiguration.ephemeral
-        cfg.timeoutIntervalForRequest = 120
-        cfg.timeoutIntervalForResource = 300
+        cfg.timeoutIntervalForRequest = 600
+        cfg.timeoutIntervalForResource = 3600
         let delegate = UpstreamStreamDelegate()
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         let task = session.dataTask(with: request)
@@ -709,6 +713,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 isAnthropic: isAnthropic,
                 isStream: isStream,
                 path: cleanPath,
+                rawPath: req.path,
                 startTime: startTime
             )
         } else {
@@ -779,6 +784,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 urlReq.setValue(GoogleAPIClient.cliUserAgent, forHTTPHeaderField: "User-Agent")
                 urlReq.httpBody = payloadData
 
+                var sseHeadersSent = false
                 do {
                     if isStream {
                         let (status, stream) = try await Self.openUpstreamStream(for: urlReq)
@@ -798,6 +804,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                         }
 
                         guard await writeSSEHeaders(to: client) else { return }
+                        sseHeadersSent = true
                         let anthropicConv = isAnthropic ? ProxyTranslators.AnthropicSSEConverter(requestedModel: requestedModel) : nil
                         let openAIConv = isAnthropic ? nil : ProxyTranslators.OpenAISSEConverter(requestedModel: requestedModel)
                         var usage = UsageTracker()
@@ -862,6 +869,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                         return
                     }
                 } catch {
+                    if sseHeadersSent {
+                        await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic)
+                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 502, startTime: startTime, error: error.localizedDescription)
+                        return
+                    }
                     lastStatus = 502
                     lastErrorMsg = error.localizedDescription
                     shouldTryNextAccount = true
@@ -920,6 +932,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             req.httpBody = payloadData
 
             let routeLabel = "Codex (\(auth.email ?? "ChatGPT"))"
+            var sseHeadersSent = false
             do {
                 let (status, stream) = try await Self.openUpstreamStream(for: req)
 
@@ -943,6 +956,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 var usage = UsageTracker()
                 if isStream {
                     guard await writeSSEHeaders(to: client) else { return }
+                    sseHeadersSent = true
                     let aConv = isAnthropic ? CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: requestedModel) : nil
                     let oConv = isAnthropic ? nil : CodexTranslators.CodexToOpenAISSEConverter(requestedModel: requestedModel)
 
@@ -1004,7 +1018,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                 }
                 return
             } catch {
-                await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
+                if sseHeadersSent {
+                    await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic)
+                } else {
+                    await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
+                }
                 emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: routeLabel, status: 502, startTime: startTime, error: error.localizedDescription)
                 return
             }
@@ -1023,16 +1041,24 @@ public final class LocalProxyServer: @unchecked Sendable {
         isAnthropic: Bool,
         isStream: Bool,
         path: String,
+        rawPath: String = "",
         startTime: CFAbsoluteTime
     ) async {
         let clientProtocol: ProviderProtocol = isAnthropic ? .anthropic : .openai
         let upstreamIsAnthropic = (provider.protocolKind == .anthropic)
         let needsCrossTranslation = (clientProtocol != provider.protocolKind)
 
+        let querySuffix: String
+        if let qIdx = rawPath.firstIndex(of: "?"), upstreamIsAnthropic && !needsCrossTranslation {
+            querySuffix = String(rawPath[qIdx...])
+        } else {
+            querySuffix = ""
+        }
+
         let targetURLStr: String
         let base = provider.normalizedBaseURL
         if upstreamIsAnthropic {
-            targetURLStr = base.hasSuffix("/v1") ? "\(base)/messages" : "\(base)/v1/messages"
+            targetURLStr = (base.hasSuffix("/v1") ? "\(base)/messages" : "\(base)/v1/messages") + querySuffix
         } else {
             targetURLStr = base.hasSuffix("/v1") ? "\(base)/chat/completions" : "\(base)/v1/chat/completions"
         }
@@ -1087,6 +1113,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
         req.httpBody = payloadData
 
+        var sseHeadersSent = false
         do {
             if isStream {
                 let (status, stream) = try await Self.openUpstreamStream(for: req)
@@ -1102,6 +1129,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     return
                 }
                 guard await writeSSEHeaders(to: client) else { return }
+                sseHeadersSent = true
                 var usage = UsageTracker()
                 var completed = true
 
@@ -1197,7 +1225,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                 emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: status, startTime: startTime, usage: usage)
             }
         } catch {
-            await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
+            if sseHeadersSent {
+                await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic)
+            } else {
+                await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
+            }
             emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: 502, startTime: startTime, error: error.localizedDescription)
         }
     }
@@ -1433,6 +1465,37 @@ public final class LocalProxyServer: @unchecked Sendable {
     @discardableResult
     private func finishChunkedStream(to client: AsyncClientConnection) async -> Bool {
         await client.sendAll(Data("0\r\n\r\n".utf8))
+    }
+
+    /// Emits a valid protocol-level SSE error event inside an already-started chunked SSE stream
+    /// (never writes raw HTTP status headers inside a chunked body, preventing InvalidHTTPResponse).
+    private func writeSSEStreamError(to client: AsyncClientConnection, message: String, isAnthropic: Bool) async {
+        guard !client.isClosed else { return }
+        let eventStr: String
+        if isAnthropic {
+            let obj: [String: Any] = [
+                "type": "error",
+                "error": [
+                    "type": "api_error",
+                    "message": "Upstream stream interrupted: \(message)"
+                ]
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: obj)).flatMap { String(data: $0, encoding: .utf8) }
+                ?? "{\"type\":\"error\",\"error\":{\"type\":\"api_error\",\"message\":\"Upstream stream interrupted\"}}"
+            eventStr = "event: error\ndata: \(json)\n\n"
+        } else {
+            let obj: [String: Any] = [
+                "error": [
+                    "message": "Upstream stream interrupted: \(message)",
+                    "type": "proxy_error"
+                ]
+            ]
+            let json = (try? JSONSerialization.data(withJSONObject: obj)).flatMap { String(data: $0, encoding: .utf8) }
+                ?? "{\"error\":{\"message\":\"Upstream stream interrupted\"}}"
+            eventStr = "data: \(json)\n\ndata: [DONE]\n\n"
+        }
+        _ = await writeChunkedData(to: client, data: Data(eventStr.utf8))
+        await finishChunkedStream(to: client)
     }
 
     private func httpStatusText(_ code: Int) -> String {

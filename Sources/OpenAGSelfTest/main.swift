@@ -37,6 +37,12 @@ struct SelfTestRunner {
             await runLiveMidChatSwitchTest()
             return
         }
+        if let idx = CommandLine.arguments.firstIndex(of: "--serve-proxy"),
+           idx + 1 < CommandLine.arguments.count,
+           let port = Int(CommandLine.arguments[idx + 1]) {
+            await runServeProxy(port: port)
+            return
+        }
         if CommandLine.arguments.contains("--sync-clients") {
             runSyncClients()
             return
@@ -928,6 +934,27 @@ struct SelfTestRunner {
             print("=== 5-TURN MID-CHAT SWITCH TEST PASSED ===")
         } catch {
             print("MID_CHAT_SWITCH_FAIL: \(error)")
+            exit(1)
+        }
+    }
+
+    static func runServeProxy(port: Int) async {
+        setbuf(stdout, nil)
+        let accounts = AccountStore().load().accounts.filter { $0.email.lowercased() != "kalim.g.sus@gmail.com" }
+        var cfg = ProxyConfigStore().load()
+        cfg.port = port
+        cfg.requireAuth = false
+        let server = LocalProxyServer(config: cfg, accounts: accounts)
+        server.onRequestLog = { log in
+            print("PROXY_LOG: \(log.method) \(log.path) model=\(log.requestedModel) -> \(log.routeLabel) status=\(log.statusCode) ms=\(log.durationMs) ttft=\(log.ttftMs ?? -1) err=\(log.error ?? "nil")")
+        }
+        do {
+            try server.start(port: port)
+            print("SERVING: http://127.0.0.1:\(server.activePort)")
+            try? await Task.sleep(nanoseconds: 30_000_000_000)
+            server.stop()
+        } catch {
+            print("SERVE_ERR: \(error)")
             exit(1)
         }
     }
