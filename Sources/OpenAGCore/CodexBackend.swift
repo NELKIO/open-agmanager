@@ -52,6 +52,7 @@ public final class CodexAuthStore: @unchecked Sendable {
     public static let responsesEndpoint = URL(string: "https://chatgpt.com/backend-api/codex/responses")!
 
     private let lock = NSLock()
+    private var inFlightRefreshTask: Task<CodexAuthData, Error>?
     public let fileURL: URL
     private let homeDirectory: URL
 
@@ -78,8 +79,9 @@ public final class CodexAuthStore: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
 
+        let existingOwn = readOwnFileLocked()
         var candidates: [CodexAuthData] = []
-        if let own = readOwnFileLocked() {
+        if let own = existingOwn {
             candidates.append(own)
         }
         if let ccp = Self.parseCCPAuthFile(homeDirectory.appendingPathComponent(".config/claude-code-proxy/codex/auth.json")) {
@@ -88,11 +90,19 @@ public final class CodexAuthStore: @unchecked Sendable {
         if let cli = Self.parseCodexCLIAuthFile(homeDirectory.appendingPathComponent(".codex/auth.json")) {
             candidates.append(cli)
         }
-        guard let best = candidates.max(by: { $0.expiresAt < $1.expiresAt }) else {
+        guard var best = candidates.max(by: { a, b in
+            if a.expiresAt != b.expiresAt { return a.expiresAt < b.expiresAt }
+            return a.refreshToken.isEmpty && !b.refreshToken.isEmpty
+        }) else {
             return nil
         }
+        // Never overwrite a valid saved refreshToken with an empty one from an external source
+        if best.refreshToken.isEmpty,
+           let fallbackRefresh = candidates.first(where: { !$0.refreshToken.isEmpty })?.refreshToken {
+            best.refreshToken = fallbackRefresh
+        }
         // Persist best candidate into our own store if ours was missing or older
-        if readOwnFileLocked()?.expiresAt ?? -1 < best.expiresAt {
+        if (existingOwn?.expiresAt ?? -1) < best.expiresAt || (existingOwn?.refreshToken.isEmpty == true && !best.refreshToken.isEmpty) {
             try? saveLocked(best)
         }
         return best
@@ -122,19 +132,61 @@ public final class CodexAuthStore: @unchecked Sendable {
         try saveLocked(auth)
     }
 
-    public func ensureFreshAuth() async throws -> CodexAuthData {
+    /// Ensures a fresh Codex OAuth access token using single-flight refresh coalescing so concurrent requests
+    /// never race on OpenAI's single-use rotating refresh tokens.
+    public func ensureFreshAuth(forceRefresh: Bool = false) async throws -> CodexAuthData {
+        if let existingTask = lock.withLock({ inFlightRefreshTask }) {
+            return try await existingTask.value
+        }
+
         guard let current = loadBestAvailable() else {
             throw CodexError.notAuthenticated
         }
-        if !current.isExpiredOrExpiringSoon {
+        if !forceRefresh && !current.isExpiredOrExpiringSoon {
             return current
         }
         guard !current.refreshToken.isEmpty else {
             throw CodexError.refreshFailed("Missing refresh_token")
         }
-        let refreshed = try await Self.refreshOAuthToken(current)
-        try save(refreshed)
-        return refreshed
+
+        enum Resolution {
+            case immediate(CodexAuthData)
+            case task(Task<CodexAuthData, Error>)
+        }
+
+        let resolution: Resolution = lock.withLock {
+            if let existingTask = inFlightRefreshTask {
+                return .task(existingTask)
+            }
+            let latest = readOwnFileLocked() ?? current
+            if !forceRefresh && !latest.isExpiredOrExpiringSoon {
+                return .immediate(latest)
+            }
+            let seed = latest.refreshToken.isEmpty ? current : latest
+            let newTask = Task<CodexAuthData, Error> {
+                defer {
+                    self.clearInFlightRefreshTask()
+                }
+                let refreshed = try await Self.refreshOAuthToken(seed)
+                try self.save(refreshed)
+                return refreshed
+            }
+            inFlightRefreshTask = newTask
+            return .task(newTask)
+        }
+
+        switch resolution {
+        case .immediate(let auth):
+            return auth
+        case .task(let taskToAwait):
+            return try await taskToAwait.value
+        }
+    }
+
+    private func clearInFlightRefreshTask() {
+        lock.withLock {
+            inFlightRefreshTask = nil
+        }
     }
 
     public static func refreshOAuthToken(_ current: CodexAuthData) async throws -> CodexAuthData {
@@ -248,16 +300,10 @@ public final class CodexAuthStore: @unchecked Sendable {
     }
 
     private func saveLocked(_ auth: CodexAuthData) throws {
-        let dir = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(auth)
-        let tmp = dir.appendingPathComponent(".codex_auth.json.tmp.\(UUID().uuidString)")
-        try data.write(to: tmp, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
-        _ = try FileManager.default.replaceItemAt(fileURL, withItemAt: tmp)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        try SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
     }
 }
 
@@ -333,7 +379,8 @@ public enum CodexTranslators {
                     flushMessage()
                     let id = (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))"
                     let name = (b["name"] as? String) ?? "tool"
-                    let argsData = (try? JSONSerialization.data(withJSONObject: b["input"] ?? [String: Any]())) ?? Data("{}".utf8)
+                    let inputObj = (b["input"] as? [String: Any]) ?? [:]
+                    let argsData = (try? JSONSerialization.data(withJSONObject: inputObj)) ?? Data("{}".utf8)
                     let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                     inputItems.append([
                         "type": "function_call",
@@ -409,7 +456,14 @@ public enum CodexTranslators {
             }
             if role == "tool" {
                 let cid = (msg["tool_call_id"] as? String) ?? ""
-                let outText = (msg["content"] as? String) ?? ""
+                let outText: String
+                if let s = msg["content"] as? String {
+                    outText = s
+                } else if let arr = msg["content"] as? [[String: Any]] {
+                    outText = arr.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                } else {
+                    outText = ""
+                }
                 inputItems.append([
                     "type": "function_call_output",
                     "call_id": cid,
@@ -496,6 +550,10 @@ public enum CodexTranslators {
             self.messageId = messageId
         }
 
+        private var currentToolHasArgDelta = false
+        private var stopReasonOverride: String? = nil
+        private var failedErrorMessage: String? = nil
+
         public func processEvent(_ data: Data) -> [String] {
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = root["type"] as? String else { return [] }
@@ -547,6 +605,7 @@ public enum CodexTranslators {
                     closeCurrent(&events)
                     hasToolUse = true
                     openBlockType = "tool_use"
+                    currentToolHasArgDelta = false
                     let cid = (item["call_id"] as? String) ?? (item["id"] as? String) ?? "toolu_\(UUID().uuidString.prefix(12))"
                     let name = (item["name"] as? String) ?? "tool"
                     events.append(sse("content_block_start", [
@@ -557,6 +616,7 @@ public enum CodexTranslators {
                 }
             case "response.function_call_arguments.delta":
                 if let delta = root["delta"] as? String, !delta.isEmpty, openBlockType == "tool_use" {
+                    currentToolHasArgDelta = true
                     events.append(sse("content_block_delta", [
                         "type": "content_block_delta",
                         "index": blockIndex,
@@ -564,9 +624,39 @@ public enum CodexTranslators {
                     ]))
                 }
             case "response.output_item.done":
-                if let item = root["item"] as? [String: Any], (item["type"] as? String) == "function_call" {
+                if let item = root["item"] as? [String: Any], (item["type"] as? String) == "function_call", openBlockType == "tool_use" {
+                    if !currentToolHasArgDelta {
+                        let inlineArgs = (item["arguments"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "{}"
+                        events.append(sse("content_block_delta", [
+                            "type": "content_block_delta",
+                            "index": blockIndex,
+                            "delta": ["type": "input_json_delta", "partial_json": inlineArgs]
+                        ]))
+                        currentToolHasArgDelta = true
+                    }
                     closeCurrent(&events)
                 }
+            case "response.incomplete":
+                if let resp = root["response"] as? [String: Any] {
+                    if let details = resp["incomplete_details"] as? [String: Any],
+                       (details["reason"] as? String) == "max_output_tokens" {
+                        stopReasonOverride = "max_tokens"
+                    }
+                    if let usage = resp["usage"] as? [String: Any] {
+                        inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
+                        outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
+                    }
+                }
+            case "response.failed", "error":
+                let errObj = ((root["response"] as? [String: Any])?["error"] as? [String: Any])
+                    ?? (root["error"] as? [String: Any])
+                let msg = (errObj?["message"] as? String) ?? (root["message"] as? String) ?? "Codex upstream error"
+                failedErrorMessage = msg
+                closeCurrent(&events)
+                events.append(sse("error", [
+                    "type": "error",
+                    "error": ["type": "api_error", "message": msg]
+                ]))
             case "response.completed":
                 if let resp = root["response"] as? [String: Any],
                    let usage = resp["usage"] as? [String: Any] {
@@ -580,13 +670,17 @@ public enum CodexTranslators {
         }
 
         public func finish() -> [String] {
+            if failedErrorMessage != nil { return [] }
             var events: [String] = []
             ensureStarted(&events, id: nil)
             closeCurrent(&events)
+            let finalStopReason = stopReasonOverride ?? (hasToolUse ? "tool_use" : "end_turn")
+            var usageDict: [String: Any] = ["output_tokens": outputTokens]
+            if inputTokens > 0 { usageDict["input_tokens"] = inputTokens }
             events.append(sse("message_delta", [
                 "type": "message_delta",
-                "delta": ["stop_reason": hasToolUse ? "tool_use" : "end_turn", "stop_sequence": NSNull()],
-                "usage": ["output_tokens": outputTokens]
+                "delta": ["stop_reason": finalStopReason, "stop_sequence": NSNull()],
+                "usage": usageDict
             ]))
             events.append(sse("message_stop", ["type": "message_stop"]))
             return events
@@ -633,6 +727,11 @@ public enum CodexTranslators {
         private var sentRole = false
         private var toolIndex = -1
         private var hasToolUse = false
+        private var itemIdToToolIndex: [String: Int] = [:]
+        private var outputIndexToToolIndex: [Int: Int] = [:]
+        private var toolIndicesWithArgDelta: Set<Int> = []
+        private var finishReasonOverride: String? = nil
+        private var failedErrorMessage: String? = nil
 
         public init(requestedModel: String, completionId: String = "chatcmpl-\(UUID().uuidString.prefix(16))") {
             self.requestedModel = requestedModel
@@ -659,10 +758,16 @@ public enum CodexTranslators {
                 guard let item = root["item"] as? [String: Any], (item["type"] as? String) == "function_call" else { return [] }
                 hasToolUse = true
                 toolIndex += 1
+                if let itemId = (item["id"] as? String) ?? (item["call_id"] as? String) {
+                    itemIdToToolIndex[itemId] = toolIndex
+                }
+                if let outIdx = (root["output_index"] as? NSNumber)?.intValue {
+                    outputIndexToToolIndex[outIdx] = toolIndex
+                }
                 var d: [String: Any] = [
                     "tool_calls": [[
                         "index": toolIndex,
-                        "id": (item["call_id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))",
+                        "id": (item["call_id"] as? String) ?? (item["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))",
                         "type": "function",
                         "function": ["name": (item["name"] as? String) ?? "tool", "arguments": ""]
                     ]]
@@ -671,14 +776,55 @@ public enum CodexTranslators {
                 return [chunk(delta: d, finishReason: nil)]
             case "response.function_call_arguments.delta":
                 guard let delta = root["delta"] as? String, !delta.isEmpty else { return [] }
-                return [chunk(delta: ["tool_calls": [["index": max(0, toolIndex), "function": ["arguments": delta]]]], finishReason: nil)]
+                let resolvedIdx: Int
+                if let itemId = root["item_id"] as? String, let mapped = itemIdToToolIndex[itemId] {
+                    resolvedIdx = mapped
+                } else if let outIdx = (root["output_index"] as? NSNumber)?.intValue, let mapped = outputIndexToToolIndex[outIdx] {
+                    resolvedIdx = mapped
+                } else {
+                    resolvedIdx = toolIndex
+                }
+                guard resolvedIdx >= 0 else { return [] }
+                toolIndicesWithArgDelta.insert(resolvedIdx)
+                return [chunk(delta: ["tool_calls": [["index": resolvedIdx, "function": ["arguments": delta]]]], finishReason: nil)]
+            case "response.output_item.done":
+                guard let item = root["item"] as? [String: Any], (item["type"] as? String) == "function_call" else { return [] }
+                let resolvedIdx: Int
+                if let itemId = (item["id"] as? String) ?? (item["call_id"] as? String), let mapped = itemIdToToolIndex[itemId] {
+                    resolvedIdx = mapped
+                } else if let outIdx = (root["output_index"] as? NSNumber)?.intValue, let mapped = outputIndexToToolIndex[outIdx] {
+                    resolvedIdx = mapped
+                } else {
+                    resolvedIdx = toolIndex
+                }
+                guard resolvedIdx >= 0, !toolIndicesWithArgDelta.contains(resolvedIdx) else { return [] }
+                let inlineArgs = (item["arguments"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "{}"
+                toolIndicesWithArgDelta.insert(resolvedIdx)
+                return [chunk(delta: ["tool_calls": [["index": resolvedIdx, "function": ["arguments": inlineArgs]]]], finishReason: nil)]
+            case "response.incomplete":
+                if let resp = root["response"] as? [String: Any],
+                   let details = resp["incomplete_details"] as? [String: Any],
+                   (details["reason"] as? String) == "max_output_tokens" {
+                    finishReasonOverride = "length"
+                }
+                return []
+            case "response.failed", "error":
+                let errObj = ((root["response"] as? [String: Any])?["error"] as? [String: Any])
+                    ?? (root["error"] as? [String: Any])
+                let msg = (errObj?["message"] as? String) ?? (root["message"] as? String) ?? "Codex upstream error"
+                failedErrorMessage = msg
+                let payload: [String: Any] = ["error": ["message": msg, "type": "proxy_error"]]
+                let d = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
+                return ["data: \(String(data: d, encoding: .utf8) ?? "{}")\n\n", "data: [DONE]\n\n"]
             default:
                 return []
             }
         }
 
         public func finish() -> [String] {
-            return [chunk(delta: [:], finishReason: hasToolUse ? "tool_calls" : "stop"), "data: [DONE]\n\n"]
+            if failedErrorMessage != nil { return [] }
+            let reason = finishReasonOverride ?? (hasToolUse ? "tool_calls" : "stop")
+            return [chunk(delta: [:], finishReason: reason), "data: [DONE]\n\n"]
         }
 
         private func chunk(delta: [String: Any], finishReason: String?) -> String {

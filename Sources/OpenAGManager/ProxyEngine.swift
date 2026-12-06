@@ -2,6 +2,12 @@ import Foundation
 import AppKit
 import OpenAGCore
 
+struct ProxyBanner: Equatable {
+    let id = UUID()
+    let message: String
+    let isError: Bool
+}
+
 @MainActor
 final class ProxyEngine: ObservableObject {
     @Published var config: ProxyConfig
@@ -13,14 +19,17 @@ final class ProxyEngine: ObservableObject {
     @Published var isOpenCodeLinked: Bool = false
     @Published var isPiLinked: Bool = false
     @Published var codexAuth: CodexAuthData? = nil
-    @Published var lastBannerMessage: String? = nil
+    @Published var banner: ProxyBanner? = nil
     @Published var fetchingProviderIds: Set<String> = []
 
     private let store: ProxyConfigStore
     private let codexStore: CodexAuthStore
     private let server: LocalProxyServer
+    private let autoLoadEnabled: Bool
     private let logSink: (LogLevel, String) -> Void
     private var latestAccounts: [ManagedAccount] = []
+    private var lastCatalogModelIds: [String] = []
+    private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
 
     init(
         store: ProxyConfigStore = ProxyConfigStore(),
@@ -31,6 +40,7 @@ final class ProxyEngine: ObservableObject {
     ) {
         self.store = store
         self.codexStore = codexStore
+        self.autoLoadEnabled = autoLoad
         self.logSink = logSink
         let loaded = autoLoad ? store.load() : ProxyConfig()
         self.config = loaded
@@ -40,8 +50,17 @@ final class ProxyEngine: ObservableObject {
         self.isClaudeCodeLinked = autoLoad ? ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: loaded.port) : false
         self.isOpenCodeLinked = autoLoad ? ClientConfigHelper.isOpenCodeConfiguredForProxy(port: loaded.port) : false
         self.isPiLinked = autoLoad ? ClientConfigHelper.isPiConfiguredForProxy(port: loaded.port) : false
+        self.lastCatalogModelIds = loaded.catalogModels(accounts: []).map(\.id)
 
         self.server.onAccountTokenRefreshed = onAccountTokenRefreshed
+        self.server.onUnexpectedStop = { [weak self] reason in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                self.isRunning = false
+                self.logSink(.error, "Local Proxy stopped unexpectedly: \(reason)")
+                self.flashBanner("Proxy stopped unexpectedly: \(reason)", isError: true)
+            }
+        }
         self.server.onRequestLog = { [weak self] entry in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -52,11 +71,37 @@ final class ProxyEngine: ObservableObject {
                 }
             }
         }
+
+        if autoLoad {
+            terminationObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.willTerminateNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.shutdownForAppTermination()
+                }
+            }
+        }
+    }
+
+    deinit {
+        if let observer = terminationObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     func syncAccounts(_ accounts: [ManagedAccount]) {
         self.latestAccounts = accounts
         server.updateAccounts(accounts)
+        let nextCatalogIds = config.catalogModels(accounts: accounts).map(\.id)
+        if nextCatalogIds != lastCatalogModelIds {
+            lastCatalogModelIds = nextCatalogIds
+            if autoLoadEnabled {
+                refreshClientStatuses()
+                resyncLinkedClients()
+            }
+        }
     }
 
     var baseURL: String {
@@ -80,30 +125,91 @@ final class ProxyEngine: ObservableObject {
             try server.start(port: config.port)
             isRunning = true
             activePort = Int(server.activePort)
+            if !config.autoStart {
+                config.autoStart = true
+                saveConfigOnly()
+            }
             refreshClientStatuses()
             logSink(.success, "Local Proxy listening on http://127.0.0.1:\(activePort) (Anthropic /v1/messages + OpenAI /v1/chat/completions)")
         } catch {
             isRunning = false
-            logSink(.error, "Failed to start proxy: \(error.localizedDescription)")
+            let msg = "Failed to start proxy: \(error.localizedDescription)"
+            logSink(.error, msg)
+            flashBanner(msg, isError: true)
         }
     }
 
     func stopServer() {
+        if isRunning {
+            server.stop()
+            isRunning = false
+            logSink(.info, "Local Proxy stopped")
+        }
+        if config.autoStart {
+            config.autoStart = false
+            saveConfigOnly()
+        }
+    }
+
+    /// Stops the listener on app quit without clearing `config.autoStart` so the proxy auto-resumes on next launch.
+    func shutdownForAppTermination() {
         guard isRunning else { return }
         server.stop()
         isRunning = false
-        logSink(.info, "Local Proxy stopped")
     }
 
     func updatePort(_ newPort: Int) {
         let clamped = max(1024, min(65535, newPort))
         guard clamped != config.port else { return }
+        let oldPort = config.port
         let wasRunning = isRunning
-        if wasRunning { stopServer() }
+
+        if autoLoadEnabled {
+            refreshClientStatuses()
+        }
+        let prevClaudeLinked = isClaudeCodeLinked
+        let prevOpenCodeLinked = isOpenCodeLinked
+        let prevPiLinked = isPiLinked
+
+        if wasRunning {
+            server.stop()
+            isRunning = false
+            do {
+                try server.start(port: clamped)
+                isRunning = true
+                activePort = Int(server.activePort)
+            } catch {
+                // Roll back to previous port and attempt to restore previous listener
+                config.port = oldPort
+                server.updateConfig(config)
+                let msg = "Cannot bind port \(clamped): \(error.localizedDescription)"
+                logSink(.error, msg)
+                flashBanner(msg, isError: true)
+                if (try? server.start(port: oldPort)) != nil {
+                    isRunning = true
+                    activePort = Int(server.activePort)
+                }
+                return
+            }
+        }
+
         config.port = clamped
-        persistConfig()
-        refreshClientStatuses()
-        if wasRunning { startServer() }
+        if !wasRunning {
+            activePort = clamped
+        }
+        server.updateConfig(config)
+        saveConfigOnly()
+
+        if autoLoadEnabled {
+            isClaudeCodeLinked = prevClaudeLinked
+            isOpenCodeLinked = prevOpenCodeLinked
+            isPiLinked = prevPiLinked
+            resyncLinkedClients()
+            refreshClientStatuses()
+        }
+        if wasRunning {
+            logSink(.success, "Local Proxy moved to http://127.0.0.1:\(activePort)")
+        }
     }
 
     func updateDefaultAntigravityModel(_ model: String) {
@@ -150,7 +256,7 @@ final class ProxyEngine: ObservableObject {
             flashBanner("Codex token loaded (\(auth.email ?? "ChatGPT"))")
             logSink(.success, "Native Codex ready (\(auth.email ?? "ChatGPT"))")
         } else {
-            flashBanner("Codex auth not found (~/.codex/auth.json)")
+            flashBanner("Codex auth not found (~/.codex/auth.json)", isError: true)
             logSink(.warning, "Codex auth not found in ~/.codex/auth.json or ~/.config/claude-code-proxy/codex/auth.json")
         }
     }
@@ -183,6 +289,11 @@ final class ProxyEngine: ObservableObject {
         do {
             let discovered = try await provider.fetchAvailableModels()
             guard let idx = config.providers.firstIndex(where: { $0.id == id }) else { return }
+            guard !discovered.isEmpty else {
+                flashBanner("No models returned from \(provider.name) (/v1/models)", isError: true)
+                logSink(.warning, "GET /v1/models returned empty list for \(provider.name) — keeping existing models")
+                return
+            }
             config.providers[idx].models = discovered
             if config.providers[idx].defaultModel.isEmpty, let first = discovered.first {
                 config.providers[idx].defaultModel = first
@@ -191,7 +302,7 @@ final class ProxyEngine: ObservableObject {
             flashBanner("Loaded \(discovered.count) model(s) from \(provider.name)")
             logSink(.success, "Fetched \(discovered.count) model(s) from \(provider.name) (/v1/models)")
         } catch {
-            flashBanner("Failed to fetch models from \(provider.name)")
+            flashBanner("Failed to fetch models from \(provider.name)", isError: true)
             logSink(.warning, "Fetch /v1/models failed for \(provider.name): \(error.localizedDescription)")
         }
     }
@@ -199,6 +310,9 @@ final class ProxyEngine: ObservableObject {
     func toggleProvider(id: String) {
         guard let idx = config.providers.firstIndex(where: { $0.id == id }) else { return }
         config.providers[idx].enabled.toggle()
+        if !config.providers[idx].enabled && config.defaultTargetId == id {
+            reassignDefaultTarget()
+        }
         persistConfig()
     }
 
@@ -207,7 +321,7 @@ final class ProxyEngine: ObservableObject {
         config.providers.removeAll { $0.id == id }
         config.modelRoutes.removeAll { $0.targetId == id }
         if config.defaultTargetId == id {
-            config.defaultTargetId = ProxyConfig.antigravityTargetId
+            reassignDefaultTarget()
         }
         persistConfig()
         logSink(.info, "Removed custom provider '\(name)'")
@@ -241,9 +355,11 @@ final class ProxyEngine: ObservableObject {
     // MARK: - Client Config Integration (Claude Code / OpenCode / Pi)
 
     func refreshClientStatuses() {
-        isClaudeCodeLinked = ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: config.port)
-        isOpenCodeLinked = ClientConfigHelper.isOpenCodeConfiguredForProxy(port: config.port)
-        isPiLinked = ClientConfigHelper.isPiConfiguredForProxy(port: config.port)
+        guard autoLoadEnabled else { return }
+        let port = isRunning ? activePort : config.port
+        isClaudeCodeLinked = ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: port)
+        isOpenCodeLinked = ClientConfigHelper.isOpenCodeConfiguredForProxy(port: port)
+        isPiLinked = ClientConfigHelper.isPiConfiguredForProxy(port: port)
     }
 
     func applyToClaudeCode() {
@@ -260,7 +376,9 @@ final class ProxyEngine: ObservableObject {
             flashBanner("Applied to Claude Code (~/.claude/settings.json · \(models.count) models in /model)")
             logSink(.success, "Configured Claude Code → \(baseURL) (default: \(model), \(models.count) models in /model picker)")
         } catch {
-            logSink(.error, "Failed to configure Claude Code: \(error.localizedDescription)")
+            let msg = "Failed to configure Claude Code: \(error.localizedDescription)"
+            flashBanner(msg, isError: true)
+            logSink(.error, msg)
         }
     }
 
@@ -271,7 +389,9 @@ final class ProxyEngine: ObservableObject {
             flashBanner("Reset Claude Code to default Pro subscription")
             logSink(.info, "Cleared proxy overrides from ~/.claude/settings.json")
         } catch {
-            logSink(.error, "Failed to reset Claude Code: \(error.localizedDescription)")
+            let msg = "Failed to reset Claude Code: \(error.localizedDescription)"
+            flashBanner(msg, isError: true)
+            logSink(.error, msg)
         }
     }
 
@@ -289,7 +409,9 @@ final class ProxyEngine: ObservableObject {
             flashBanner("Applied to OpenCode (~/.config/opencode/opencode.json · openag/\(model))")
             logSink(.success, "Configured OpenCode → \(baseURL)/v1 (default: openag/\(model), \(models.count) models)")
         } catch {
-            logSink(.error, "Failed to configure OpenCode: \(error.localizedDescription)")
+            let msg = "Failed to configure OpenCode: \(error.localizedDescription)"
+            flashBanner(msg, isError: true)
+            logSink(.error, msg)
         }
     }
 
@@ -300,7 +422,9 @@ final class ProxyEngine: ObservableObject {
             flashBanner("Removed Open AGManager Proxy provider from OpenCode")
             logSink(.info, "Removed openag provider from ~/.config/opencode/opencode.json")
         } catch {
-            logSink(.error, "Failed to reset OpenCode: \(error.localizedDescription)")
+            let msg = "Failed to reset OpenCode: \(error.localizedDescription)"
+            flashBanner(msg, isError: true)
+            logSink(.error, msg)
         }
     }
 
@@ -318,7 +442,9 @@ final class ProxyEngine: ObservableObject {
             flashBanner("Applied to Pi (~/.pi/agent/models.json + settings.json · \(model))")
             logSink(.success, "Configured Pi → \(baseURL) (default: openag/\(model), \(models.count) models)")
         } catch {
-            logSink(.error, "Failed to configure Pi: \(error.localizedDescription)")
+            let msg = "Failed to configure Pi: \(error.localizedDescription)"
+            flashBanner(msg, isError: true)
+            logSink(.error, msg)
         }
     }
 
@@ -329,7 +455,9 @@ final class ProxyEngine: ObservableObject {
             flashBanner("Removed Open AGManager Proxy provider from Pi")
             logSink(.info, "Removed openag provider from ~/.pi/agent/models.json & settings.json")
         } catch {
-            logSink(.error, "Failed to reset Pi: \(error.localizedDescription)")
+            let msg = "Failed to reset Pi: \(error.localizedDescription)"
+            flashBanner(msg, isError: true)
+            logSink(.error, msg)
         }
     }
 
@@ -343,26 +471,35 @@ final class ProxyEngine: ObservableObject {
         NSPasteboard.general.setString(text, forType: .string)
     }
 
-    private func flashBanner(_ text: String) {
-        lastBannerMessage = text
+    private func flashBanner(_ text: String, isError: Bool = false) {
+        let next = ProxyBanner(message: text, isError: isError)
+        banner = next
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            try? await Task.sleep(nanoseconds: isError ? 6_000_000_000 : 4_000_000_000)
             await MainActor.run {
-                if self?.lastBannerMessage == text {
-                    self?.lastBannerMessage = nil
+                if self?.banner?.id == next.id {
+                    self?.banner = nil
                 }
             }
         }
     }
 
-    private func persistConfig() {
+    private func saveConfigOnly() {
         server.updateConfig(config)
         do {
             try store.save(config)
         } catch {
             logSink(.error, "Failed to save proxy_config.json: \(error.localizedDescription)")
         }
-        resyncLinkedClients()
+    }
+
+    private func persistConfig() {
+        saveConfigOnly()
+        lastCatalogModelIds = config.catalogModels(accounts: latestAccounts).map(\.id)
+        if autoLoadEnabled {
+            refreshClientStatuses()
+            resyncLinkedClients()
+        }
     }
 
     private func resyncLinkedClients() {

@@ -44,19 +44,19 @@ struct ProxyTabView: View {
             statusToolbar
             Divider()
 
-            if let msg = engine.lastBannerMessage {
+            if let banner = engine.banner {
                 HStack(spacing: 8) {
-                    Image(systemName: "checkmark.circle.fill")
-                        .foregroundStyle(.green)
+                    Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(banner.isError ? .orange : .green)
                         .font(.system(size: 11.5))
-                    Text(msg)
+                    Text(banner.message)
                         .font(.system(size: 11))
                         .foregroundStyle(.primary)
                     Spacer()
                 }
                 .padding(.horizontal, 16)
                 .padding(.vertical, 7)
-                .background(Color.green.opacity(0.09))
+                .background((banner.isError ? Color.orange : Color.green).opacity(0.1))
                 Divider()
             }
 
@@ -73,6 +73,9 @@ struct ProxyTabView: View {
         .onAppear {
             portText = String(engine.config.port)
             engine.refreshClientStatuses()
+        }
+        .onChange(of: engine.config.port) { newPort in
+            portText = String(newPort)
         }
         .sheet(isPresented: $showAddProvider) {
             addProviderSheet
@@ -130,10 +133,15 @@ struct ProxyTabView: View {
             }
 
             Button {
-                if let p = Int(portText), p != engine.config.port {
-                    engine.updatePort(p)
+                if engine.isRunning {
+                    engine.stopServer()
+                } else {
+                    if let p = Int(portText.trimmingCharacters(in: .whitespaces)), p != engine.config.port {
+                        engine.updatePort(p)
+                    }
+                    portText = String(engine.config.port)
+                    engine.startServer()
                 }
-                engine.toggleServer()
             } label: {
                 Label(engine.isRunning ? "Stop Proxy" : "Start Proxy",
                       systemImage: engine.isRunning ? "stop.fill" : "play.fill")
@@ -434,7 +442,7 @@ struct ProxyTabView: View {
                                     .padding(.vertical, 1.5)
                                     .background(Color.teal.opacity(0.14), in: Capsule())
                             }
-                            if engine.config.defaultTargetId == prov.id {
+                            if prov.enabled && engine.config.defaultTargetId == prov.id {
                                 Text("DEFAULT")
                                     .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                     .foregroundStyle(.indigo)
@@ -513,7 +521,7 @@ struct ProxyTabView: View {
                 Spacer()
                 Button {
                     routePattern = ""
-                    routeTargetId = ProxyConfig.antigravityTargetId
+                    routeTargetId = defaultEnabledRouteTargetId
                     routeRewriteModel = ""
                     showAddRoute = true
                 } label: {
@@ -521,6 +529,7 @@ struct ProxyTabView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .disabled(defaultEnabledRouteTargetId.isEmpty)
             }
 
             if engine.config.modelRoutes.isEmpty {
@@ -571,7 +580,7 @@ struct ProxyTabView: View {
             HStack {
                 Label("Recent Requests", systemImage: "waveform.path.ecg")
                     .font(.system(size: 12.5, weight: .semibold))
-                Text("\(engine.totalRequests)")
+                Text(String(engine.totalRequests))
                     .font(.system(size: 10.5, design: .monospaced))
                     .foregroundStyle(.secondary)
                     .padding(.horizontal, 6)
@@ -618,7 +627,7 @@ struct ProxyTabView: View {
                                     .foregroundStyle(.tertiary)
                             }
                             if let inp = log.inputTokens, let out = log.outputTokens {
-                                Text("\(inp)→\(out)t")
+                                Text("\(String(inp))→\(String(out))t")
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(.secondary)
                             }
@@ -701,7 +710,7 @@ struct ProxyTabView: View {
                 }
                 .buttonStyle(.borderedProminent)
                 .disabled(provName.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ||
-                          provBaseURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                          !isValidProviderURL(provBaseURL))
                 .keyboardShortcut(.defaultAction)
             }
         }
@@ -721,8 +730,12 @@ struct ProxyTabView: View {
                 TextField("Model pattern (e.g. deepseek*)", text: $routePattern)
                     .font(.system(size: 12, design: .monospaced))
                 Picker("Target", selection: $routeTargetId) {
-                    Text("Antigravity Pool").tag(ProxyConfig.antigravityTargetId)
-                    Text("Native Codex (ChatGPT)").tag(ProxyConfig.codexTargetId)
+                    if engine.config.antigravityEnabled {
+                        Text("Antigravity Pool").tag(ProxyConfig.antigravityTargetId)
+                    }
+                    if engine.config.codexEnabled {
+                        Text("Native Codex (ChatGPT)").tag(ProxyConfig.codexTargetId)
+                    }
                     ForEach(engine.config.providers.filter(\.enabled)) { prov in
                         Text(prov.name).tag(prov.id)
                     }
@@ -746,12 +759,29 @@ struct ProxyTabView: View {
                     showAddRoute = false
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(routePattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(routePattern.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || routeTargetId.isEmpty)
                 .keyboardShortcut(.defaultAction)
             }
         }
         .padding(18)
         .frame(width: 420)
+    }
+
+    private var defaultEnabledRouteTargetId: String {
+        if engine.config.antigravityEnabled { return ProxyConfig.antigravityTargetId }
+        if engine.config.codexEnabled { return ProxyConfig.codexTargetId }
+        return engine.config.providers.first(where: \.enabled)?.id ?? ""
+    }
+
+    private func isValidProviderURL(_ raw: String) -> Bool {
+        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let comps = URLComponents(string: trimmed),
+              let scheme = comps.scheme?.lowercased(),
+              (scheme == "http" || scheme == "https"),
+              let host = comps.host, !host.isEmpty else {
+            return false
+        }
+        return true
     }
 
     private func resetProviderForm() {

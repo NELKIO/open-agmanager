@@ -20,6 +20,8 @@ final class AccountsEngine: ObservableObject {
     private let autoRefreshEnabled: Bool
     private let logSink: (LogLevel, String) -> Void
     private var activeOAuthServer: OAuthLoopbackServer?
+    private var activeOAuthSessionId: UUID?
+    private var activeCLIDetectionGeneration: Int = 0
     private nonisolated(unsafe) var autoRefreshTask: Task<Void, Never>?
     private nonisolated(unsafe) var defaultCenterTokens: [NSObjectProtocol] = []
     private nonisolated(unsafe) var workspaceCenterTokens: [NSObjectProtocol] = []
@@ -56,17 +58,16 @@ final class AccountsEngine: ObservableObject {
     }
 
     private func startAutoRefresh() {
-        // 1. Immediate startup refresh + 10-minute periodic loop
+        // 1. Immediate startup refresh + 10-minute periodic loop (weak self per iteration avoids retain cycle)
         autoRefreshTask?.cancel()
         autoRefreshTask = Task { [weak self] in
-            guard let self else { return }
-            if !self.accounts.isEmpty {
+            if let self, !self.accounts.isEmpty {
                 await self.refreshAllQuotas(reason: "startup")
             }
             let intervalNs = UInt64(Self.periodicRefreshIntervalSeconds * 1_000_000_000)
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: intervalNs)
-                guard !Task.isCancelled else { break }
+                guard !Task.isCancelled, let self else { break }
                 await self.refreshAllQuotasIfStale(
                     minInterval: Self.periodicRefreshIntervalSeconds - 15,
                     reason: "auto (10m)"
@@ -146,10 +147,17 @@ final class AccountsEngine: ObservableObject {
         refreshActiveCLIDetection()
     }
 
+    func logWarning(_ message: String) {
+        logSink(.warning, message)
+    }
+
     func refreshActiveCLIDetection() {
+        activeCLIDetectionGeneration += 1
+        let gen = activeCLIDetectionGeneration
         Task.detached(priority: .utility) {
             let snap = CLICredentialStore.readCurrentCLICredentials()
-            await MainActor.run {
+            await MainActor.run { [weak self] in
+                guard let self, self.activeCLIDetectionGeneration == gen else { return }
                 self.activeCLIRefreshToken = snap?.refreshToken
             }
         }
@@ -166,7 +174,7 @@ final class AccountsEngine: ObservableObject {
         logSink(.step, "Refreshing quota for \(account.email)…")
         let updated = await Self.fetchFreshAccountState(account)
         do {
-            let db = try store.upsert(updated)
+            let db = try store.mergeExisting([updated])
             setSortedAccounts(db.accounts)
             if let err = updated.lastError {
                 logSink(.warning, "\(account.email): \(err)")
@@ -225,7 +233,7 @@ final class AccountsEngine: ObservableObject {
             // Brief pause so Google updates the 5h window resetTime before we fetch fresh quota
             try? await Task.sleep(nanoseconds: 600_000_000)
             let updated = await Self.fetchFreshAccountState(account)
-            if let db = try? store.upsert(updated) {
+            if let db = try? store.mergeExisting([updated]) {
                 setSortedAccounts(db.accounts)
             }
         } else {
@@ -329,7 +337,7 @@ final class AccountsEngine: ObservableObject {
             return out
         }
 
-        let savedDB = (try? store.upsertMany(refreshedAccounts)) ?? store.load()
+        let savedDB = (try? store.mergeExisting(refreshedAccounts)) ?? store.load()
         lastRefreshCompletedAt = Date()
         setSortedAccounts(savedDB.accounts)
         logSink(.success, "Warmed up \(okOutcomes.count)/\(eligible.count) account(s) — 5h quota windows active")
@@ -366,7 +374,7 @@ final class AccountsEngine: ObservableObject {
         for acc in results {
             refreshingIds.remove(acc.id)
         }
-        let savedDB = (try? store.upsertMany(results)) ?? store.load()
+        let savedDB = (try? store.mergeExisting(results)) ?? store.load()
         lastRefreshCompletedAt = Date()
         setSortedAccounts(savedDB.accounts)
         refreshActiveCLIDetection()
@@ -429,8 +437,14 @@ final class AccountsEngine: ObservableObject {
                 try CLICredentialStore.switchActiveCLIAccount(accToWrite)
             }.value
 
-            let db = try store.upsert(account)
+            let db = try store.updateToken(
+                accountId: account.id,
+                email: account.email,
+                token: account.token,
+                lastUsed: account.lastUsed
+            )
             setSortedAccounts(db.accounts)
+            activeCLIDetectionGeneration += 1
             self.activeCLIRefreshToken = account.token.refreshToken
             logSink(.success, "Switched agy CLI active account to \(account.email) (Keychain + ~/.gemini synced)")
         } catch {
@@ -461,21 +475,42 @@ final class AccountsEngine: ObservableObject {
 
     func startOAuthSignIn(openBrowser: Bool = true) async {
         guard !isSigningIn else { return }
+        let sessionId = UUID()
+        activeOAuthSessionId = sessionId
         isSigningIn = true
         pendingOAuthCopyOnly = !openBrowser
         defer {
-            activeOAuthServer?.stop()
-            activeOAuthServer = nil
-            pendingOAuthURL = nil
-            pendingOAuthCopyOnly = false
-            isSigningIn = false
+            if activeOAuthSessionId == sessionId {
+                activeOAuthServer?.stop()
+                activeOAuthServer = nil
+                activeOAuthSessionId = nil
+                pendingOAuthURL = nil
+                pendingOAuthCopyOnly = false
+                isSigningIn = false
+            }
+        }
+
+        // Resolve OAuth credentials off-MainActor before binding the loopback server
+        let hasCreds = await Task.detached(priority: .userInitiated) {
+            GoogleAPIClient.resolveClientCredentials() != nil
+        }.value
+        guard activeOAuthSessionId == sessionId else { return }
+        guard hasCreds else {
+            logSink(.error, "OAuth sign-in failed: Google OAuth credentials not found (install agy CLI or set OPENAG_OAUTH_CLIENT_ID / OPENAG_OAUTH_CLIENT_SECRET)")
+            return
         }
 
         let server = OAuthLoopbackServer()
         do {
             try server.start()
+            guard activeOAuthSessionId == sessionId else {
+                server.stop()
+                return
+            }
             activeOAuthServer = server
-            let authURL = GoogleAPIClient.buildAuthURL(redirectURI: server.redirectURI, state: server.state)
+            guard let authURL = GoogleAPIClient.buildAuthURL(redirectURI: server.redirectURI, state: server.state) else {
+                throw GoogleAPIError.invalidResponse("Google OAuth client credentials not found")
+            }
             pendingOAuthURL = authURL.absoluteString
 
             if openBrowser {
@@ -496,6 +531,8 @@ final class AccountsEngine: ObservableObject {
             let db = try store.upsert(acc)
             setSortedAccounts(db.accounts)
             logSink(.success, "Added account \(acc.email) [\(acc.tierBadgeText ?? "—")]")
+        } catch OAuthLoopbackError.cancelled {
+            // Already logged by cancelOAuthSignIn()
         } catch {
             logSink(.error, "OAuth sign-in failed: \(error.localizedDescription)")
         }
@@ -509,6 +546,7 @@ final class AccountsEngine: ObservableObject {
     }
 
     func cancelOAuthSignIn() {
+        activeOAuthSessionId = nil
         activeOAuthServer?.stop()
         activeOAuthServer = nil
         pendingOAuthURL = nil
@@ -582,12 +620,18 @@ final class AccountsEngine: ObservableObject {
 
         var addedCount = 0
         var updatedCount = 0
+        var touchedEmails = Set<String>()
 
         if !named.isEmpty {
             do {
                 let res = try store.importNamedEntries(named)
                 addedCount += res.imported
                 updatedCount += res.updated
+                for item in named {
+                    if let e = item.email?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !e.isEmpty {
+                        touchedEmails.insert(e)
+                    }
+                }
                 setSortedAccounts(store.load().accounts)
             } catch {
                 logSink(.error, "Batch import save failed: \(error.localizedDescription)")
@@ -604,14 +648,27 @@ final class AccountsEngine: ObservableObject {
                 let existed = accounts.contains { $0.email.lowercased() == info.email.lowercased() }
                 let db = try store.upsert(acc)
                 setSortedAccounts(db.accounts)
+                touchedEmails.insert(info.email.lowercased())
                 if existed { updatedCount += 1 } else { addedCount += 1 }
             } catch {
                 logSink(.warning, "Skipped invalid token in batch: \(error.localizedDescription)")
             }
         }
 
+        guard addedCount > 0 || updatedCount > 0 else {
+            logSink(.warning, "Batch import from \(sourceLabel): no valid accounts imported")
+            return
+        }
+
         logSink(.success, "Batch import from \(sourceLabel): \(addedCount) added, \(updatedCount) updated — refreshing quotas…")
-        await refreshAllQuotas()
+        if isRefreshingAll {
+            let targets = accounts.filter { touchedEmails.contains($0.email.lowercased()) }
+            for acc in targets {
+                await refreshQuota(for: acc.id)
+            }
+        } else {
+            await refreshAllQuotas()
+        }
     }
 
     func captureCurrentCLIAccount() async {
@@ -667,7 +724,7 @@ final class AccountsEngine: ObservableObject {
 
         logSink(.step, "Fetching fresh verification link for \(account.email)…")
         let updated = await Self.fetchFreshAccountState(account)
-        if let db = try? store.upsert(updated) {
+        if let db = try? store.mergeExisting([updated]) {
             setSortedAccounts(db.accounts)
         }
 

@@ -189,8 +189,10 @@ struct AccountsTabView: View {
                 }
 
                 Button {
-                    if let str = NSPasteboard.general.string(forType: .string), !str.isEmpty {
+                    if let str = NSPasteboard.general.string(forType: .string), !str.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
                         Task { await engine.importAccountsBatch(from: Data(str.utf8), sourceLabel: "clipboard") }
+                    } else {
+                        engine.logWarning("Clipboard is empty — copy exported accounts JSON or refresh tokens first")
                     }
                 } label: {
                     Label("Import Accounts from Clipboard", systemImage: "doc.on.clipboard")
@@ -262,8 +264,13 @@ struct AccountsTabView: View {
         panel.canChooseDirectories = false
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.json, .plainText]
-        if panel.runModal() == .OK, let url = panel.url, let data = try? Data(contentsOf: url) {
-            Task { await engine.importAccountsBatch(from: data, sourceLabel: url.lastPathComponent) }
+        if panel.runModal() == .OK, let url = panel.url {
+            do {
+                let data = try Data(contentsOf: url)
+                Task { await engine.importAccountsBatch(from: data, sourceLabel: url.lastPathComponent) }
+            } catch {
+                engine.logWarning("Could not read \(url.lastPathComponent): \(error.localizedDescription)")
+            }
         }
     }
 
@@ -331,6 +338,7 @@ struct AccountsTabView: View {
                     Label("Sign in with Google", systemImage: "globe")
                 }
                 .buttonStyle(.borderedProminent)
+                .disabled(engine.isSigningIn)
 
                 Button {
                     Task { await engine.importFromAntigravityTools() }
@@ -505,7 +513,7 @@ struct AccountCardView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .help("Warm up 5h quota window(s) with a minimal 'hi' ping (cheapest model)")
-                .disabled(isWarmingUp || isRefreshing || account.quota?.needsVerification == true)
+                .disabled(isWarmingUp || isRefreshing || account.quota?.needsVerification == true || account.quota?.isForbidden == true)
 
                 Button(action: onRefresh) {
                     if isRefreshing {
@@ -522,22 +530,25 @@ struct AccountCardView: View {
                 Menu {
                     if account.quota?.needsVerification == true {
                         Button("Verify Account (Fresh Link)", action: onOpenVerification)
+                            .disabled(isVerifying)
                         Button("Copy Fresh Verification Link", action: onCopyVerification)
+                            .disabled(isVerifying)
                         Divider()
                     }
+                    let warmUpDisabled = isWarmingUp || isRefreshing || account.quota?.needsVerification == true || account.quota?.isForbidden == true
                     Button("Warm Up All Windows") {
                         onWarmUp(.all)
                     }
-                    .disabled(isWarmingUp || account.quota?.needsVerification == true)
+                    .disabled(warmUpDisabled)
                     Button("Warm Up Gemini Only (gemini-4-hydrogen-low)") {
                         onWarmUp(.geminiOnly)
                     }
-                    .disabled(isWarmingUp || account.quota?.needsVerification == true)
+                    .disabled(warmUpDisabled)
                     if GoogleAPIClient.accountSupportsClaude(account) {
                         Button("Warm Up Claude Only (claude-sonnet-5-5)") {
                             onWarmUp(.claudeOnly)
                         }
-                        .disabled(isWarmingUp || account.quota?.needsVerification == true)
+                        .disabled(warmUpDisabled)
                     }
                     Divider()
                     Button("Copy Refresh Token", action: onCopyRefreshToken)

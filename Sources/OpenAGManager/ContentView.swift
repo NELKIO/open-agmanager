@@ -154,7 +154,7 @@ struct ContentView: View {
                         if let state = patcher.states[kind] {
                             TargetCardView(
                                 state: state,
-                                isBusy: patcher.isBusy,
+                                isBusy: patcher.isBusy || patcher.isScanning,
                                 hasCustomPath: patcher.customPath(for: kind) != nil,
                                 onPatch: { Task { await patcher.patch(kind: kind) } },
                                 onRestore: { Task { await patcher.restore(kind: kind) } },
@@ -224,9 +224,9 @@ struct ContentView: View {
                     }
                     .frame(height: 120)
                     .background(Color(nsColor: .textBackgroundColor).opacity(0.65))
-                    .onChange(of: patcher.logs.count) { _ in
-                        if let last = patcher.logs.last {
-                            proxy.scrollTo(last.id, anchor: .bottom)
+                    .onChange(of: patcher.logs.last?.id) { lastId in
+                        if let lastId {
+                            proxy.scrollTo(lastId, anchor: .bottom)
                         }
                     }
                 }
@@ -342,14 +342,14 @@ struct TargetCardView: View {
                 .buttonStyle(.borderedProminent)
                 .tint(isAlreadyPatched ? .secondary : .accentColor)
                 .controlSize(.small)
-                .disabled(!state.isFound || isBusy)
+                .disabled(!isPatchable || isBusy)
 
                 Button(action: onRestore) {
                     Label("Restore", systemImage: "arrow.uturn.backward")
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(!state.isFound || !state.hasBackup || isBusy)
+                .disabled(!state.isFound || !state.hasBackup || isScanningStatus || isBusy)
 
                 Button(action: onToggleLock) {
                     Label(
@@ -360,7 +360,7 @@ struct TargetCardView: View {
                 .buttonStyle(.bordered)
                 .tint(state.isWriteLocked ? .orange : nil)
                 .controlSize(.small)
-                .disabled(!state.isFound || isBusy)
+                .disabled(!state.isFound || isScanningStatus || isBusy)
 
                 Spacer()
 
@@ -395,6 +395,18 @@ struct TargetCardView: View {
     private var isAlreadyPatched: Bool {
         if case .patched = state.status { return true }
         return false
+    }
+
+    private var isScanningStatus: Bool {
+        if case .scanning = state.status { return true }
+        return false
+    }
+
+    private var isPatchable: Bool {
+        switch state.status {
+        case .patched, .unpatched: return state.isFound
+        case .scanning, .notFound, .error: return false
+        }
     }
 
     private var iconTint: Color {

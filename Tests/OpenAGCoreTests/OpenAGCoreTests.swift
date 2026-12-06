@@ -300,6 +300,292 @@ struct OpenAGCoreTests {
         #expect((genCfg?["maxOutputTokens"] as? Int) == 1)
     }
 
+    // MARK: - 6. Security & Framing Regressions (Overflow, CORS, Expect 100-continue, Encoded Model ID)
+
+    @Test("LocalProxyServer rejects chunked int overflow, omits wildcard CORS & 204 Content-Length, handles Expect 100-continue and encoded model IDs")
+    func localProxySecurityAndFramingRegressions() async throws {
+        let prov = CustomAPIProvider(
+            id: "or-1",
+            name: "OpenRouter",
+            protocolKind: .openai,
+            baseURL: "https://openrouter.ai/api",
+            apiKey: "sk-or-test",
+            defaultModel: "anthropic/claude-sonnet-4",
+            enabled: true
+        )
+        let server = LocalProxyServer(config: ProxyConfig(port: 0, apiKey: "secret", requireAuth: false, providers: [prov]))
+        try server.start(port: 0)
+        defer { server.stop() }
+        let port = server.activePort
+
+        // 1. Chunked size integer overflow (0x7fffffffffffffff) must be rejected cleanly without crashing
+        let overflowReq = "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nabc\r\n"
+        let overflowResp = String(data: sendRawTCP(port: port, payload: Data(overflowReq.utf8), halfCloseWrite: true), encoding: .utf8) ?? ""
+        #expect(overflowResp.contains("400") || !overflowResp.contains("200 OK"))
+
+        // 2. No wildcard CORS header on /health or OPTIONS; OPTIONS 204 must omit Content-Length
+        let healthRaw = String(data: sendRawTCP(port: port, payload: Data("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8), halfCloseWrite: true), encoding: .utf8) ?? ""
+        #expect(healthRaw.contains("200 OK"))
+        #expect(!healthRaw.lowercased().contains("access-control-allow-origin: *"))
+
+        let optRaw = String(data: sendRawTCP(port: port, payload: Data("OPTIONS /v1/messages HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8), halfCloseWrite: true), encoding: .utf8) ?? ""
+        #expect(optRaw.contains("204 No Content"))
+        #expect(!optRaw.lowercased().contains("access-control-allow-origin: *"))
+        #expect(!optRaw.lowercased().contains("content-length:"))
+
+        // 3. Expect: 100-continue receives interim 100 Continue followed by 200 OK
+        let body = "{\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}"
+        let expectReq = "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nExpect: 100-continue\r\nContent-Length: \(body.utf8.count)\r\n\r\n\(body)"
+        let expectRaw = String(data: sendRawTCP(port: port, payload: Data(expectReq.utf8), halfCloseWrite: true), encoding: .utf8) ?? ""
+        #expect(expectRaw.contains("HTTP/1.1 100 Continue"))
+        #expect(expectRaw.contains("HTTP/1.1 200 OK"))
+
+        // 4. Percent-encoded slash in GET /v1/models/:id
+        let (modelData, modelResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(port)/v1/models/anthropic%2Fclaude-sonnet-4")!)
+        #expect((modelResp as? HTTPURLResponse)?.statusCode == 200)
+        let modelStr = String(data: modelData, encoding: .utf8) ?? ""
+        #expect(modelStr.contains("\"id\":\"anthropic\\/claude-sonnet-4\"") || modelStr.contains("\"id\":\"anthropic/claude-sonnet-4\""))
+    }
+
+    // MARK: - 7. OAuthLoopbackServer (/favicon.ico resilience & HTML XSS escaping)
+
+    @Test("OAuthLoopbackServer ignores /favicon.ico and HTML-escapes error query params")
+    func oauthLoopbackFaviconAndXSSEscaping() async throws {
+        // A) /favicon.ico returns 404 without terminating waitForCode, then valid callback succeeds
+        let server1 = OAuthLoopbackServer()
+        try server1.start()
+        defer { server1.stop() }
+        let p1 = server1.port
+        let s1 = server1.state
+        async let codeTask = server1.waitForCode(timeoutSeconds: 5)
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let (_, favResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(p1)/favicon.ico")!)
+        #expect((favResp as? HTTPURLResponse)?.statusCode == 404)
+
+        let (_, okResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(p1)/oauth-callback?code=after_fav_99&state=\(s1)")!)
+        #expect((okResp as? HTTPURLResponse)?.statusCode == 200)
+        let code = try await codeTask
+        #expect(code == "after_fav_99")
+
+        // B) Malicious error query parameter is HTML-escaped
+        let server2 = OAuthLoopbackServer()
+        try server2.start()
+        defer { server2.stop() }
+        let p2 = server2.port
+        let errWait = Task { try await server2.waitForCode(timeoutSeconds: 5) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+
+        let (errHTMLData, errResp) = try await URLSession.shared.data(
+            from: URL(string: "http://127.0.0.1:\(p2)/oauth-callback?error=%3Cscript%3Ealert(1)%3C/script%3E")!
+        )
+        #expect((errResp as? HTTPURLResponse)?.statusCode == 400)
+        let errHTML = String(data: errHTMLData, encoding: .utf8) ?? ""
+        #expect(!errHTML.contains("<script>"))
+        #expect(errHTML.contains("&lt;script&gt;"))
+        _ = await errWait.result
+    }
+
+    // MARK: - 8. AccountStore mergeExisting & corrupt JSON protection
+
+    @Test("AccountStore mergeExisting never resurrects deleted accounts and refuses to wipe corrupt JSON")
+    func accountStoreMergeExistingAndCorruptProtection() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-merge-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let fileURL = tmp.appendingPathComponent("accounts.json")
+        let store = AccountStore(fileURL: fileURL)
+
+        let a1 = ManagedAccount(id: "id-1", email: "keep@example.com", token: OAuthTokenData(accessToken: "t1", refreshToken: "r1", expiryTimestamp: 100))
+        let a2 = ManagedAccount(id: "id-2", email: "delete@example.com", token: OAuthTokenData(accessToken: "t2", refreshToken: "r2", expiryTimestamp: 100))
+        try store.upsertMany([a1, a2])
+
+        // Simulate concurrent deletion of a2 + concurrent token refresh of a1
+        try store.delete(id: "id-2")
+        try store.updateToken(accountId: "id-1", email: "keep@example.com", token: OAuthTokenData(accessToken: "newer-tok", refreshToken: "r1", expiryTimestamp: 999))
+
+        // Background refresh finishes with stale token + deleted account a2
+        var staleA1 = a1
+        staleA1.quota = AccountQuota(subscriptionTier: "g1-pro-tier", lastUpdated: 500)
+        let mergedDB = try store.mergeExisting([staleA1, a2])
+        #expect(mergedDB.accounts.count == 1)
+        #expect(mergedDB.accounts[0].email == "keep@example.com")
+        #expect(mergedDB.accounts[0].token.accessToken == "newer-tok")
+        #expect(mergedDB.accounts[0].quota?.lastUpdated == 500)
+
+        // Corrupt JSON on disk must throw rather than wipe
+        try Data("{corrupt json".utf8).write(to: fileURL)
+        #expect(throws: Error.self) {
+            try store.upsert(a1)
+        }
+        #expect(throws: Error.self) {
+            try store.delete(id: "id-1")
+        }
+    }
+
+    // MARK: - 9. Translator Regressions (null input, tool merge, redacted_thinking, interleaved SSE, schema const)
+
+    @Test("Translators handle null tool_use input, merge tool results, keep redacted_thinking, and handle interleaved SSE tools")
+    func translatorBugFixRegressions() throws {
+        // 1. Null tool_use.input must not crash NSJSONSerialization
+        let nullInputAnthropic = Data("""
+        {"id":"m1","content":[{"type":"tool_use","id":"tu1","name":"ping","input":null}],"stop_reason":"tool_use","usage":{"input_tokens":5,"output_tokens":2}}
+        """.utf8)
+        let oOut = try JSONSerialization.jsonObject(with: ProxyTranslators.anthropicResponseToOpenAI(nullInputAnthropic, requestedModel: "gpt-test")) as? [String: Any]
+        let oChoices = oOut?["choices"] as? [[String: Any]]
+        let oMsg = oChoices?.first?["message"] as? [String: Any]
+        let oTCs = oMsg?["tool_calls"] as? [[String: Any]]
+        let oArgs = (oTCs?.first?["function"] as? [String: Any])?["arguments"] as? String
+        #expect(oArgs == "{}")
+
+        let codexReq = CodexTranslators.anthropicToCodexResponses([
+            "messages": [
+                ["role": "assistant", "content": [["type": "tool_use", "id": "tu1", "name": "ping", "input": NSNull()]]]
+            ]
+        ], resolvedModel: "gpt-6.2-sol")
+        let codexInputs = codexReq["input"] as? [[String: Any]]
+        #expect((codexInputs?.first?["arguments"] as? String) == "{}")
+
+        // 2. Consecutive role: "tool" messages merge into a single Anthropic user message
+        let multiToolReq = ProxyTranslators.openAIRequestToAnthropic([
+            "messages": [
+                ["role": "user", "content": "Run two tools"],
+                ["role": "assistant", "tool_calls": [
+                    ["id": "c1", "function": ["name": "t1", "arguments": "{}"]],
+                    ["id": "c2", "function": ["name": "t2", "arguments": "{}"]]
+                ]],
+                ["role": "tool", "tool_call_id": "c1", "content": "res1"],
+                ["role": "tool", "tool_call_id": "c2", "content": "res2"]
+            ]
+        ], model: "claude-sonnet-5-5", stream: false)
+        let anthMsgs = (multiToolReq["messages"] as? [[String: Any]]) ?? []
+        #expect(anthMsgs.count == 3)
+        let mergedBlocks = (anthMsgs[2]["content"] as? [[String: Any]]) ?? []
+        #expect(mergedBlocks.count == 2)
+        #expect((mergedBlocks[0]["type"] as? String) == "tool_result")
+        #expect((mergedBlocks[1]["type"] as? String) == "tool_result")
+
+        // 3. sanitizeAnthropicHistoryForPassthrough preserves redacted_thinking with data, strips unsigned thinking
+        let cleaned = ProxyTranslators.sanitizeAnthropicHistoryForPassthrough([
+            "messages": [[
+                "role": "assistant",
+                "content": [
+                    ["type": "thinking", "thinking": "unsigned"],
+                    ["type": "redacted_thinking", "data": "opaque_redacted_blob"],
+                    ["type": "text", "text": "ok"]
+                ]
+            ]]
+        ])
+        let keptBlocks = ((cleaned["messages"] as? [[String: Any]])?.first?["content"] as? [[String: Any]]) ?? []
+        #expect(keptBlocks.count == 2)
+        #expect((keptBlocks[0]["type"] as? String) == "redacted_thinking")
+
+        // 4. OpenAIToAnthropicSSEConverter handles interleaved multi-tool chunks + captures input_tokens
+        let conv = ProxyTranslators.OpenAIToAnthropicSSEConverter(requestedModel: "deepseek-v4-pro")
+        let chunks = [
+            Data("{\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"id\":\"call_a\",\"function\":{\"name\":\"fn_a\",\"arguments\":\"{\\\"k\\\":\"}},{\"index\":1,\"id\":\"call_b\",\"function\":{\"name\":\"fn_b\",\"arguments\":\"{\\\"x\\\":\"}}]}}]}".utf8),
+            Data("{\"id\":\"c1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"index\":0,\"function\":{\"arguments\":\"1}\"}},{\"index\":1,\"function\":{\"arguments\":\"2}\"}}]},\"finish_reason\":\"tool_calls\"}],\"usage\":{\"prompt_tokens\":77,\"completion_tokens\":19}}".utf8)
+        ]
+        let events = chunks.flatMap { conv.processOpenAIChunk($0) } + conv.finish()
+        let joined = events.joined()
+        #expect(joined.contains("\"id\":\"call_a\""))
+        #expect(joined.contains("\"id\":\"call_b\""))
+        #expect(joined.contains("\\\"k\\\":1"))
+        #expect(joined.contains("\\\"x\\\":2"))
+        #expect(joined.contains("\"input_tokens\":77"))
+
+        // 5. AnthropicToOpenAISSEConverter fills "{}" for zero-arg tool_use and prioritizes length over tool_calls
+        let a2o = ProxyTranslators.AnthropicToOpenAISSEConverter(requestedModel: "claude-sonnet-5-5")
+        let a2oEvents = [
+            Data("{\"type\":\"content_block_start\",\"index\":0,\"content_block\":{\"type\":\"tool_use\",\"id\":\"tu_zero\",\"name\":\"get_time\"}}".utf8),
+            Data("{\"type\":\"content_block_stop\",\"index\":0}".utf8),
+            Data("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"max_tokens\"}}".utf8)
+        ].flatMap { a2o.processAnthropicChunk($0) } + a2o.finish()
+        let a2oText = a2oEvents.joined()
+        #expect(a2oText.contains("\"arguments\":\"{}\""))
+        #expect(a2oText.contains("\"finish_reason\":\"length\""))
+
+        // 6. sanitizeSchemaForGemini converts const -> enum + type and strips allOf/not
+        let sanitized = ProxyTranslators.sanitizeSchemaForGemini([
+            "type": "object",
+            "allOf": [["type": "object"]],
+            "not": ["type": "null"],
+            "properties": [
+                "mode": ["const": "fast"],
+                "freeform": [String: Any]()
+            ]
+        ]) as? [String: Any]
+        #expect(sanitized?["allOf"] == nil && sanitized?["not"] == nil)
+        let props = sanitized?["properties"] as? [String: Any]
+        let modeSchema = props?["mode"] as? [String: Any]
+        #expect((modeSchema?["type"] as? String) == "string")
+        #expect((modeSchema?["enum"] as? [String]) == ["fast"])
+        let freeSchema = props?["freeform"] as? [String: Any]
+        #expect(freeSchema?["type"] != nil)
+    }
+
+    // MARK: - 10. BinaryGate partial-patch detection, ClientConfigHelper resets & Routing
+
+    @Test("BinaryGate detects partially patched multi-site binary and BinaryScanner guards invalid anchorOffset")
+    func binaryGatePartialPatchAndScannerBounds() {
+        let gate = Gates.cliArm64W2
+        let unpatchedSeq: [UInt8] = [
+            0x81, 0x15, 0x00, 0xB5,
+            0x80, 0x0C, 0x00, 0xB4,
+            0x02, 0x20, 0x40, 0x39,
+            0x42, 0x0C, 0x00, 0x37,
+            0x58, 0x23, 0xFF, 0x97
+        ]
+        var bytes = [UInt8](repeating: 0x00, count: 128)
+        bytes.replaceSubrange(16..<(16 + unpatchedSeq.count), with: unpatchedSeq)
+        bytes.replaceSubrange(64..<(64 + unpatchedSeq.count), with: unpatchedSeq)
+        // Patch ONLY the first site (offset 24), leaving second site (offset 72) unpatched
+        bytes.replaceSubrange(24..<28, with: gate.fixBytes)
+        let res = gate.evaluate(in: Data(bytes))
+        #expect(res?.kind == .unpatched([72]))
+
+        // Out-of-bounds anchorOffset must return empty instead of crashing
+        let oob = BinaryScanner.findMatches(in: Data(bytes), anchor: [0x01, 0x02], anchorOffset: 99, patternLength: 4) { _, _ in true }
+        #expect(oob.isEmpty)
+    }
+
+    @Test("ClientConfigHelper non-destructive resets, safe snippet JSON, and un-suffixed Claude routing")
+    func clientConfigResetsAndRouting() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-reset-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+
+        // OpenCode reset preserves other enabled_providers
+        let ocDir = tmp.appendingPathComponent(".config/opencode", isDirectory: true)
+        try FileManager.default.createDirectory(at: ocDir, withIntermediateDirectories: true)
+        try Data("{\"provider\":{\"openag\":{},\"other\":{}},\"enabled_providers\":[\"other\",\"openag\"],\"model\":\"openag/m\"}".utf8)
+            .write(to: ocDir.appendingPathComponent("opencode.json"))
+        try ClientConfigHelper.resetOpenCode(homeDirectory: tmp)
+        let ocRoot = try JSONSerialization.jsonObject(with: Data(contentsOf: ocDir.appendingPathComponent("opencode.json"))) as? [String: Any]
+        #expect((ocRoot?["enabled_providers"] as? [String]) == ["other"])
+
+        // Pi reset preserves other enabledModels
+        let piDir = tmp.appendingPathComponent(".pi/agent", isDirectory: true)
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+        try Data("{\"defaultProvider\":\"openag\",\"defaultModel\":\"m\",\"enabledModels\":[\"anthropic/*\",\"openag/*\"]}".utf8)
+            .write(to: piDir.appendingPathComponent("settings.json"))
+        try ClientConfigHelper.resetPi(homeDirectory: tmp)
+        let piRoot = try JSONSerialization.jsonObject(with: Data(contentsOf: piDir.appendingPathComponent("settings.json"))) as? [String: Any]
+        #expect((piRoot?["enabledModels"] as? [String]) == ["anthropic/*"])
+
+        // openCodeConfigSnippet properly escapes quotes in apiKey
+        let snippet = ClientConfigHelper.openCodeConfigSnippet(baseURL: "http://127.0.0.1:8317", apiKey: "sk-\"quoted\"\\key", defaultModel: "claude-sonnet-5-5-high")
+        let parsedSnippet = try JSONSerialization.jsonObject(with: Data(snippet.utf8)) as? [String: Any]
+        #expect(parsedSnippet != nil)
+
+        // Un-suffixed claude-sonnet-5-5 routes to Antigravity even when Codex is default,
+        // while custom provider exact match (claude-opus-5-5) still wins
+        let skd = CustomAPIProvider(id: "skd", name: "SKD", protocolKind: .anthropic, baseURL: "https://relay.example.com", apiKey: "k", defaultModel: "claude-opus-5-5", enabled: true)
+        let cfg = ProxyConfig(defaultTargetId: ProxyConfig.codexTargetId, antigravityEnabled: true, codexEnabled: true, providers: [skd])
+        #expect(cfg.resolveRoute(for: "claude-sonnet-5-5").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "claude-opus-5-5").targetId == "skd")
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {

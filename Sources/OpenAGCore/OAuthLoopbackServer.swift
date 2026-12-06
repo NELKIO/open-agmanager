@@ -1,5 +1,5 @@
 import Foundation
-import Darwin
+import Network
 
 public enum OAuthLoopbackError: LocalizedError, Sendable {
     case bindFailed(String)
@@ -19,9 +19,17 @@ public enum OAuthLoopbackError: LocalizedError, Sendable {
     }
 }
 
-/// Ephemeral loopback HTTP server on `127.0.0.1:0` for Google OAuth desktop sign-in.
+/// Non-blocking ephemeral loopback HTTP server on `127.0.0.1:0` for Google OAuth desktop sign-in.
+/// Safely ignores speculative browser preconnects and `/favicon.ico` requests until `/oauth-callback` arrives.
 public final class OAuthLoopbackServer: @unchecked Sendable {
-    private var serverFD: Int32 = -1
+    private let lock = NSLock()
+    private let queue = DispatchQueue(label: "com.nelkio.openagmanager.oauth", qos: .userInitiated)
+    private var listener: NWListener?
+    private var continuation: CheckedContinuation<String, Error>?
+    private var timeoutWorkItem: DispatchWorkItem?
+    private var stopped = false
+    private var pendingResult: Result<String, OAuthLoopbackError>?
+
     public private(set) var port: UInt16 = 0
     public let state: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
@@ -36,114 +44,267 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
     }
 
     public func start() throws {
-        let fd = socket(AF_INET, SOCK_STREAM, 0)
-        guard fd >= 0 else {
-            throw OAuthLoopbackError.bindFailed("socket() failed")
+        lock.lock()
+        if listener != nil {
+            lock.unlock()
+            return
         }
-        var yes: Int32 = 1
-        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &yes, socklen_t(MemoryLayout<Int32>.size))
+        stopped = false
+        pendingResult = nil
+        lock.unlock()
 
-        var addr = sockaddr_in()
-        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
-        addr.sin_family = sa_family_t(AF_INET)
-        addr.sin_port = 0 // ephemeral port
-        addr.sin_addr.s_addr = inet_addr("127.0.0.1")
+        let params = NWParameters.tcp
+        params.allowLocalEndpointReuse = true
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
 
-        let bindRes = withUnsafePointer(to: &addr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                Darwin.bind(fd, $0, socklen_t(MemoryLayout<sockaddr_in>.size))
+        let newListener: NWListener
+        do {
+            newListener = try NWListener(using: params)
+        } catch {
+            throw OAuthLoopbackError.bindFailed(error.localizedDescription)
+        }
+
+        final class StartBox: @unchecked Sendable {
+            let lock = NSLock()
+            var done = false
+            var port: UInt16 = 0
+            var error: String?
+        }
+
+        let sem = DispatchSemaphore(value: 0)
+        let box = StartBox()
+
+        newListener.stateUpdateHandler = { [weak self] state in
+            switch state {
+            case .ready:
+                let p = newListener.port?.rawValue ?? 0
+                box.lock.lock()
+                if !box.done {
+                    box.done = true
+                    box.port = p
+                    box.lock.unlock()
+                    sem.signal()
+                } else {
+                    box.lock.unlock()
+                }
+            case .failed(let err):
+                box.lock.lock()
+                if !box.done {
+                    box.done = true
+                    box.error = err.localizedDescription
+                    box.lock.unlock()
+                    sem.signal()
+                } else {
+                    box.lock.unlock()
+                    self?.complete(with: .failure(.cancelled))
+                }
+            case .cancelled:
+                box.lock.lock()
+                if !box.done {
+                    box.done = true
+                    box.error = "Listener cancelled"
+                    box.lock.unlock()
+                    sem.signal()
+                } else {
+                    box.lock.unlock()
+                    self?.complete(with: .failure(.cancelled))
+                }
+            default:
+                break
             }
         }
-        guard bindRes == 0 else {
-            close(fd)
-            throw OAuthLoopbackError.bindFailed("bind() failed")
+
+        newListener.newConnectionHandler = { [weak self] conn in
+            self?.handleConnection(conn)
         }
 
-        var boundAddr = sockaddr_in()
-        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
-        let nameRes = withUnsafeMutablePointer(to: &boundAddr) {
-            $0.withMemoryRebound(to: sockaddr.self, capacity: 1) {
-                getsockname(fd, $0, &len)
-            }
-        }
-        guard nameRes == 0 else {
-            close(fd)
-            throw OAuthLoopbackError.bindFailed("getsockname() failed")
-        }
-        self.port = UInt16(bigEndian: boundAddr.sin_port)
+        newListener.start(queue: queue)
 
-        guard listen(fd, 4) == 0 else {
-            close(fd)
-            throw OAuthLoopbackError.bindFailed("listen() failed")
+        if sem.wait(timeout: .now() + 5) == .timedOut {
+            newListener.cancel()
+            throw OAuthLoopbackError.bindFailed("Timed out waiting for listener")
         }
-        self.serverFD = fd
+
+        box.lock.lock()
+        let errMsg = box.error
+        let boundPort = box.port
+        box.lock.unlock()
+
+        if let errMsg {
+            newListener.cancel()
+            throw OAuthLoopbackError.bindFailed(errMsg)
+        }
+
+        lock.lock()
+        self.listener = newListener
+        self.port = boundPort
+        lock.unlock()
     }
 
     public func stop() {
-        if serverFD >= 0 {
-            let fd = serverFD
-            serverFD = -1
-            shutdown(fd, SHUT_RDWR)
-            close(fd)
-        }
+        complete(with: .failure(.cancelled))
     }
 
     public func waitForCode(timeoutSeconds: Int = 180) async throws -> String {
-        let fd = serverFD
-        let expectedState = state
-        return try await withCheckedThrowingContinuation { cont in
-            DispatchQueue.global(qos: .userInitiated).async {
-                var pfd = pollfd(fd: fd, events: Int16(POLLIN), revents: 0)
-                let ready = poll(&pfd, 1, Int32(timeoutSeconds * 1000))
-                if ready == 0 {
-                    cont.resume(throwing: OAuthLoopbackError.timedOut)
+        return try await withTaskCancellationHandler {
+            try await withCheckedThrowingContinuation { cont in
+                lock.lock()
+                if let result = pendingResult {
+                    pendingResult = nil
+                    lock.unlock()
+                    switch result {
+                    case .success(let code): cont.resume(returning: code)
+                    case .failure(let err): cont.resume(throwing: err)
+                    }
                     return
                 }
-                if ready < 0 || (pfd.revents & Int16(POLLNVAL | POLLERR | POLLHUP)) != 0 {
+                if stopped || listener == nil {
+                    lock.unlock()
                     cont.resume(throwing: OAuthLoopbackError.cancelled)
                     return
                 }
+                continuation = cont
+                let item = DispatchWorkItem { [weak self] in
+                    self?.complete(with: .failure(.timedOut))
+                }
+                timeoutWorkItem = item
+                queue.asyncAfter(deadline: .now() + .seconds(max(1, timeoutSeconds)), execute: item)
+                lock.unlock()
+            }
+        } onCancel: {
+            self.stop()
+        }
+    }
 
-                let clientFD = accept(fd, nil, nil)
-                guard clientFD >= 0 else {
-                    cont.resume(throwing: OAuthLoopbackError.cancelled)
+    private func complete(with result: Result<String, OAuthLoopbackError>) {
+        lock.lock()
+        let cont = continuation
+        continuation = nil
+        timeoutWorkItem?.cancel()
+        timeoutWorkItem = nil
+        let activeListener = listener
+        listener = nil
+        if cont == nil && !stopped {
+            pendingResult = result
+        }
+        stopped = true
+        lock.unlock()
+
+        activeListener?.cancel()
+
+        if let cont {
+            switch result {
+            case .success(let code): cont.resume(returning: code)
+            case .failure(let err): cont.resume(throwing: err)
+            }
+        }
+    }
+
+    private final class ConnectionReader: @unchecked Sendable {
+        private let conn: NWConnection
+        private let queue: DispatchQueue
+        private weak var server: OAuthLoopbackServer?
+        private var received = Data()
+        private let readTimeout: DispatchWorkItem
+
+        init(conn: NWConnection, queue: DispatchQueue, server: OAuthLoopbackServer) {
+            self.conn = conn
+            self.queue = queue
+            self.server = server
+            self.readTimeout = DispatchWorkItem { [weak conn] in
+                conn?.cancel()
+            }
+        }
+
+        func start() {
+            conn.start(queue: queue)
+            queue.asyncAfter(deadline: .now() + 10, execute: readTimeout)
+            readNext()
+        }
+
+        private func readNext() {
+            conn.receive(minimumIncompleteLength: 1, maximumLength: 16384) { data, _, isComplete, error in
+                guard let server = self.server else {
+                    self.readTimeout.cancel()
+                    self.conn.cancel()
                     return
                 }
-                defer { close(clientFD) }
-
-                var buf = [UInt8](repeating: 0, count: 8192)
-                let n = read(clientFD, &buf, buf.count)
-                let requestText = n > 0 ? (String(bytes: buf[0..<n], encoding: .utf8) ?? "") : ""
-
-                let parsed = Self.parseCallbackRequest(requestText, expectedState: expectedState)
-                let html: String
-                switch parsed {
-                case .success:
-                    html = """
-                    <!doctype html><html><head><meta charset="utf-8"><title>Open AGManager</title>
-                    <style>body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
-                    .card{background:#1c1c1e;border:1px solid #333;border-radius:14px;padding:28px 36px;text-align:center}
-                    h2{margin:0 0 8px;color:#34c759}p{margin:0;color:#aaa;font-size:14px}</style></head>
-                    <body><div class="card"><h2>Signed in</h2><p>Account received by Open AGManager. You can close this tab.</p></div></body></html>
-                    """
-                case .failure(let err):
-                    html = """
-                    <!doctype html><html><head><meta charset="utf-8"><title>Open AGManager</title></head>
-                    <body style="font-family:-apple-system,sans-serif;padding:32px"><h3>Sign-in failed</h3><p>\(err.localizedDescription)</p></body></html>
-                    """
+                if let data, !data.isEmpty {
+                    self.received.append(data)
                 }
-
-                let response = "HTTP/1.1 200 OK\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
-                _ = response.withCString { ptr in
-                    write(clientFD, ptr, strlen(ptr))
-                }
-
-                switch parsed {
-                case .success(let code): cont.resume(returning: code)
-                case .failure(let err): cont.resume(throwing: err)
+                let hasHeaders = self.received.range(of: Data([0x0D, 0x0A, 0x0D, 0x0A])) != nil
+                if hasHeaders || isComplete || error != nil || self.received.count >= 16384 {
+                    self.readTimeout.cancel()
+                    guard !self.received.isEmpty, let requestText = String(data: self.received, encoding: .utf8) else {
+                        // Ignore speculative empty preconnects without aborting sign-in
+                        self.conn.cancel()
+                        return
+                    }
+                    server.processRequest(requestText, on: self.conn)
+                } else {
+                    self.readNext()
                 }
             }
         }
+    }
+
+    private func handleConnection(_ conn: NWConnection) {
+        let reader = ConnectionReader(conn: conn, queue: queue, server: self)
+        reader.start()
+    }
+
+    private func processRequest(_ requestText: String, on conn: NWConnection) {
+        let firstLine = requestText.components(separatedBy: "\r\n").first ?? ""
+        let parts = firstLine.split(separator: " ")
+        let rawPath = parts.count >= 2 ? String(parts[1]) : ""
+        let cleanPath = rawPath.components(separatedBy: "?").first ?? rawPath
+
+        // Ignore browser auxiliary requests like /favicon.ico without terminating the OAuth flow
+        if cleanPath != "/oauth-callback" {
+            let body = "Not Found"
+            let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            conn.send(content: Data(resp.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            return
+        }
+
+        let parsed = Self.parseCallbackRequest(requestText, expectedState: state)
+        let statusLine: String
+        let html: String
+        switch parsed {
+        case .success:
+            statusLine = "HTTP/1.1 200 OK"
+            html = """
+            <!doctype html><html><head><meta charset="utf-8"><title>Open AGManager</title>
+            <style>body{font-family:-apple-system,system-ui,sans-serif;background:#111;color:#eee;display:flex;align-items:center;justify-content:center;height:100vh;margin:0}
+            .card{background:#1c1c1e;border:1px solid #333;border-radius:14px;padding:28px 36px;text-align:center}
+            h2{margin:0 0 8px;color:#34c759}p{margin:0;color:#aaa;font-size:14px}</style></head>
+            <body><div class="card"><h2>Signed in</h2><p>Account received by Open AGManager. You can close this tab.</p></div></body></html>
+            """
+        case .failure(let err):
+            statusLine = "HTTP/1.1 400 Bad Request"
+            let safeMsg = Self.htmlEscape(err.localizedDescription)
+            html = """
+            <!doctype html><html><head><meta charset="utf-8"><title>Open AGManager</title></head>
+            <body style="font-family:-apple-system,sans-serif;padding:32px"><h3>Sign-in failed</h3><p>\(safeMsg)</p></body></html>
+            """
+        }
+
+        let response = "\(statusLine)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
+        conn.send(content: Data(response.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
+            conn.cancel()
+            self?.complete(with: parsed)
+        })
+    }
+
+    public static func htmlEscape(_ text: String) -> String {
+        text
+            .replacingOccurrences(of: "&", with: "&amp;")
+            .replacingOccurrences(of: "<", with: "&lt;")
+            .replacingOccurrences(of: ">", with: "&gt;")
+            .replacingOccurrences(of: "\"", with: "&quot;")
+            .replacingOccurrences(of: "'", with: "&#39;")
     }
 
     public static func parseCallbackRequest(_ requestText: String, expectedState: String) -> Result<String, OAuthLoopbackError> {

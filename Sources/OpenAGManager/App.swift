@@ -38,10 +38,21 @@ final class AppCoordinator: ObservableObject {
         a.onAccountsChanged = { [weak px] list in
             px?.syncAccounts(list)
         }
+        if px.config.autoStart {
+            px.startServer()
+        }
 
         self.patcher = p
         self.accounts = a
         self.proxy = px
+    }
+}
+
+private struct MenuBarIconLabel: View {
+    @ObservedObject var proxy: ProxyEngine
+
+    var body: some View {
+        Image(systemName: proxy.isRunning ? "bolt.shield.fill" : "bolt.shield")
     }
 }
 
@@ -105,7 +116,7 @@ struct OpenAGManagerApp: App {
         MenuBarExtra {
             MenuBarView(accounts: coordinator.accounts, proxy: coordinator.proxy)
         } label: {
-            Image(systemName: coordinator.proxy.isRunning ? "bolt.shield.fill" : "bolt.shield")
+            MenuBarIconLabel(proxy: coordinator.proxy)
         }
         .menuBarExtraStyle(.window)
     }
@@ -132,7 +143,12 @@ struct OpenAGManagerApp: App {
                 case .manager:
                     if let data = try? Data(contentsOf: URL(fileURLWithPath: path)),
                        let m = Gates.managerGates.lazy.compactMap({ $0.evaluate(in: data) }).first {
-                        status = m.gateName
+                        switch m.kind {
+                        case .patched(let offs):
+                            status = "patched(\(m.gateName) @ \(offs.map { "0x" + String($0, radix: 16) }.joined(separator: ",")))"
+                        case .unpatched(let offs):
+                            status = "unpatched(\(m.gateName) @ \(offs.map { "0x" + String($0, radix: 16) }.joined(separator: ",")))"
+                        }
                     } else {
                         status = "no_match"
                     }
@@ -150,7 +166,7 @@ struct OpenAGManagerApp: App {
         print("TOTAL: \(totalMs)ms")
     }
 
-    private static func runHeadlessAccountsCheck() async {
+    private nonisolated static func runHeadlessAccountsCheck() async {
         let store = AccountStore()
         do {
             let res = try store.importFromAntigravityTools()

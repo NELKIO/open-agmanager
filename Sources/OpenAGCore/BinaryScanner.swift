@@ -11,7 +11,12 @@ public enum BinaryScanner {
         patternLength: Int,
         verify: (UnsafeBufferPointer<UInt8>, Int) -> Bool
     ) -> [Int] {
-        guard !anchor.isEmpty, data.count >= patternLength else { return [] }
+        guard !anchor.isEmpty,
+              anchorOffset >= 0,
+              patternLength >= anchorOffset + anchor.count,
+              data.count >= patternLength else {
+            return []
+        }
         var results: [Int] = []
 
         data.withUnsafeBytes { rawBuf in

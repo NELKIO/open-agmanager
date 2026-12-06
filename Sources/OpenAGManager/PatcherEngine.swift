@@ -17,8 +17,16 @@ final class PatcherEngine: ObservableObject {
     @Published var isScanning: Bool = false
 
     private let defaultsPrefix = "customPath."
+    private let autoScanEnabled: Bool
+    private var scanGeneration: [TargetKind: Int] = [:]
+
+    private struct OpMessages: Sendable {
+        var successes: [String] = []
+        var warnings: [String] = []
+    }
 
     init(autoScan: Bool = true) {
+        self.autoScanEnabled = autoScan
         log(.info, "Open AGManager v2.2 (Native Swift) ready.")
         if autoScan {
             Task { await rescanAll() }
@@ -26,7 +34,8 @@ final class PatcherEngine: ObservableObject {
     }
 
     func customPath(for kind: TargetKind) -> String? {
-        UserDefaults.standard.string(forKey: defaultsPrefix + kind.rawValue)
+        guard autoScanEnabled else { return nil }
+        return UserDefaults.standard.string(forKey: defaultsPrefix + kind.rawValue)
     }
 
     func setCustomPath(_ path: String?, for kind: TargetKind) {
@@ -54,9 +63,16 @@ final class PatcherEngine: ObservableObject {
     // MARK: - Probing
 
     func rescanAll() async {
+        guard !isScanning && !isBusy else { return }
         isScanning = true
+        defer { isScanning = false }
+
+        var expectedGen: [TargetKind: Int] = [:]
         for kind in TargetKind.allCases {
             states[kind]?.status = .scanning
+            let next = (scanGeneration[kind] ?? 0) + 1
+            scanGeneration[kind] = next
+            expectedGen[kind] = next
         }
 
         let customSnapshot: [TargetKind: String?] = Dictionary(
@@ -78,18 +94,23 @@ final class PatcherEngine: ObservableObject {
         }
 
         for state in results {
-            states[state.kind] = state
+            if scanGeneration[state.kind] == expectedGen[state.kind] {
+                states[state.kind] = state
+            }
         }
-        isScanning = false
     }
 
     func rescan(kind: TargetKind) async {
+        let next = (scanGeneration[kind] ?? 0) + 1
+        scanGeneration[kind] = next
         states[kind]?.status = .scanning
         let custom = customPath(for: kind)
         let state = await Task.detached(priority: .userInitiated) {
             Self.probeSync(kind: kind, customPath: custom)
         }.value
-        states[kind] = state
+        if scanGeneration[kind] == next {
+            states[kind] = state
+        }
     }
 
     nonisolated private static func probeSync(kind: TargetKind, customPath: String?) -> TargetState {
@@ -173,19 +194,20 @@ final class PatcherEngine: ObservableObject {
     // MARK: - Patch
 
     func patch(kind: TargetKind) async {
-        guard !isBusy, let state = states[kind], let path = state.path else { return }
+        guard !isBusy && !isScanning, let state = states[kind], let path = state.path else { return }
         isBusy = true
         defer { isBusy = false }
 
         log(.step, "Patching \(kind.title): \(path)")
 
-        let outcome: Result<[String], Error> = await Task.detached(priority: .userInitiated) {
+        let outcome: Result<OpMessages, Error> = await Task.detached(priority: .userInitiated) {
             Self.performPatch(kind: kind, path: path)
         }.value
 
         switch outcome {
-        case .success(let messages):
-            for m in messages { log(.success, m) }
+        case .success(let out):
+            for m in out.successes { log(.success, m) }
+            for w in out.warnings { log(.warning, w) }
         case .failure(let error):
             log(.error, "Patch failed: \(error.localizedDescription)")
         }
@@ -193,72 +215,38 @@ final class PatcherEngine: ObservableObject {
         await rescan(kind: kind)
     }
 
-    nonisolated private static func performPatch(kind: TargetKind, path: String) -> Result<[String], Error> {
-        var messages: [String] = []
-        let wasLocked = SystemOps.isWriteLocked(path)
+    nonisolated private static func performPatch(kind: TargetKind, path: String) -> Result<OpMessages, Error> {
+        var out = OpMessages()
 
-        if wasLocked {
-            if case .failure(let err) = SystemOps.setWriteLock(path, locked: false) {
-                return .failure(err)
-            }
-            messages.append("Temporarily unlocked uchg for patching")
-        }
-
-        defer {
-            if wasLocked {
-                _ = SystemOps.setWriteLock(path, locked: true)
-            }
-        }
-
-        let backupPath = path + kind.backupExtension
-        let fm = FileManager.default
-        if !fm.fileExists(atPath: backupPath) {
-            do {
-                try fm.copyItem(atPath: path, toPath: backupPath)
-                messages.append("Backup created: \((backupPath as NSString).lastPathComponent)")
-            } catch {
-                return .failure(error)
-            }
-        }
-
+        // 1. Validate & compute patched bytes in memory BEFORE modifying disk or creating backups
+        let patchedData: Data
+        let hashBefore: String
         switch kind {
         case .agy:
             do {
                 var data = try Data(contentsOf: URL(fileURLWithPath: path))
-                let hashBefore = SystemOps.sha256Short(data)
+                hashBefore = SystemOps.sha256Short(data)
                 let matches = Gates.cliGates.compactMap { $0.evaluate(in: data) }
                 if matches.isEmpty {
                     return .failure(NSError(domain: "OpenAGManager", code: 1, userInfo: [
                         NSLocalizedDescriptionKey: "No matching gate signature found in agy binary"
                     ]))
                 }
-
                 var applied = 0
                 for m in matches {
                     if case .unpatched(let offsets) = m.kind {
                         for off in offsets {
                             data.replaceSubrange(off..<(off + m.fixBytes.count), with: m.fixBytes)
-                            messages.append("Applied \(m.gateName) @ 0x\(String(off, radix: 16))")
+                            out.successes.append("Applied \(m.gateName) @ 0x\(String(off, radix: 16))")
                             applied += 1
                         }
                     }
                 }
                 if applied == 0 {
-                    messages.append("Already patched — no byte changes needed")
-                    return .success(messages)
+                    out.successes.append("Already patched — no byte changes needed")
+                    return .success(out)
                 }
-
-                try SystemOps.atomicReplace(path: path, data: data)
-                let signRes = SystemOps.resignBinary(path)
-                if signRes.exitCode != 0 {
-                    return .failure(NSError(domain: "OpenAGManager", code: Int(signRes.exitCode), userInfo: [
-                        NSLocalizedDescriptionKey: "codesign failed: \(signRes.stderr)"
-                    ]))
-                }
-                let hashAfter = SystemOps.sha256Short(try Data(contentsOf: URL(fileURLWithPath: path)))
-                messages.append("Ad-hoc signed · \(hashBefore) -> \(hashAfter)")
-                if wasLocked { messages.append("Re-applied write lock (uchg)") }
-                return .success(messages)
+                patchedData = data
             } catch {
                 return .failure(error)
             }
@@ -266,7 +254,7 @@ final class PatcherEngine: ObservableObject {
         case .manager:
             do {
                 var data = try Data(contentsOf: URL(fileURLWithPath: path))
-                let hashBefore = SystemOps.sha256Short(data)
+                hashBefore = SystemOps.sha256Short(data)
                 guard let match = Gates.managerGates.lazy.compactMap({ $0.evaluate(in: data) }).first else {
                     return .failure(NSError(domain: "OpenAGManager", code: 1, userInfo: [
                         NSLocalizedDescriptionKey: "No matching gate signature found in manager binary"
@@ -274,25 +262,15 @@ final class PatcherEngine: ObservableObject {
                 }
                 switch match.kind {
                 case .patched:
-                    messages.append("Already patched (\(match.gateName))")
-                    return .success(messages)
+                    out.successes.append("Already patched (\(match.gateName))")
+                    return .success(out)
                 case .unpatched(let offsets):
                     for off in offsets {
                         data.replaceSubrange(off..<(off + match.fixBytes.count), with: match.fixBytes)
-                        messages.append("Applied \(match.gateName) @ 0x\(String(off, radix: 16))")
+                        out.successes.append("Applied \(match.gateName) @ 0x\(String(off, radix: 16))")
                     }
                 }
-                try SystemOps.atomicReplace(path: path, data: data)
-                let signRes = SystemOps.resignBinary(path)
-                if signRes.exitCode != 0 {
-                    return .failure(NSError(domain: "OpenAGManager", code: Int(signRes.exitCode), userInfo: [
-                        NSLocalizedDescriptionKey: "codesign failed: \(signRes.stderr)"
-                    ]))
-                }
-                let hashAfter = SystemOps.sha256Short(try Data(contentsOf: URL(fileURLWithPath: path)))
-                messages.append("Ad-hoc signed · \(hashBefore) -> \(hashAfter)")
-                if wasLocked { messages.append("Re-applied write lock (uchg)") }
-                return .success(messages)
+                patchedData = data
             } catch {
                 return .failure(error)
             }
@@ -300,9 +278,10 @@ final class PatcherEngine: ObservableObject {
         case .ide:
             do {
                 let content = try String(contentsOfFile: path, encoding: .utf8)
+                hashBefore = SystemOps.sha256Short(Data(content.utf8))
                 if content.contains(Gates.ideDone) {
-                    messages.append("Already patched")
-                    return .success(messages)
+                    out.successes.append("Already patched")
+                    return .success(out)
                 }
                 let regex = try NSRegularExpression(pattern: Gates.idePattern)
                 let range = NSRange(content.startIndex..., in: content)
@@ -313,29 +292,142 @@ final class PatcherEngine: ObservableObject {
                     ]))
                 }
                 let patched = regex.stringByReplacingMatches(in: content, range: range, withTemplate: "$1true")
-                try SystemOps.atomicReplace(path: path, data: Data(patched.utf8))
-                messages.append("Patched \(count) occurrence(s) in main.js")
-                SystemOps.clearIDECaches()
-                if let bundle = SystemOps.findAppBundle(containing: path) {
-                    SystemOps.removeQuarantine(bundle)
-                    let signRes = SystemOps.resignBundle(bundle)
-                    if signRes.exitCode == 0 {
-                        messages.append("Re-signed app bundle: \((bundle as NSString).lastPathComponent)")
-                    }
-                }
-                if wasLocked { messages.append("Re-applied write lock (uchg)") }
-                return .success(messages)
+                patchedData = Data(patched.utf8)
+                out.successes.append("Patched \(count) occurrence(s) in main.js")
             } catch {
                 return .failure(error)
             }
         }
+
+        // 2. Unlock uchg if needed
+        let wasLocked = SystemOps.isWriteLocked(path)
+        var didRelock = false
+        if wasLocked {
+            if case .failure(let err) = SystemOps.setWriteLock(path, locked: false) {
+                return .failure(err)
+            }
+            out.successes.append("Temporarily unlocked uchg for patching")
+        }
+        defer {
+            if wasLocked && !didRelock {
+                _ = SystemOps.setWriteLock(path, locked: true)
+            }
+        }
+
+        let resolvedPath = SystemOps.canonicalPath(path)
+        let parentDir = (resolvedPath as NSString).deletingLastPathComponent
+        let backupPath = resolvedPath + kind.backupExtension
+        let fm = FileManager.default
+        let canWriteDirectly = access(parentDir, W_OK) == 0 && access(resolvedPath, W_OK) == 0
+
+        if canWriteDirectly {
+            if !fm.fileExists(atPath: backupPath) {
+                do {
+                    try fm.copyItem(atPath: resolvedPath, toPath: backupPath)
+                    out.successes.append("Backup created: \((backupPath as NSString).lastPathComponent)")
+                } catch {
+                    return .failure(error)
+                }
+            }
+
+            do {
+                switch kind {
+                case .agy, .manager:
+                    try SystemOps.atomicReplaceAndSign(path: resolvedPath, data: patchedData)
+                    let hashAfter = SystemOps.sha256Short(try Data(contentsOf: URL(fileURLWithPath: resolvedPath)))
+                    out.successes.append("Ad-hoc signed · \(hashBefore) -> \(hashAfter)")
+                case .ide:
+                    try SystemOps.atomicReplace(path: resolvedPath, data: patchedData)
+                    SystemOps.clearIDECaches()
+                    if let bundle = SystemOps.findAppBundle(containing: resolvedPath) {
+                        SystemOps.removeQuarantine(bundle)
+                        let signRes = SystemOps.resignBundle(bundle)
+                        if signRes.exitCode != 0 {
+                            let errText = signRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return .failure(NSError(domain: "OpenAGManager", code: Int(signRes.exitCode), userInfo: [
+                                NSLocalizedDescriptionKey: "Bundle re-sign failed: \(errText.isEmpty ? "exit \(signRes.exitCode)" : errText)"
+                            ]))
+                        }
+                        out.successes.append("Re-signed app bundle: \((bundle as NSString).lastPathComponent)")
+                    }
+                }
+            } catch {
+                return .failure(error)
+            }
+        } else {
+            // Privileged fallback for root-owned targets (e.g., /Applications or /usr/local/bin)
+            let stagingURL = fm.temporaryDirectory.appendingPathComponent("openag-patch-\(UUID().uuidString)")
+            defer { try? fm.removeItem(at: stagingURL) }
+            do {
+                try SystemOps.atomicReplace(path: stagingURL.path, data: patchedData, mode: 0o600)
+            } catch {
+                return .failure(error)
+            }
+
+            let bundlePath = (kind == .ide) ? (SystemOps.findAppBundle(containing: resolvedPath) ?? "") : ""
+            let isBinaryFlag = (kind == .agy || kind == .manager) ? "1" : "0"
+            let script = """
+            set -e
+            TARGET="$1"
+            BACKUP="$2"
+            STAGED="$3"
+            IS_BIN="$4"
+            BUNDLE="$5"
+            if [ ! -e "$BACKUP" ]; then
+                /bin/cp -p "$TARGET" "$BACKUP"
+            fi
+            TMP="${TARGET}.agtmp.$$"
+            /bin/cp -p "$TARGET" "$TMP"
+            /bin/cat "$STAGED" > "$TMP"
+            if [ "$IS_BIN" = "1" ]; then
+                /usr/bin/codesign --force --sign - "$TMP"
+            fi
+            /bin/mv -f "$TMP" "$TARGET"
+            if [ -n "$BUNDLE" ]; then
+                /usr/bin/xattr -dr com.apple.quarantine "$BUNDLE" 2>/dev/null || true
+                /usr/bin/codesign --force --deep --sign - "$BUNDLE"
+            fi
+            """
+            let res = SystemOps.runPrivilegedScript(
+                script,
+                args: [resolvedPath, backupPath, stagingURL.path, isBinaryFlag, bundlePath],
+                timeout: 120
+            )
+            if res.exitCode != 0 {
+                let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                return .failure(NSError(domain: "OpenAGManager", code: Int(res.exitCode), userInfo: [
+                    NSLocalizedDescriptionKey: "Privileged patch failed: \(errText.isEmpty ? "exit \(res.exitCode)" : errText)"
+                ]))
+            }
+            if kind == .ide {
+                SystemOps.clearIDECaches()
+                if !bundlePath.isEmpty {
+                    out.successes.append("Re-signed app bundle (privileged): \((bundlePath as NSString).lastPathComponent)")
+                }
+            } else {
+                let hashAfter = (try? Data(contentsOf: URL(fileURLWithPath: resolvedPath))).map(SystemOps.sha256Short) ?? "?"
+                out.successes.append("Ad-hoc signed (privileged) · \(hashBefore) -> \(hashAfter)")
+            }
+        }
+
+        if wasLocked {
+            didRelock = true
+            switch SystemOps.setWriteLock(resolvedPath, locked: true) {
+            case .success:
+                out.successes.append("Re-applied write lock (uchg)")
+            case .failure(let err):
+                out.warnings.append("Patched successfully, but failed to re-apply write lock (uchg): \(err.localizedDescription)")
+            }
+        }
+        return .success(out)
     }
 
     // MARK: - Restore
 
     func restore(kind: TargetKind) async {
-        guard !isBusy, let state = states[kind], let path = state.path else { return }
-        let backupPath = path + kind.backupExtension
+        guard !isBusy && !isScanning, let state = states[kind], let path = state.path else { return }
+        let resolvedPath = SystemOps.canonicalPath(path)
+        let backupPath = resolvedPath + kind.backupExtension
         guard FileManager.default.fileExists(atPath: backupPath) else {
             log(.warning, "No backup found for \(kind.title)")
             return
@@ -345,32 +437,85 @@ final class PatcherEngine: ObservableObject {
         defer { isBusy = false }
         log(.step, "Restoring \(kind.title) from backup…")
 
-        let outcome: Result<String, Error> = await Task.detached(priority: .userInitiated) {
-            let wasLocked = SystemOps.isWriteLocked(path)
+        let outcome: Result<OpMessages, Error> = await Task.detached(priority: .userInitiated) {
+            var out = OpMessages()
+            let wasLocked = SystemOps.isWriteLocked(resolvedPath)
+            var didRelock = false
             if wasLocked {
-                if case .failure(let err) = SystemOps.setWriteLock(path, locked: false) {
+                if case .failure(let err) = SystemOps.setWriteLock(resolvedPath, locked: false) {
                     return .failure(err)
                 }
             }
             defer {
-                if wasLocked { _ = SystemOps.setWriteLock(path, locked: true) }
-            }
-            do {
-                let bakData = try Data(contentsOf: URL(fileURLWithPath: backupPath))
-                try SystemOps.atomicReplace(path: path, data: bakData)
-                if kind == .ide, let bundle = SystemOps.findAppBundle(containing: path) {
-                    SystemOps.clearIDECaches()
-                    _ = SystemOps.resignBundle(bundle)
+                if wasLocked && !didRelock {
+                    _ = SystemOps.setWriteLock(resolvedPath, locked: true)
                 }
-                return .success("Restored \(kind.title) from \((backupPath as NSString).lastPathComponent)")
-            } catch {
-                return .failure(error)
             }
+
+            let parentDir = (resolvedPath as NSString).deletingLastPathComponent
+            let canWriteDirectly = access(parentDir, W_OK) == 0 && access(resolvedPath, W_OK) == 0
+
+            if canWriteDirectly {
+                do {
+                    let bakData = try Data(contentsOf: URL(fileURLWithPath: backupPath))
+                    try SystemOps.atomicReplace(path: resolvedPath, data: bakData)
+                    if kind == .ide, let bundle = SystemOps.findAppBundle(containing: resolvedPath) {
+                        SystemOps.clearIDECaches()
+                        let signRes = SystemOps.resignBundle(bundle)
+                        if signRes.exitCode != 0 {
+                            let errText = signRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                            return .failure(NSError(domain: "OpenAGManager", code: Int(signRes.exitCode), userInfo: [
+                                NSLocalizedDescriptionKey: "Restored file, but bundle re-sign failed: \(errText.isEmpty ? "exit \(signRes.exitCode)" : errText)"
+                            ]))
+                        }
+                    }
+                    out.successes.append("Restored \(kind.title) from \((backupPath as NSString).lastPathComponent)")
+                } catch {
+                    return .failure(error)
+                }
+            } else {
+                let bundlePath = (kind == .ide) ? (SystemOps.findAppBundle(containing: resolvedPath) ?? "") : ""
+                let script = """
+                set -e
+                TARGET="$1"
+                BACKUP="$2"
+                BUNDLE="$3"
+                TMP="${TARGET}.agtmp.$$"
+                /bin/cp -p "$BACKUP" "$TMP"
+                /bin/mv -f "$TMP" "$TARGET"
+                if [ -n "$BUNDLE" ]; then
+                    /usr/bin/codesign --force --deep --sign - "$BUNDLE"
+                fi
+                """
+                let res = SystemOps.runPrivilegedScript(script, args: [resolvedPath, backupPath, bundlePath], timeout: 120)
+                if res.exitCode != 0 {
+                    let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                    return .failure(NSError(domain: "OpenAGManager", code: Int(res.exitCode), userInfo: [
+                        NSLocalizedDescriptionKey: "Privileged restore failed: \(errText.isEmpty ? "exit \(res.exitCode)" : errText)"
+                    ]))
+                }
+                if kind == .ide { SystemOps.clearIDECaches() }
+                out.successes.append("Restored \(kind.title) from \((backupPath as NSString).lastPathComponent) (privileged)")
+            }
+
+            if wasLocked {
+                didRelock = true
+                switch SystemOps.setWriteLock(resolvedPath, locked: true) {
+                case .success:
+                    out.successes.append("Re-applied write lock (uchg)")
+                case .failure(let err):
+                    out.warnings.append("Restored successfully, but failed to re-apply write lock (uchg): \(err.localizedDescription)")
+                }
+            }
+            return .success(out)
         }.value
 
         switch outcome {
-        case .success(let msg): log(.success, msg)
-        case .failure(let err): log(.error, "Restore failed: \(err.localizedDescription)")
+        case .success(let out):
+            for m in out.successes { log(.success, m) }
+            for w in out.warnings { log(.warning, w) }
+        case .failure(let err):
+            log(.error, "Restore failed: \(err.localizedDescription)")
         }
 
         await rescan(kind: kind)
@@ -379,7 +524,7 @@ final class PatcherEngine: ObservableObject {
     // MARK: - Write Lock
 
     func toggleWriteLock(kind: TargetKind) async {
-        guard !isBusy, let state = states[kind], let path = state.path else { return }
+        guard !isBusy && !isScanning, let state = states[kind], let path = state.path else { return }
         let targetLocked = !state.isWriteLocked
         isBusy = true
         defer { isBusy = false }

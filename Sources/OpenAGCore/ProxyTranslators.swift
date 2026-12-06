@@ -54,13 +54,23 @@ public enum ProxyTranslators {
         let unsupportedKeys: Set<String> = [
             "$schema", "$id", "$defs", "$ref", "$comment",
             "additionalProperties", "default", "examples",
-            "propertyNames", "const", "exclusiveMinimum", "exclusiveMaximum",
-            "minLength", "maxLength", "pattern", "format", "title"
+            "propertyNames", "exclusiveMinimum", "exclusiveMaximum",
+            "minLength", "maxLength", "pattern", "format", "title",
+            "allOf", "not", "if", "then", "else", "definitions",
+            "uniqueItems", "multipleOf", "prefixItems", "unevaluatedProperties"
         ]
 
         var out: [String: Any] = [:]
-        for (k, v) in dict {
+        var deferredUnions: [[[String: Any]]] = []
+        var constValue: Any? = nil
+
+        for k in dict.keys.sorted() {
+            guard let v = dict[k] else { continue }
             if unsupportedKeys.contains(k) { continue }
+            if k == "const" {
+                constValue = v
+                continue
+            }
             if k == "type", let types = v as? [String] {
                 if let nonNull = types.first(where: { $0.lowercased() != "null" }) {
                     out["type"] = nonNull
@@ -80,22 +90,64 @@ public enum ProxyTranslators {
                 continue
             }
             if k == "anyOf" || k == "oneOf" {
-                if let variants = v as? [[String: Any]],
-                   let firstNonNull = variants.first(where: { ($0["type"] as? String)?.lowercased() != "null" }) {
-                    if let cleaned = sanitizeSchemaForGemini(firstNonNull) as? [String: Any] {
-                        for (ck, cv) in cleaned where out[ck] == nil {
-                            out[ck] = cv
-                        }
-                    }
+                if let variants = v as? [[String: Any]] {
+                    deferredUnions.append(variants)
                 }
                 continue
             }
             out[k] = sanitizeSchemaForGemini(v)
         }
-        if out["type"] == nil && out["properties"] != nil {
-            out["type"] = "object"
+
+        if let cv = constValue {
+            if out["enum"] == nil {
+                out["enum"] = [cv]
+            }
+            if out["type"] == nil {
+                if cv is String {
+                    out["type"] = "string"
+                } else if let num = cv as? NSNumber {
+                    if CFGetTypeID(num) == CFBooleanGetTypeID() {
+                        out["type"] = "boolean"
+                    } else {
+                        out["type"] = "number"
+                    }
+                }
+            }
+        }
+
+        // Process anyOf / oneOf deterministically after direct keys so direct constraints always win
+        for variants in deferredUnions {
+            if let firstNonNull = variants.first(where: { ($0["type"] as? String)?.lowercased() != "null" }),
+               let cleaned = sanitizeSchemaForGemini(firstNonNull) as? [String: Any] {
+                for ck in cleaned.keys.sorted() where out[ck] == nil {
+                    out[ck] = cleaned[ck]
+                }
+            }
+        }
+
+        if out["type"] == nil {
+            if out["properties"] != nil {
+                out["type"] = "object"
+            } else if out["items"] != nil {
+                out["type"] = "array"
+            } else if out.isEmpty {
+                out["type"] = "string"
+            }
         }
         return out
+    }
+
+    private static func sanitizeToolParametersForGemini(_ raw: Any) -> Any {
+        let sanitized = sanitizeSchemaForGemini(raw)
+        if var d = sanitized as? [String: Any] {
+            if (d["type"] as? String) != "object" && d["properties"] == nil {
+                if let orig = raw as? [String: Any], orig.isEmpty {
+                    d = ["type": "object", "properties": [String: Any]()]
+                }
+            }
+            return d
+        }
+        return sanitized
     }
 
     // MARK: - Anthropic Messages -> Antigravity v1internal
@@ -210,7 +262,7 @@ public enum ProxyTranslators {
                     decl["description"] = desc
                 }
                 if let schema = t["input_schema"] {
-                    decl["parameters"] = sanitizeSchemaForGemini(schema)
+                    decl["parameters"] = sanitizeToolParametersForGemini(schema)
                 }
                 decls.append(decl)
             }
@@ -343,7 +395,7 @@ public enum ProxyTranslators {
                     decl["description"] = desc
                 }
                 if let params = fn["parameters"] {
-                    decl["parameters"] = sanitizeSchemaForGemini(params)
+                    decl["parameters"] = sanitizeToolParametersForGemini(params)
                 }
                 decls.append(decl)
             }
@@ -382,8 +434,10 @@ public enum ProxyTranslators {
         var hasToolUse = false
 
         for part in parsed.parts {
-            if part.isThought, let text = part.text, !text.isEmpty {
-                contentBlocks.append(["type": "thinking", "thinking": text])
+            if part.isThought {
+                if let text = part.text, !text.isEmpty {
+                    contentBlocks.append(["type": "thinking", "thinking": text])
+                }
             } else if let text = part.text {
                 contentBlocks.append(["type": "text", "text": text])
             } else if let fnName = part.functionName {
@@ -426,8 +480,10 @@ public enum ProxyTranslators {
         var toolCalls: [[String: Any]] = []
 
         for part in parsed.parts {
-            if part.isThought, let t = part.text {
-                thoughtChunks.append(t)
+            if part.isThought {
+                if let t = part.text, !t.isEmpty {
+                    thoughtChunks.append(t)
+                }
             } else if let t = part.text {
                 textChunks.append(t)
             } else if let fnName = part.functionName {
@@ -502,9 +558,13 @@ public enum ProxyTranslators {
             if let blocks = msg["content"] as? [[String: Any]] {
                 let kept = blocks.filter { b in
                     let t = (b["type"] as? String) ?? ""
-                    if t == "thinking" || t == "redacted_thinking" {
+                    if t == "thinking" {
                         let sig = (b["signature"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         return !sig.isEmpty
+                    }
+                    if t == "redacted_thinking" {
+                        let data = (b["data"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        return !data.isEmpty
                     }
                     return true
                 }
@@ -695,12 +755,12 @@ public enum ProxyTranslators {
             var events: [String] = []
             for part in parsed.parts {
                 var delta: [String: Any] = [:]
-                if !sentRole {
-                    delta["role"] = "assistant"
-                    sentRole = true
-                }
-                if part.isThought, let t = part.text, !t.isEmpty {
-                    delta["reasoning_content"] = t
+                if part.isThought {
+                    if let t = part.text, !t.isEmpty {
+                        delta["reasoning_content"] = t
+                    } else {
+                        continue
+                    }
                 } else if let t = part.text, !t.isEmpty {
                     delta["content"] = t
                 } else if let fnName = part.functionName {
@@ -716,6 +776,10 @@ public enum ProxyTranslators {
                     toolIndex += 1
                 } else {
                     continue
+                }
+                if !sentRole {
+                    delta["role"] = "assistant"
+                    sentRole = true
                 }
                 events.append(formatChunk(delta: delta, finishReason: nil))
             }
@@ -765,6 +829,9 @@ public enum ProxyTranslators {
             }
         }
 
+        let lowerModel = model.lowercased()
+        let isReasoner = lowerModel.contains("reasoner") || lowerModel.contains("v4-pro")
+
         let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
         for msg in rawMessages {
             let role = (msg["role"] as? String) ?? "user"
@@ -776,11 +843,14 @@ public enum ProxyTranslators {
 
             if role == "assistant" {
                 var textParts: [String] = []
+                var thinkingParts: [String] = []
                 var toolCalls: [[String: Any]] = []
                 for b in blocks {
                     let bType = (b["type"] as? String) ?? ""
                     if bType == "text", let t = b["text"] as? String {
                         textParts.append(t)
+                    } else if bType == "thinking", let t = b["thinking"] as? String, !t.isEmpty {
+                        thinkingParts.append(t)
                     } else if bType == "tool_use" {
                         let id = (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))"
                         let name = (b["name"] as? String) ?? "tool"
@@ -795,9 +865,12 @@ public enum ProxyTranslators {
                     }
                 }
                 let joined = textParts.joined()
-                if !joined.isEmpty || !toolCalls.isEmpty {
+                if !joined.isEmpty || !toolCalls.isEmpty || (isReasoner && !thinkingParts.isEmpty) {
                     var m: [String: Any] = ["role": "assistant"]
                     m["content"] = joined.isEmpty && !toolCalls.isEmpty ? NSNull() : joined
+                    if isReasoner && !thinkingParts.isEmpty {
+                        m["reasoning_content"] = thinkingParts.joined()
+                    }
                     if !toolCalls.isEmpty { m["tool_calls"] = toolCalls }
                     outMessages.append(m)
                 }
@@ -835,10 +908,12 @@ public enum ProxyTranslators {
             "messages": outMessages,
             "stream": stream
         ]
+        if stream {
+            req["stream_options"] = ["include_usage": true]
+        }
         if let maxTokens = (body["max_tokens"] as? NSNumber)?.intValue, maxTokens > 0 {
             req["max_tokens"] = maxTokens
         }
-        let isReasoner = model.lowercased().contains("reasoner")
         if !isReasoner {
             if let temp = (body["temperature"] as? NSNumber)?.doubleValue { req["temperature"] = temp }
             if let topP = (body["top_p"] as? NSNumber)?.doubleValue { req["top_p"] = topP }
@@ -897,10 +972,10 @@ public enum ProxyTranslators {
         let outTok = (usage["completion_tokens"] as? NSNumber)?.intValue ?? 0
 
         let stopReason: String
-        if hasTools || finishRaw == "tool_calls" {
-            stopReason = "tool_use"
-        } else if finishRaw == "length" {
+        if finishRaw == "length" {
             stopReason = "max_tokens"
+        } else if hasTools || finishRaw == "tool_calls" {
+            stopReason = "tool_use"
         } else {
             stopReason = "end_turn"
         }
@@ -923,6 +998,19 @@ public enum ProxyTranslators {
         var systemParts: [String] = []
         var outMessages: [[String: Any]] = []
 
+        func appendMerged(role: String, blocks: [[String: Any]]) {
+            guard !blocks.isEmpty else { return }
+            if var last = outMessages.last,
+               (last["role"] as? String) == role,
+               var existing = last["content"] as? [[String: Any]] {
+                existing.append(contentsOf: blocks)
+                last["content"] = existing
+                outMessages[outMessages.count - 1] = last
+            } else {
+                outMessages.append(["role": role, "content": blocks])
+            }
+        }
+
         let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
         for msg in rawMessages {
             let role = ((msg["role"] as? String) ?? "user").lowercased()
@@ -934,10 +1022,7 @@ public enum ProxyTranslators {
             if role == "tool" {
                 let tid = (msg["tool_call_id"] as? String) ?? ""
                 let txt = extractOpenAIContentText(msg["content"])
-                outMessages.append([
-                    "role": "user",
-                    "content": [["type": "tool_result", "tool_use_id": tid, "content": txt]]
-                ])
+                appendMerged(role: "user", blocks: [["type": "tool_result", "tool_use_id": tid, "content": txt]])
                 continue
             }
 
@@ -947,7 +1032,7 @@ public enum ProxyTranslators {
                 blocks.append(["type": "text", "text": text])
             } else if let rawBlocks = msg["content"] as? [[String: Any]] {
                 for b in rawBlocks {
-                    if (b["type"] as? String) == "text", let t = b["text"] as? String {
+                    if (b["type"] as? String) == "text", let t = b["text"] as? String, !t.isEmpty {
                         blocks.append(["type": "text", "text": t])
                     } else if (b["type"] as? String) == "image_url",
                               let img = b["image_url"] as? [String: Any],
@@ -974,7 +1059,7 @@ public enum ProxyTranslators {
                 }
             }
             if !blocks.isEmpty {
-                outMessages.append(["role": targetRole, "content": blocks])
+                appendMerged(role: targetRole, blocks: blocks)
             }
         }
         if outMessages.isEmpty {
@@ -1032,7 +1117,8 @@ public enum ProxyTranslators {
             } else if bType == "thinking", let t = b["thinking"] as? String {
                 thoughtParts.append(t)
             } else if bType == "tool_use" {
-                let argsData = (try? JSONSerialization.data(withJSONObject: b["input"] ?? [String: Any]())) ?? Data("{}".utf8)
+                let inputObj = (b["input"] as? [String: Any]) ?? [:]
+                let argsData = (try? JSONSerialization.data(withJSONObject: inputObj)) ?? Data("{}".utf8)
                 let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                 toolCalls.append([
                     "id": (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))",
@@ -1053,10 +1139,10 @@ public enum ProxyTranslators {
 
         let stopRaw = (root["stop_reason"] as? String) ?? "end_turn"
         let finishReason: String
-        if !toolCalls.isEmpty || stopRaw == "tool_use" {
-            finishReason = "tool_calls"
-        } else if stopRaw == "max_tokens" {
+        if stopRaw == "max_tokens" {
             finishReason = "length"
+        } else if !toolCalls.isEmpty || stopRaw == "tool_use" {
+            finishReason = "tool_calls"
         } else {
             finishReason = "stop"
         }
@@ -1086,15 +1172,24 @@ public enum ProxyTranslators {
 
     /// Converts OpenAI SSE JSON chunks into Anthropic SSE events.
     public final class OpenAIToAnthropicSSEConverter {
+        private struct PendingTool {
+            var id: String
+            var name: String
+            var args: String
+        }
+
         private let requestedModel: String
         private let messageId: String
         private var started = false
         private var blockIndex = 0
         private var openBlockType: String? = nil
-        private var activeToolIndex: Int? = nil
+        private var pendingTools: [Int: PendingTool] = [:]
+        private var pendingToolOrder: [Int] = []
         private var hasToolUse = false
         private var finishReason = "end_turn"
+        private var inputTokens = 0
         private var outputTokens = 0
+        private var emittedError = false
 
         public init(requestedModel: String, messageId: String = "msg_\(UUID().uuidString.prefix(16))") {
             self.requestedModel = requestedModel
@@ -1103,15 +1198,36 @@ public enum ProxyTranslators {
 
         public func processOpenAIChunk(_ data: Data) -> [String] {
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
-            if let usage = root["usage"] as? [String: Any],
-               let out = (usage["completion_tokens"] as? NSNumber)?.intValue {
-                outputTokens = out
+
+            if let errObj = root["error"] {
+                emittedError = true
+                let msg: String
+                if let errDict = errObj as? [String: Any], let m = errDict["message"] as? String, !m.isEmpty {
+                    msg = m
+                } else if let s = errObj as? String, !s.isEmpty {
+                    msg = s
+                } else {
+                    msg = "Upstream streaming error"
+                }
+                return [sse("error", [
+                    "type": "error",
+                    "error": ["type": "api_error", "message": msg]
+                ])]
+            }
+
+            if let usage = root["usage"] as? [String: Any] {
+                if let inp = (usage["prompt_tokens"] as? NSNumber)?.intValue {
+                    inputTokens = inp
+                }
+                if let out = (usage["completion_tokens"] as? NSNumber)?.intValue {
+                    outputTokens = out
+                }
             }
             let choices = (root["choices"] as? [[String: Any]]) ?? []
             guard let first = choices.first else { return [] }
             if let fr = first["finish_reason"] as? String {
-                if fr == "tool_calls" { finishReason = "tool_use" }
-                else if fr == "length" { finishReason = "max_tokens" }
+                if fr == "length" { finishReason = "max_tokens" }
+                else if fr == "tool_calls" { finishReason = "tool_use" }
                 else { finishReason = "end_turn" }
             }
             let delta = (first["delta"] as? [String: Any]) ?? [:]
@@ -1119,6 +1235,7 @@ public enum ProxyTranslators {
             ensureStarted(&events, id: root["id"] as? String)
 
             if let reasoning = delta["reasoning_content"] as? String, !reasoning.isEmpty {
+                flushPendingTools(&events)
                 if openBlockType != "thinking" {
                     closeCurrent(&events)
                     openBlockType = "thinking"
@@ -1128,6 +1245,7 @@ public enum ProxyTranslators {
             }
 
             if let text = delta["content"] as? String, !text.isEmpty {
+                flushPendingTools(&events)
                 if openBlockType != "text" {
                     closeCurrent(&events)
                     openBlockType = "text"
@@ -1137,28 +1255,26 @@ public enum ProxyTranslators {
             }
 
             if let tcs = delta["tool_calls"] as? [[String: Any]] {
+                closeCurrent(&events)
                 for tc in tcs {
                     hasToolUse = true
                     let idx = (tc["index"] as? NSNumber)?.intValue ?? 0
                     let fn = (tc["function"] as? [String: Any]) ?? [:]
-                    if openBlockType != "tool_use" || activeToolIndex != idx {
-                        closeCurrent(&events)
-                        openBlockType = "tool_use"
-                        activeToolIndex = idx
-                        let tid = (tc["id"] as? String) ?? "toolu_\(UUID().uuidString.prefix(12))"
-                        let name = (fn["name"] as? String) ?? "tool"
-                        events.append(sse("content_block_start", [
-                            "type": "content_block_start",
-                            "index": blockIndex,
-                            "content_block": ["type": "tool_use", "id": tid, "name": name, "input": [String: Any]()]
-                        ]))
+                    if pendingTools[idx] == nil {
+                        let tid = (tc["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "toolu_\(UUID().uuidString.prefix(12))"
+                        let name = (fn["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "tool"
+                        pendingTools[idx] = PendingTool(id: tid, name: name, args: "")
+                        pendingToolOrder.append(idx)
+                    } else {
+                        if let tid = tc["id"] as? String, !tid.isEmpty {
+                            pendingTools[idx]?.id = tid
+                        }
+                        if let name = fn["name"] as? String, !name.isEmpty {
+                            pendingTools[idx]?.name = name
+                        }
                     }
                     if let argsDelta = fn["arguments"] as? String, !argsDelta.isEmpty {
-                        events.append(sse("content_block_delta", [
-                            "type": "content_block_delta",
-                            "index": blockIndex,
-                            "delta": ["type": "input_json_delta", "partial_json": argsDelta]
-                        ]))
+                        pendingTools[idx]?.args += argsDelta
                     }
                 }
             }
@@ -1166,17 +1282,53 @@ public enum ProxyTranslators {
         }
 
         public func finish() -> [String] {
+            if emittedError { return [] }
             var events: [String] = []
             ensureStarted(&events, id: nil)
             closeCurrent(&events)
-            let stop = hasToolUse ? "tool_use" : finishReason
+            flushPendingTools(&events)
+            let stop: String
+            if finishReason == "max_tokens" {
+                stop = "max_tokens"
+            } else if hasToolUse {
+                stop = "tool_use"
+            } else {
+                stop = finishReason
+            }
+            var usageDict: [String: Any] = ["output_tokens": outputTokens]
+            if inputTokens > 0 {
+                usageDict["input_tokens"] = inputTokens
+            }
             events.append(sse("message_delta", [
                 "type": "message_delta",
                 "delta": ["stop_reason": stop, "stop_sequence": NSNull()],
-                "usage": ["output_tokens": outputTokens]
+                "usage": usageDict
             ]))
             events.append(sse("message_stop", ["type": "message_stop"]))
             return events
+        }
+
+        private func flushPendingTools(_ events: inout [String]) {
+            guard !pendingToolOrder.isEmpty else { return }
+            closeCurrent(&events)
+            for idx in pendingToolOrder {
+                guard let tool = pendingTools[idx] else { continue }
+                events.append(sse("content_block_start", [
+                    "type": "content_block_start",
+                    "index": blockIndex,
+                    "content_block": ["type": "tool_use", "id": tool.id, "name": tool.name, "input": [String: Any]()]
+                ]))
+                let argsPayload = tool.args.isEmpty ? "{}" : tool.args
+                events.append(sse("content_block_delta", [
+                    "type": "content_block_delta",
+                    "index": blockIndex,
+                    "delta": ["type": "input_json_delta", "partial_json": argsPayload]
+                ]))
+                events.append(sse("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
+                blockIndex += 1
+            }
+            pendingTools.removeAll()
+            pendingToolOrder.removeAll()
         }
 
         private func ensureStarted(_ events: inout [String], id: String?) {
@@ -1192,7 +1344,7 @@ public enum ProxyTranslators {
                     "content": [],
                     "stop_reason": NSNull(),
                     "stop_sequence": NSNull(),
-                    "usage": ["input_tokens": 0, "output_tokens": 0]
+                    "usage": ["input_tokens": inputTokens, "output_tokens": 0]
                 ]
             ]))
         }
@@ -1202,7 +1354,6 @@ public enum ProxyTranslators {
                 events.append(sse("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
                 blockIndex += 1
                 openBlockType = nil
-                activeToolIndex = nil
             }
         }
 
@@ -1219,8 +1370,11 @@ public enum ProxyTranslators {
         private let created: Int
         private var sentRole = false
         private var toolIndex = -1
+        private var inToolBlock = false
+        private var activeToolHasArgs = false
         private var hasToolUse = false
         private var finishReason = "stop"
+        private var emittedError = false
 
         public init(requestedModel: String, completionId: String = "chatcmpl-\(UUID().uuidString.prefix(16))") {
             self.requestedModel = requestedModel
@@ -1233,9 +1387,18 @@ public enum ProxyTranslators {
                   let type = root["type"] as? String else { return [] }
 
             switch type {
+            case "error":
+                emittedError = true
+                let errDict = root["error"] as? [String: Any]
+                let msg = (errDict?["message"] as? String) ?? "Upstream streaming error"
+                let payload: [String: Any] = ["error": ["message": msg, "type": "proxy_error"]]
+                let d = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"error\":{\"message\":\"Upstream streaming error\"}}".utf8)
+                return ["data: \(String(data: d, encoding: .utf8) ?? "{}")\n\n", "data: [DONE]\n\n"]
             case "content_block_start":
                 if let cb = root["content_block"] as? [String: Any], (cb["type"] as? String) == "tool_use" {
                     hasToolUse = true
+                    inToolBlock = true
+                    activeToolHasArgs = false
                     toolIndex += 1
                     var delta: [String: Any] = [
                         "tool_calls": [[
@@ -1252,12 +1415,12 @@ public enum ProxyTranslators {
             case "content_block_delta":
                 guard let d = root["delta"] as? [String: Any], let dType = d["type"] as? String else { return [] }
                 var delta: [String: Any] = [:]
-                if !sentRole { delta["role"] = "assistant"; sentRole = true }
                 if dType == "text_delta", let t = d["text"] as? String {
                     delta["content"] = t
                 } else if dType == "thinking_delta", let t = d["thinking"] as? String {
                     delta["reasoning_content"] = t
                 } else if dType == "input_json_delta", let pj = d["partial_json"] as? String {
+                    if !pj.isEmpty { activeToolHasArgs = true }
                     delta["tool_calls"] = [[
                         "index": max(0, toolIndex),
                         "function": ["arguments": pj]
@@ -1265,11 +1428,26 @@ public enum ProxyTranslators {
                 } else {
                     return []
                 }
+                if !sentRole { delta["role"] = "assistant"; sentRole = true }
                 return [chunk(delta: delta, finishReason: nil)]
+            case "content_block_stop":
+                if inToolBlock {
+                    inToolBlock = false
+                    if !activeToolHasArgs {
+                        let delta: [String: Any] = [
+                            "tool_calls": [[
+                                "index": max(0, toolIndex),
+                                "function": ["arguments": "{}"]
+                            ]]
+                        ]
+                        return [chunk(delta: delta, finishReason: nil)]
+                    }
+                }
+                return []
             case "message_delta":
                 if let d = root["delta"] as? [String: Any], let sr = d["stop_reason"] as? String {
-                    if sr == "tool_use" { finishReason = "tool_calls" }
-                    else if sr == "max_tokens" { finishReason = "length" }
+                    if sr == "max_tokens" { finishReason = "length" }
+                    else if sr == "tool_use" { finishReason = "tool_calls" }
                     else { finishReason = "stop" }
                 }
                 return []
@@ -1279,7 +1457,15 @@ public enum ProxyTranslators {
         }
 
         public func finish() -> [String] {
-            let fr = hasToolUse ? "tool_calls" : finishReason
+            if emittedError { return [] }
+            let fr: String
+            if finishReason == "length" {
+                fr = "length"
+            } else if hasToolUse {
+                fr = "tool_calls"
+            } else {
+                fr = finishReason
+            }
             return [chunk(delta: [:], finishReason: fr), "data: [DONE]\n\n"]
         }
 
@@ -1375,20 +1561,18 @@ public enum ProxyTranslators {
     }
 
     private static func mapAnthropicStopReason(_ finishReason: String?, hasToolUse: Bool) -> String {
+        let upper = (finishReason ?? "").uppercased()
+        if upper == "MAX_TOKENS" { return "max_tokens" }
         if hasToolUse { return "tool_use" }
-        switch (finishReason ?? "").uppercased() {
-        case "MAX_TOKENS": return "max_tokens"
-        case "STOP_SEQUENCE": return "stop_sequence"
-        default: return "end_turn"
-        }
+        if upper == "STOP_SEQUENCE" { return "stop_sequence" }
+        return "end_turn"
     }
 
     private static func mapOpenAIFinishReason(_ finishReason: String?, hasToolUse: Bool) -> String {
+        let upper = (finishReason ?? "").uppercased()
+        if upper == "MAX_TOKENS" { return "length" }
         if hasToolUse { return "tool_calls" }
-        switch (finishReason ?? "").uppercased() {
-        case "MAX_TOKENS": return "length"
-        default: return "stop"
-        }
+        return "stop"
     }
 
     private static func extractAnthropicToolResultText(_ content: Any?) -> String {
@@ -1410,8 +1594,10 @@ public enum ProxyTranslators {
     private static func parseDataURI(_ uri: String) -> (mimeType: String, base64: String)? {
         guard uri.hasPrefix("data:"), let comma = uri.firstIndex(of: ",") else { return nil }
         let meta = String(uri[uri.index(uri.startIndex, offsetBy: 5)..<comma])
+        guard meta.lowercased().contains(";base64") else { return nil }
         let base64 = String(uri[uri.index(after: comma)...])
-        let mime = meta.components(separatedBy: ";").first ?? "image/png"
+        let rawMime = meta.components(separatedBy: ";").first?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let mime = rawMime.isEmpty ? "image/png" : rawMime
         return (mime, base64)
     }
 

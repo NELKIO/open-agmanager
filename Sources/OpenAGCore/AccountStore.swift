@@ -12,12 +12,18 @@ public struct AccountStore: Sendable {
         self.fileURL = fileURL
     }
 
-    private func loadUnlocked() -> AccountsDatabase {
-        guard let data = try? Data(contentsOf: fileURL),
-              let db = try? JSONDecoder().decode(AccountsDatabase.self, from: data) else {
+    /// Loads the database, returning an empty database ONLY if the file does not exist.
+    /// Throws on read or JSON decode errors so mutating operations never silently wipe `accounts.json`.
+    private func loadOrThrowUnlocked() throws -> AccountsDatabase {
+        guard FileManager.default.fileExists(atPath: fileURL.path) else {
             return AccountsDatabase()
         }
-        return db
+        let data = try Data(contentsOf: fileURL)
+        return try JSONDecoder().decode(AccountsDatabase.self, from: data)
+    }
+
+    private func loadUnlocked() -> AccountsDatabase {
+        (try? loadOrThrowUnlocked()) ?? AccountsDatabase()
     }
 
     private func saveUnlocked(_ db: AccountsDatabase) throws {
@@ -49,7 +55,7 @@ public struct AccountStore: Sendable {
     public func upsertMany(_ accounts: [ManagedAccount]) throws -> AccountsDatabase {
         Self.ioLock.lock()
         defer { Self.ioLock.unlock() }
-        var db = loadUnlocked()
+        var db = try loadOrThrowUnlocked()
         for account in accounts {
             let key = account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
             if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
@@ -65,6 +71,38 @@ public struct AccountStore: Sendable {
         return db
     }
 
+    /// Atomically updates ONLY accounts that still exist on disk (never resurrects deleted accounts)
+    /// and preserves any newer OAuth access token refreshed concurrently by the proxy.
+    @discardableResult
+    public func mergeExisting(_ accounts: [ManagedAccount]) throws -> AccountsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db = try loadOrThrowUnlocked()
+        var changed = false
+        for account in accounts {
+            let key = account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            guard let idx = db.accounts.firstIndex(where: { $0.id == account.id || $0.email.lowercased() == key }) else {
+                continue
+            }
+            let existing = db.accounts[idx]
+            var merged = account
+            merged.id = existing.id
+            merged.createdAt = existing.createdAt
+            merged.lastUsed = max(existing.lastUsed, account.lastUsed)
+            if existing.token.refreshToken == account.token.refreshToken &&
+               existing.token.expiryTimestamp > account.token.expiryTimestamp &&
+               !existing.token.accessToken.isEmpty {
+                merged.token = existing.token
+            }
+            db.accounts[idx] = merged
+            changed = true
+        }
+        if changed {
+            try saveUnlocked(db)
+        }
+        return db
+    }
+
     /// Atomically updates only the OAuth token (and optional lastUsed) without overwriting newer quota snapshots.
     @discardableResult
     public func updateToken(
@@ -75,7 +113,7 @@ public struct AccountStore: Sendable {
     ) throws -> AccountsDatabase {
         Self.ioLock.lock()
         defer { Self.ioLock.unlock() }
-        var db = loadUnlocked()
+        var db = try loadOrThrowUnlocked()
         let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let idx = db.accounts.firstIndex(where: { $0.id == accountId || $0.email.lowercased() == key }) {
             db.accounts[idx].token = token
@@ -91,7 +129,7 @@ public struct AccountStore: Sendable {
     public func delete(id: String) throws -> AccountsDatabase {
         Self.ioLock.lock()
         defer { Self.ioLock.unlock() }
-        var db = loadUnlocked()
+        var db = try loadOrThrowUnlocked()
         db.accounts.removeAll { $0.id == id }
         try saveUnlocked(db)
         return db
@@ -143,7 +181,7 @@ public struct AccountStore: Sendable {
                 }
             }
             var groups: [QuotaGroup] = []
-            if let rawGroups = qObj["quota_groups"] as? [[String: Any]] {
+            if let rawGroups = (qObj["quota_groups"] as? [[String: Any]]) ?? (qObj["quotaGroups"] as? [[String: Any]]) {
                 for g in rawGroups {
                     let gName = (g["display_name"] as? String) ?? (g["displayName"] as? String) ?? ""
                     let gDesc = g["description"] as? String
@@ -165,16 +203,19 @@ public struct AccountStore: Sendable {
                 }
             }
             let tier = (qObj["subscription_tier"] as? String) ?? (qObj["subscriptionTier"] as? String)
-            let forbidden = (qObj["is_forbidden"] as? Bool) ?? false
-            let forbiddenReason = qObj["forbidden_reason"] as? String
-            let updatedRaw = (qObj["last_updated"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
+            let projectId = (qObj["project_id"] as? String) ?? (qObj["projectId"] as? String)
+            let forbidden = (qObj["is_forbidden"] as? Bool) ?? (qObj["isForbidden"] as? Bool) ?? false
+            let forbiddenReason = (qObj["forbidden_reason"] as? String) ?? (qObj["forbiddenReason"] as? String)
+            let updatedRaw = (qObj["last_updated"] as? NSNumber)?.int64Value
+                ?? (qObj["lastUpdated"] as? NSNumber)?.int64Value
+                ?? Int64(Date().timeIntervalSince1970)
             let updatedSec = updatedRaw > 10_000_000_000 ? updatedRaw / 1000 : updatedRaw
 
             quota = AccountQuota(
                 models: models,
                 quotaGroups: groups,
                 subscriptionTier: tier,
-                projectId: nil,
+                projectId: projectId,
                 isForbidden: forbidden,
                 forbiddenReason: forbiddenReason,
                 lastUpdated: updatedSec
@@ -214,7 +255,7 @@ public struct AccountStore: Sendable {
                   let acc = Self.parseAntigravityToolsAccount(data: data) else { continue }
             let key = acc.email.lowercased()
             if let existing = bestByEmail[key] {
-                if acc.lastUsed > existing.lastUsed || acc.token.expiryTimestamp > existing.token.expiryTimestamp {
+                if (acc.lastUsed, acc.token.expiryTimestamp) > (existing.lastUsed, existing.token.expiryTimestamp) {
                     bestByEmail[key] = acc
                 }
             } else {
@@ -224,7 +265,7 @@ public struct AccountStore: Sendable {
 
         Self.ioLock.lock()
         defer { Self.ioLock.unlock() }
-        var db = loadUnlocked()
+        var db = try loadOrThrowUnlocked()
         var imported = 0
         var updated = 0
 
@@ -242,7 +283,9 @@ public struct AccountStore: Sendable {
             }
         }
 
-        try saveUnlocked(db)
+        if imported > 0 || updated > 0 {
+            try saveUnlocked(db)
+        }
         return (imported, updated, db.accounts.count)
     }
 
@@ -401,7 +444,7 @@ public struct AccountStore: Sendable {
     public func importNamedEntries(_ entries: [ParsedImportEntry]) throws -> (imported: Int, updated: Int, total: Int) {
         Self.ioLock.lock()
         defer { Self.ioLock.unlock() }
-        var db = loadUnlocked()
+        var db = try loadOrThrowUnlocked()
         var imported = 0
         var updated = 0
 
@@ -422,7 +465,9 @@ public struct AccountStore: Sendable {
                 imported += 1
             }
         }
-        try saveUnlocked(db)
+        if imported > 0 || updated > 0 {
+            try saveUnlocked(db)
+        }
         return (imported, updated, db.accounts.count)
     }
 }

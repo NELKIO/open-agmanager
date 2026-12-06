@@ -209,10 +209,13 @@ public enum GoogleAPIClient {
 
     // MARK: - OAuth URL & Token Operations
 
-    public static func buildAuthURL(redirectURI: String, state: String) -> URL {
+    public static func buildAuthURL(redirectURI: String, state: String) -> URL? {
+        guard let creds = resolveClientCredentials(), !creds.clientID.isEmpty else {
+            return nil
+        }
         var comps = URLComponents(string: "https://accounts.google.com/o/oauth2/v2/auth")!
         comps.queryItems = [
-            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "client_id", value: creds.clientID),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "scope", value: scopes.joined(separator: " ")),
@@ -220,7 +223,7 @@ public enum GoogleAPIClient {
             URLQueryItem(name: "prompt", value: "consent"),
             URLQueryItem(name: "state", value: state)
         ]
-        return comps.url!
+        return comps.url
     }
 
     public static func exchangeCode(_ code: String, redirectURI: String) async throws -> OAuthTokenData {
@@ -384,7 +387,8 @@ public enum GoogleAPIClient {
         }
 
         // 3. retrieveUserQuotaSummary (Hub UA — returns Gemini 4 / Claude groups AND detects VALIDATION_REQUIRED!)
-        let summaryResult = await fetchQuotaSummary(accessToken: accessToken, projectId: payloadDict["project"] as? String)
+        let effectiveProjectId = payloadDict["project"] as? String
+        let summaryResult = await fetchQuotaSummary(accessToken: accessToken, projectId: effectiveProjectId)
         let validation = summaryResult.validation ?? modelsValidation ?? projectCtx.validation
 
         return AccountQuota(
@@ -393,7 +397,7 @@ public enum GoogleAPIClient {
             subscriptionTier: projectCtx.subscriptionTier,
             tierDisplayName: projectCtx.tierDisplayName,
             isTrial: projectCtx.isTrial,
-            projectId: projectCtx.projectId,
+            projectId: effectiveProjectId,
             isForbidden: false,
             forbiddenReason: nil,
             validationRequired: validation != nil,
@@ -650,7 +654,7 @@ public enum GoogleAPIClient {
 
         let usingExplicitList = !candidateIds.isEmpty
         if !usingExplicitList {
-            candidateIds = Array(modelsMap.keys)
+            candidateIds = modelsMap.keys.sorted()
         }
 
         // 3. Filter non-working/disabled/internal models and collapse thinking variants
@@ -661,7 +665,7 @@ public enum GoogleAPIClient {
             var resetTime: String
         }
         var byFamily: [String: Agg] = [:]
-        var seenDisplayNames: Set<String> = []
+        var displayNameToFamilyKey: [String: String] = [:]
 
         for rawId in candidateIds {
             let lower = rawId.lowercased()
@@ -697,17 +701,14 @@ public enum GoogleAPIClient {
                 canonicalName = rawDisp.isEmpty ? canonicalId : stripThinkingParenthetical(rawDisp)
             }
 
-            let familyKey = canonicalId.lowercased()
+            let dispKey = canonicalName.lowercased()
+            let familyKey = displayNameToFamilyKey[dispKey] ?? canonicalId.lowercased()
             if var existing = byFamily[familyKey] {
                 existing.percentage = min(existing.percentage, pct)
                 existing.resetTime = earlierResetTime(existing.resetTime, reset)
                 byFamily[familyKey] = existing
             } else {
-                let dispKey = canonicalName.lowercased()
-                if seenDisplayNames.contains(dispKey) {
-                    continue
-                }
-                seenDisplayNames.insert(dispKey)
+                displayNameToFamilyKey[dispKey] = familyKey
                 byFamily[familyKey] = Agg(
                     id: canonicalId,
                     displayName: canonicalName,
@@ -852,7 +853,8 @@ public enum GoogleAPIClient {
     }
 
     public static func buildWarmUpPayload(model: String, projectId: String?) -> [String: Any] {
-        let effProject = (projectId?.isEmpty == false) ? projectId! : "rising-fact-p41fc"
+        let trimmedProj = projectId?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let effProject = trimmedProj.isEmpty ? "rising-fact-p41fc" : trimmedProj
         return [
             "project": effProject,
             "model": model,

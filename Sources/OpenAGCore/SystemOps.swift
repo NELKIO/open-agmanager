@@ -15,11 +15,24 @@ public struct ProcessResult: Sendable {
 }
 
 public enum SystemOps {
-    private final class DataBox: @unchecked Sendable {
-        var data = Data()
+    private final class LockedDataBox: @unchecked Sendable {
+        private let lock = NSLock()
+        private var storage = Data()
+
+        func set(_ data: Data) {
+            lock.lock()
+            storage = data
+            lock.unlock()
+        }
+
+        func get() -> Data {
+            lock.lock()
+            defer { lock.unlock() }
+            return storage
+        }
     }
 
-    public static func runProcess(_ executable: String, arguments: [String], timeout: TimeInterval = 15) -> ProcessResult {
+    public static func runProcess(_ executable: String, arguments: [String], stdin: Data? = nil, timeout: TimeInterval = 15) -> ProcessResult {
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: executable)
         proc.arguments = arguments
@@ -28,6 +41,13 @@ public enum SystemOps {
         let errPipe = Pipe()
         proc.standardOutput = outPipe
         proc.standardError = errPipe
+
+        var inPipe: Pipe? = nil
+        if stdin != nil {
+            let p = Pipe()
+            proc.standardInput = p
+            inPipe = p
+        }
 
         let sem = DispatchSemaphore(value: 0)
         proc.terminationHandler = { _ in sem.signal() }
@@ -38,36 +58,98 @@ public enum SystemOps {
             return ProcessResult(exitCode: -1, stdout: "", stderr: error.localizedDescription)
         }
 
+        if let stdinData = stdin, let writeHandle = inPipe?.fileHandleForWriting {
+            DispatchQueue.global(qos: .userInitiated).async {
+                try? writeHandle.write(contentsOf: stdinData)
+                try? writeHandle.close()
+            }
+        }
+
         // Drain stdout and stderr concurrently before waiting so >64KB output never deadlocks the pipe.
-        let outBox = DataBox()
-        let errBox = DataBox()
+        let outBox = LockedDataBox()
+        let errBox = LockedDataBox()
         let readGroup = DispatchGroup()
         let readQueue = DispatchQueue.global(qos: .userInitiated)
+        let outHandle = outPipe.fileHandleForReading
+        let errHandle = errPipe.fileHandleForReading
 
         readGroup.enter()
         readQueue.async {
-            outBox.data = outPipe.fileHandleForReading.readDataToEndOfFile()
+            let data = (try? outHandle.readToEnd()) ?? Data()
+            outBox.set(data)
             readGroup.leave()
         }
 
         readGroup.enter()
         readQueue.async {
-            errBox.data = errPipe.fileHandleForReading.readDataToEndOfFile()
+            let data = (try? errHandle.readToEnd()) ?? Data()
+            errBox.set(data)
             readGroup.leave()
         }
 
         if sem.wait(timeout: .now() + timeout) == .timedOut {
             proc.terminate()
+            if sem.wait(timeout: .now() + 1.5) == .timedOut {
+                kill(proc.processIdentifier, SIGKILL)
+                _ = sem.wait(timeout: .now() + 0.5)
+            }
+            try? outHandle.close()
+            try? errHandle.close()
             _ = readGroup.wait(timeout: .now() + 1)
             return ProcessResult(exitCode: -2, stdout: "", stderr: "Timed out")
         }
 
-        _ = readGroup.wait(timeout: .now() + 5)
+        if readGroup.wait(timeout: .now() + 5) == .timedOut {
+            try? outHandle.close()
+            try? errHandle.close()
+            _ = readGroup.wait(timeout: .now() + 1)
+        } else {
+            try? outHandle.close()
+            try? errHandle.close()
+        }
         return ProcessResult(
             exitCode: proc.terminationStatus,
-            stdout: String(data: outBox.data, encoding: .utf8) ?? "",
-            stderr: String(data: errBox.data, encoding: .utf8) ?? ""
+            stdout: String(data: outBox.get(), encoding: .utf8) ?? "",
+            stderr: String(data: errBox.get(), encoding: .utf8) ?? ""
         )
+    }
+
+    /// Runs a shell command prefix with administrator privileges via AppleScript, quoting each argument safely.
+    public static func runPrivilegedShell(script: String, args: [String] = [], timeout: TimeInterval = 90) -> ProcessResult {
+        var osaArgs: [String] = [
+            "-e", "on run argv",
+            "-e", "set cmd to item 1 of argv",
+            "-e", "repeat with i from 2 to count of argv",
+            "-e", "set cmd to cmd & \" \" & quoted form of (item i of argv)",
+            "-e", "end repeat",
+            "-e", "do shell script cmd with administrator privileges",
+            "-e", "end run",
+            "--",
+            script
+        ]
+        osaArgs.append(contentsOf: args)
+        return runProcess("/usr/bin/osascript", arguments: osaArgs, timeout: timeout)
+    }
+
+    /// Runs an arbitrary POSIX `/bin/sh -c` script with administrator privileges, passing `args` safely as `$1`, `$2`, ...
+    public static func runPrivilegedScript(_ body: String, args: [String] = [], timeout: TimeInterval = 90) -> ProcessResult {
+        var osaArgs: [String] = [
+            "-e", "on run argv",
+            "-e", "set cmd to \"/bin/sh -c \" & quoted form of (item 1 of argv) & \" _\"",
+            "-e", "repeat with i from 2 to count of argv",
+            "-e", "set cmd to cmd & \" \" & quoted form of (item i of argv)",
+            "-e", "end repeat",
+            "-e", "do shell script cmd with administrator privileges",
+            "-e", "end run",
+            "--",
+            body
+        ]
+        osaArgs.append(contentsOf: args)
+        return runProcess("/usr/bin/osascript", arguments: osaArgs, timeout: timeout)
+    }
+
+    public static func canonicalPath(_ path: String) -> String {
+        URL(fileURLWithPath: path).resolvingSymlinksInPath().path
     }
 
     // MARK: - Discovery
@@ -91,7 +173,7 @@ public enum SystemOps {
             for c in candidates {
                 var isDir: ObjCBool = false
                 if fm.fileExists(atPath: c, isDirectory: &isDir), !isDir.boolValue {
-                    return c
+                    return canonicalPath(c)
                 }
             }
             return nil
@@ -102,7 +184,7 @@ public enum SystemOps {
                 "\(home)/Applications/Antigravity.app/Contents/Resources/app/out/main.js"
             ]
             for c in candidates where fm.fileExists(atPath: c) {
-                return c
+                return canonicalPath(c)
             }
             return nil
 
@@ -114,7 +196,7 @@ public enum SystemOps {
             ]
             for root in roots {
                 if let found = findLanguageServer(in: root) {
-                    return found
+                    return canonicalPath(found)
                 }
             }
             return nil
@@ -128,20 +210,20 @@ public enum SystemOps {
         guard fm.fileExists(atPath: expanded, isDirectory: &isDir) else { return nil }
 
         if !isDir.boolValue {
-            return expanded
+            return canonicalPath(expanded)
         }
 
         switch kind {
         case .ide:
             let candidate = (expanded as NSString).appendingPathComponent("Contents/Resources/app/out/main.js")
-            return fm.fileExists(atPath: candidate) ? candidate : nil
+            return fm.fileExists(atPath: candidate) ? canonicalPath(candidate) : nil
         case .manager:
-            return findLanguageServer(in: expanded)
+            return findLanguageServer(in: expanded).map { canonicalPath($0) }
         case .agy:
             let direct = (expanded as NSString).appendingPathComponent("agy")
-            if fm.fileExists(atPath: direct) { return direct }
+            if fm.fileExists(atPath: direct) { return canonicalPath(direct) }
             let helper = (expanded as NSString).appendingPathComponent("Contents/Helpers/agy")
-            if fm.fileExists(atPath: helper) { return helper }
+            if fm.fileExists(atPath: helper) { return canonicalPath(helper) }
             return nil
         }
     }
@@ -192,16 +274,11 @@ public enum SystemOps {
 
     public static func setWriteLock(_ path: String, locked: Bool) -> Result<Void, Error> {
         let flag = locked ? "uchg" : "nouchg"
-        let res = runProcess("/usr/bin/chflags", arguments: [flag, path])
+        let res = runProcess("/usr/bin/chflags", arguments: [flag, "--", path])
         if res.exitCode == 0 {
             return .success(())
         }
-        let escapedPath = path.replacingOccurrences(of: "'", with: "'\\''")
-        let shellCmd = "/usr/bin/chflags \(flag) '\(escapedPath)'"
-        let osaEscaped = shellCmd.replacingOccurrences(of: "\\", with: "\\\\").replacingOccurrences(of: "\"", with: "\\\"")
-        let adminRes = runProcess("/usr/bin/osascript", arguments: [
-            "-e", "do shell script \"\(osaEscaped)\" with administrator privileges"
-        ], timeout: 60)
+        let adminRes = runPrivilegedShell(script: "/usr/bin/chflags \(flag) --", args: [path], timeout: 60)
         if adminRes.exitCode == 0 {
             return .success(())
         }
@@ -242,31 +319,75 @@ public enum SystemOps {
     // MARK: - Atomic Write & Signing
 
     public static func atomicReplace(path: String, data: Data, mode: mode_t? = nil) throws {
-        let url = URL(fileURLWithPath: path)
+        try atomicReplaceImpl(path: path, data: data, mode: mode, signBeforeRename: false)
+    }
+
+    /// Writes `data` to a sibling temp file, ad-hoc codesigns it, and only atomically renames it into place if signing succeeds.
+    public static func atomicReplaceAndSign(path: String, data: Data, mode: mode_t? = nil) throws {
+        try atomicReplaceImpl(path: path, data: data, mode: mode, signBeforeRename: true)
+    }
+
+    private static func atomicReplaceImpl(path: String, data: Data, mode: mode_t?, signBeforeRename: Bool) throws {
+        let resolvedPath = FileManager.default.fileExists(atPath: path) ? canonicalPath(path) : path
+        let url = URL(fileURLWithPath: resolvedPath)
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let tmpName = ".\(url.lastPathComponent).agtmp.\(UUID().uuidString.prefix(8))"
         let tmpURL = dir.appendingPathComponent(tmpName)
 
         var origStat = stat()
-        let hasOrig = stat(path, &origStat) == 0
+        let hasOrig = stat(resolvedPath, &origStat) == 0
+        let targetMode: mode_t = mode ?? (hasOrig ? (origStat.st_mode & 0o7777) : 0o755)
 
-        try data.write(to: tmpURL, options: [])
-        if let mode {
-            chmod(tmpURL.path, mode)
-        } else if hasOrig {
-            chmod(tmpURL.path, origStat.st_mode & 0o7777)
-        } else {
-            chmod(tmpURL.path, 0o755)
+        // Create temp file directly with targetMode (e.g. 0o600) so secrets are never world-readable on disk.
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL, targetMode)
+        guard fd >= 0 else {
+            let err = errno
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
+                NSLocalizedDescriptionKey: "open temp file failed: \(String(cString: strerror(err)))"
+            ])
         }
 
-        let fd = open(tmpURL.path, O_RDONLY)
-        if fd >= 0 {
+        var writeError: Int32 = 0
+        data.withUnsafeBytes { rawBuf in
+            guard let base = rawBuf.baseAddress else { return }
+            var written = 0
+            while written < data.count {
+                let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
+                if n < 0 {
+                    if errno == EINTR { continue }
+                    writeError = errno
+                    break
+                }
+                written += n
+            }
+        }
+
+        fchmod(fd, targetMode)
+        if writeError == 0 {
             fsync(fd)
-            close(fd)
+        }
+        close(fd)
+
+        if writeError != 0 {
+            try? FileManager.default.removeItem(at: tmpURL)
+            throw NSError(domain: NSPOSIXErrorDomain, code: Int(writeError), userInfo: [
+                NSLocalizedDescriptionKey: "write failed: \(String(cString: strerror(writeError)))"
+            ])
         }
 
-        if rename(tmpURL.path, path) != 0 {
+        if signBeforeRename {
+            let signRes = resignBinary(tmpURL.path)
+            if signRes.exitCode != 0 {
+                try? FileManager.default.removeItem(at: tmpURL)
+                let msg = signRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+                throw NSError(domain: "OpenAGManager", code: Int(signRes.exitCode), userInfo: [
+                    NSLocalizedDescriptionKey: "codesign failed before install: \(msg.isEmpty ? "exit \(signRes.exitCode)" : msg)"
+                ])
+            }
+        }
+
+        if rename(tmpURL.path, resolvedPath) != 0 {
             let err = errno
             try? FileManager.default.removeItem(at: tmpURL)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
@@ -295,22 +416,19 @@ public enum SystemOps {
         let legacy = base.appendingPathComponent("OpenAGPatcher", isDirectory: true)
 
         appSupportMigrationLock.lock()
-        let shouldCheck = !didCheckAppSupportMigration
-        didCheckAppSupportMigration = true
-        appSupportMigrationLock.unlock()
+        defer { appSupportMigrationLock.unlock() }
 
-        if shouldCheck {
+        if !didCheckAppSupportMigration {
+            didCheckAppSupportMigration = true
             let fm = FileManager.default
             if !fm.fileExists(atPath: target.path), fm.fileExists(atPath: legacy.path) {
                 try? fm.createDirectory(at: target, withIntermediateDirectories: true)
                 if let items = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil) {
                     for src in items {
                         let dst = target.appendingPathComponent(src.lastPathComponent)
-                        if !fm.fileExists(atPath: dst.path) {
-                            try? fm.copyItem(at: src, to: dst)
-                            if src.pathExtension == "json" {
-                                chmod(dst.path, 0o600)
-                            }
+                        if !fm.fileExists(atPath: dst.path), let data = try? Data(contentsOf: src) {
+                            let mode: mode_t = src.pathExtension == "json" ? 0o600 : 0o644
+                            try? atomicReplace(path: dst.path, data: data, mode: mode)
                         }
                     }
                 }

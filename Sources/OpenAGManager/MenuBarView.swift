@@ -5,6 +5,7 @@ import OpenAGCore
 struct MenuBarView: View {
     @ObservedObject var accounts: AccountsEngine
     @ObservedObject var proxy: ProxyEngine
+    var launchAtLoginOverride: Bool? = nil
     @Environment(\.openWindow) private var openWindow
     @State private var launchAtLogin: Bool = SystemOps.isLaunchAtLoginEnabled()
 
@@ -175,7 +176,7 @@ struct MenuBarView: View {
                 )
             }
             .buttonStyle(.plain)
-            .disabled(accounts.accounts.isEmpty || accounts.isSwitchingId != nil)
+            .disabled(accounts.accounts.isEmpty || accounts.isSwitchingId != nil || accounts.isRefreshingAll || accounts.isWarmingUpAll)
 
             MenuGlassPill(action: { Task { await accounts.refreshAllQuotas() } }) {
                 HStack(spacing: 4) {
@@ -191,7 +192,7 @@ struct MenuBarView: View {
                 .padding(.horizontal, 11)
                 .padding(.vertical, 6)
             }
-            .disabled(accounts.accounts.isEmpty || accounts.isRefreshingAll)
+            .disabled(accounts.accounts.isEmpty || accounts.isRefreshingAll || accounts.isWarmingUpAll)
         }
     }
 
@@ -205,7 +206,7 @@ struct MenuBarView: View {
                     .tracking(0.6)
                     .foregroundStyle(.secondary)
                 Spacer()
-                Text("\(accounts.accounts.count)")
+                Text(String(accounts.accounts.count))
                     .font(.system(size: 9.5, weight: .medium, design: .monospaced))
                     .foregroundStyle(.tertiary)
             }
@@ -217,20 +218,13 @@ struct MenuBarView: View {
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
                     .padding(8)
-            } else {
-                VStack(spacing: 2) {
-                    ForEach(accounts.accounts.prefix(8)) { acc in
-                        TrayAccountRow(
-                            account: acc,
-                            isActive: accounts.isActiveInCLI(acc),
-                            isSwitching: accounts.isSwitchingId == acc.id,
-                            onSelect: {
-                                guard !accounts.isActiveInCLI(acc), accounts.isSwitchingId == nil else { return }
-                                Task { await accounts.switchToCLI(accountId: acc.id) }
-                            }
-                        )
-                    }
+            } else if accounts.accounts.count > 6 {
+                ScrollView {
+                    accountsListRows
                 }
+                .frame(maxHeight: 210)
+            } else {
+                accountsListRows
             }
         }
         .padding(8)
@@ -242,6 +236,25 @@ struct MenuBarView: View {
             RoundedRectangle(cornerRadius: 10, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 0.75)
         )
+    }
+
+    private var accountsListRows: some View {
+        VStack(spacing: 2) {
+            ForEach(accounts.accounts) { acc in
+                TrayAccountRow(
+                    account: acc,
+                    isActive: accounts.isActiveInCLI(acc),
+                    isSwitching: accounts.isSwitchingId == acc.id,
+                    onSelect: {
+                        guard !accounts.isActiveInCLI(acc),
+                              accounts.isSwitchingId == nil,
+                              !accounts.isRefreshingAll,
+                              !accounts.isWarmingUpAll else { return }
+                        Task { await accounts.switchToCLI(accountId: acc.id) }
+                    }
+                )
+            }
+        }
     }
 
     // MARK: - Footer
@@ -263,17 +276,23 @@ struct MenuBarView: View {
             }
 
             MenuGlassPill(
-                isHighlighted: launchAtLogin,
+                isHighlighted: launchAtLoginOverride ?? launchAtLogin,
                 highlightColor: .cyan,
                 action: {
                     let next = !launchAtLogin
-                    if (try? SystemOps.setLaunchAtLogin(next)) != nil {
+                    let bundlePath = Bundle.main.bundlePath
+                    let appPath = bundlePath.hasSuffix(".app") ? bundlePath : "/Applications/Open AGManager.app"
+                    do {
+                        try SystemOps.setLaunchAtLogin(next, appPath: appPath)
                         launchAtLogin = next
+                    } catch {
+                        accounts.logWarning("Failed to update Launch at Login: \(error.localizedDescription)")
                     }
                 }
             ) {
+                let isLoginOn = launchAtLoginOverride ?? launchAtLogin
                 HStack(spacing: 4) {
-                    Image(systemName: launchAtLogin ? "checkmark.circle.fill" : "clock")
+                    Image(systemName: isLoginOn ? "checkmark.circle.fill" : "clock")
                         .font(.system(size: 10))
                     Text("Login")
                         .font(.system(size: 11, weight: .medium))
@@ -281,12 +300,12 @@ struct MenuBarView: View {
                 .padding(.horizontal, 8)
                 .padding(.vertical, 5)
             }
-            .help(launchAtLogin ? "Auto-start at login is enabled (click to disable)" : "Enable auto-start at login")
+            .help((launchAtLoginOverride ?? launchAtLogin) ? "Auto-start at login is enabled (click to disable)" : "Enable auto-start at login")
 
             Spacer()
 
             MenuGlassPill(action: {
-                proxy.stopServer()
+                proxy.shutdownForAppTermination()
                 NSApp.terminate(nil)
             }) {
                 HStack(spacing: 4) {
@@ -301,7 +320,11 @@ struct MenuBarView: View {
             }
         }
         .onAppear {
-            launchAtLogin = SystemOps.isLaunchAtLoginEnabled()
+            if let overrideVal = launchAtLoginOverride {
+                launchAtLogin = overrideVal
+            } else {
+                launchAtLogin = SystemOps.isLaunchAtLoginEnabled()
+            }
         }
     }
 
@@ -332,6 +355,7 @@ private struct TrayAccountRow: View {
     var body: some View {
         let pct = account.effectiveQuotaPercentage()
         let needsVerif = account.quota?.needsVerification == true
+        let hasError = (account.lastError != nil) || (account.quota?.isForbidden == true)
 
         Button(action: onSelect) {
             HStack(spacing: 7) {
@@ -345,6 +369,10 @@ private struct TrayAccountRow: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(.orange)
+                } else if hasError {
+                    Image(systemName: "exclamationmark.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.red)
                 } else {
                     Circle()
                         .strokeBorder(Color.primary.opacity(0.28), lineWidth: 1.2)
@@ -367,7 +395,7 @@ private struct TrayAccountRow: View {
                     )
                 }
 
-                if account.quota != nil && !needsVerif {
+                if account.quota != nil && !needsVerif && !hasError {
                     Text("\(pct)%")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(pctColor(pct))

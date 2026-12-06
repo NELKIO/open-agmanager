@@ -1,4 +1,5 @@
 import Foundation
+import Security
 
 public enum CLICredentialError: LocalizedError, Sendable {
     case securityFailed(String)
@@ -174,7 +175,7 @@ public enum CLICredentialStore {
         return nil
     }
 
-    // MARK: - macOS Keychain Operations
+    // MARK: - macOS Keychain Operations (native Security.framework — never passes secrets in argv)
 
     public static func readCurrentCLICredentials(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
@@ -183,19 +184,22 @@ public enum CLICredentialStore {
         if let local = readLocalFileCredentials(homeDirectory: homeDirectory) {
             return local
         }
-        let res = SystemOps.runProcess("/usr/bin/security", arguments: [
-            "find-generic-password",
-            "-s", keychainService,
-            "-a", keychainAccount,
-            "-w"
-        ], timeout: 5)
-        if res.exitCode == 0 {
-            let secret = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !secret.isEmpty,
-               let decoded = try? decodeGoKeyringValue(secret),
-               let snap = try? parseCredentialPayload(decoded) {
-                return snap
-            }
+        let query: [String: Any] = [
+            kSecClass as String: kSecClassGenericPassword,
+            kSecAttrService as String: keychainService,
+            kSecAttrAccount as String: keychainAccount,
+            kSecReturnData as String: true,
+            kSecMatchLimit as String: kSecMatchLimitOne
+        ]
+        var result: AnyObject?
+        let status = SecItemCopyMatching(query as CFDictionary, &result)
+        if status == errSecSuccess,
+           let data = result as? Data,
+           let secret = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !secret.isEmpty,
+           let decoded = try? decodeGoKeyringValue(secret),
+           let snap = try? parseCredentialPayload(decoded) {
+            return snap
         }
         return nil
     }
@@ -207,24 +211,14 @@ public enum CLICredentialStore {
         let payload = try buildKeyringJSONPayload(token: account.token)
         let encoded = encodeGoKeyringValue(payload)
 
-        // Delete existing item if present
-        _ = SystemOps.runProcess("/usr/bin/security", arguments: [
-            "delete-generic-password",
-            "-s", keychainService,
-            "-a", keychainAccount
-        ], timeout: 5)
-
-        // Add new item with -A (allow any application to access without repeated prompts)
-        let addRes = SystemOps.runProcess("/usr/bin/security", arguments: [
-            "add-generic-password",
-            "-s", keychainService,
-            "-a", keychainAccount,
-            "-w", encoded,
-            "-A"
-        ], timeout: 10)
-        if addRes.exitCode != 0 {
-            let errText = addRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw CLICredentialError.securityFailed(errText.isEmpty ? "exit \(addRes.exitCode)" : errText)
+        // Use `/usr/bin/security -i` via stdin so the secret never appears in process argv,
+        // `-U` updates atomically without deleting an existing working credential first,
+        // and `-A` allows ad-hoc patched `agy` CLI to read the Keychain item without prompts.
+        let cmd = "add-generic-password -U -a \(keychainAccount) -s \(keychainService) -w \(encoded) -A\n"
+        let res = SystemOps.runProcess("/usr/bin/security", arguments: ["-i"], stdin: Data(cmd.utf8), timeout: 15)
+        if res.exitCode != 0 {
+            let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw CLICredentialError.securityFailed(errText.isEmpty ? "security -i exited with \(res.exitCode)" : errText)
         }
 
         try syncLocalFiles(account: account, homeDirectory: homeDirectory)

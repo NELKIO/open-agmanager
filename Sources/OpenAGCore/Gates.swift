@@ -38,14 +38,7 @@ public struct BinaryGate: Sendable {
     public let findPatched: @Sendable (Data) -> [Int]
 
     public func evaluate(in data: Data) -> BinaryGateResult? {
-        let patchedStarts = findPatched(data)
-        if !patchedStarts.isEmpty {
-            return BinaryGateResult(
-                gateName: name,
-                kind: .patched(patchedStarts.map { $0 + patchOffset }),
-                fixBytes: fixBytes
-            )
-        }
+        // Check unpatched sites first so partially patched multi-site/universal binaries are not misreported as fully patched.
         let unpatchedStarts = findUnpatched(data)
         if !unpatchedStarts.isEmpty {
             if requireUnique && unpatchedStarts.count > 1 {
@@ -54,6 +47,14 @@ public struct BinaryGate: Sendable {
             return BinaryGateResult(
                 gateName: name,
                 kind: .unpatched(unpatchedStarts.map { $0 + patchOffset }),
+                fixBytes: fixBytes
+            )
+        }
+        let patchedStarts = findPatched(data)
+        if !patchedStarts.isEmpty {
+            return BinaryGateResult(
+                gateName: name,
+                kind: .patched(patchedStarts.map { $0 + patchOffset }),
                 fixBytes: fixBytes
             )
         }

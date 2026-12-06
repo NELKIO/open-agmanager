@@ -78,6 +78,28 @@ public struct CustomAPIProvider: Codable, Equatable, Identifiable, Sendable {
         return out
     }
 
+    /// Applies provider-appropriate authentication headers without conflicting header combinations
+    /// on official Anthropic / OAuth endpoints while preserving compatibility with third-party relays.
+    public func applyAuthHeaders(to req: inout URLRequest, anthropicVersion: String = "2023-06-01") {
+        if protocolKind == .anthropic {
+            req.setValue(anthropicVersion, forHTTPHeaderField: "anthropic-version")
+            if !apiKey.isEmpty {
+                if apiKey.hasPrefix("sk-ant-oat") {
+                    req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+                } else if normalizedBaseURL.lowercased().contains("api.anthropic.com") {
+                    req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+                } else {
+                    req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
+                    req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+                }
+            }
+        } else {
+            if !apiKey.isEmpty {
+                req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
+            }
+        }
+    }
+
     /// Queries the upstream `/v1/models` endpoint to discover available model IDs (OpenAI / OpenRouter / Ollama / LM Studio / DeepSeek / Anthropic).
     public func fetchAvailableModels(timeout: TimeInterval = 15) async throws -> [String] {
         let base = normalizedBaseURL
@@ -87,13 +109,7 @@ public struct CustomAPIProvider: Codable, Equatable, Identifiable, Sendable {
         }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "GET"
-        if !apiKey.isEmpty {
-            if protocolKind == .anthropic {
-                req.setValue(apiKey, forHTTPHeaderField: "x-api-key")
-                req.setValue("2023-06-01", forHTTPHeaderField: "anthropic-version")
-            }
-            req.setValue("Bearer \(apiKey)", forHTTPHeaderField: "Authorization")
-        }
+        applyAuthHeaders(to: &req)
 
         let (data, resp) = try await URLSession.shared.data(for: req)
         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
@@ -184,6 +200,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
     public var port: Int
     public var apiKey: String
     public var requireAuth: Bool
+    public var autoStart: Bool
     public var defaultTargetId: String
     public var defaultAntigravityModel: String
     public var defaultCodexModel: String
@@ -196,6 +213,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         port: Int = 8317,
         apiKey: String = "sk-openag-local",
         requireAuth: Bool = false,
+        autoStart: Bool = false,
         defaultTargetId: String = ProxyConfig.antigravityTargetId,
         defaultAntigravityModel: String = "claude-sonnet-5-5-high",
         defaultCodexModel: String = "gpt-6.2-sol",
@@ -207,6 +225,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         self.port = max(1024, min(65535, port))
         self.apiKey = apiKey
         self.requireAuth = requireAuth
+        self.autoStart = autoStart
         self.defaultTargetId = defaultTargetId
         self.defaultAntigravityModel = defaultAntigravityModel
         self.defaultCodexModel = defaultCodexModel
@@ -221,6 +240,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         self.port = max(1024, min(65535, try c.decodeIfPresent(Int.self, forKey: .port) ?? 8317))
         self.apiKey = try c.decodeIfPresent(String.self, forKey: .apiKey) ?? "sk-openag-local"
         self.requireAuth = try c.decodeIfPresent(Bool.self, forKey: .requireAuth) ?? false
+        self.autoStart = try c.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
         self.defaultTargetId = try c.decodeIfPresent(String.self, forKey: .defaultTargetId) ?? Self.antigravityTargetId
         self.defaultAntigravityModel = try c.decodeIfPresent(String.self, forKey: .defaultAntigravityModel) ?? "claude-sonnet-5-5-high"
         self.defaultCodexModel = try c.decodeIfPresent(String.self, forKey: .defaultCodexModel) ?? "gpt-6.2-sol"
@@ -373,8 +393,11 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         if codexEnabled && (lower.hasPrefix("gpt-5") || lower.hasPrefix("gpt-6") || lower.hasPrefix("codex")) {
             return (Self.codexTargetId, trimmed)
         }
-        if antigravityEnabled && (lower.hasPrefix("gemini-4-") || lower == "gemini-3-flash" || lower.hasSuffix("-high") || lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-xhigh")) {
-            if lower.hasPrefix("gemini-") || lower.hasPrefix("claude-") {
+        if antigravityEnabled {
+            let isEffortSuffixed = lower.hasSuffix("-high") || lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-xhigh")
+            if lower.hasPrefix("gemini-4-") || lower == "gemini-3-flash"
+                || lower == "claude-sonnet-5-5" || lower == "claude-opus-5-5"
+                || ((lower.hasPrefix("gemini-") || lower.hasPrefix("claude-")) && isEffortSuffixed) {
                 return (Self.antigravityTargetId, trimmed)
             }
         }
@@ -455,6 +478,7 @@ public struct ProxyRequestLog: Identifiable, Equatable, Sendable {
 // MARK: - Persistence
 
 public final class ProxyConfigStore: Sendable {
+    private static let ioLock = NSLock()
     public let fileURL: URL
 
     public static var defaultFileURL: URL {
@@ -466,6 +490,8 @@ public final class ProxyConfigStore: Sendable {
     }
 
     public func load() -> ProxyConfig {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
         guard let data = try? Data(contentsOf: fileURL),
               let cfg = try? JSONDecoder().decode(ProxyConfig.self, from: data) else {
             return ProxyConfig()
@@ -474,17 +500,12 @@ public final class ProxyConfigStore: Sendable {
     }
 
     public func save(_ config: ProxyConfig) throws {
-        let dir = fileURL.deletingLastPathComponent()
-        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(config)
-
-        let tmp = dir.appendingPathComponent(".proxy_config.json.tmp.\(UUID().uuidString)")
-        try data.write(to: tmp, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
-        _ = try FileManager.default.replaceItemAt(fileURL, withItemAt: tmp)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: fileURL.path)
+        try SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
     }
 }
 
@@ -538,8 +559,7 @@ public enum ClientConfigHelper {
             root = parsed
             let backupURL = claudeDir.appendingPathComponent("settings.openag.bak")
             if !FileManager.default.fileExists(atPath: backupURL.path) {
-                try? existing.write(to: backupURL)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+                try? SystemOps.atomicReplace(path: backupURL.path, data: existing, mode: 0o600)
             }
         }
 
@@ -572,6 +592,8 @@ public enum ClientConfigHelper {
                 "replaceBuiltInOptions": true,
                 "options": pickerOptions
             ]
+        } else {
+            root.removeValue(forKey: "modelPicker")
         }
 
         try writeJSONAtomic(root, to: settingsURL)
@@ -652,8 +674,7 @@ public enum ClientConfigHelper {
             root = parsed
             let backupURL = dir.appendingPathComponent("opencode.openag.bak")
             if !FileManager.default.fileExists(atPath: backupURL.path) {
-                try? existing.write(to: backupURL)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: backupURL.path)
+                try? SystemOps.atomicReplace(path: backupURL.path, data: existing, mode: 0o600)
             }
         }
 
@@ -702,8 +723,13 @@ public enum ClientConfigHelper {
                 root["provider"] = providers
             }
         }
-        if let enabled = root["enabled_providers"] as? [String], enabled == ["openag"] {
-            root.removeValue(forKey: "enabled_providers")
+        if let enabled = root["enabled_providers"] as? [String] {
+            let remaining = enabled.filter { $0 != "openag" }
+            if remaining.isEmpty {
+                root.removeValue(forKey: "enabled_providers")
+            } else {
+                root["enabled_providers"] = remaining
+            }
         }
         if let model = root["model"] as? String, model.hasPrefix("openag/") {
             root.removeValue(forKey: "model")
@@ -751,8 +777,7 @@ public enum ClientConfigHelper {
             modelsRoot = parsed
             let bak = dir.appendingPathComponent("models.openag.bak")
             if !FileManager.default.fileExists(atPath: bak.path) {
-                try? existing.write(to: bak)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bak.path)
+                try? SystemOps.atomicReplace(path: bak.path, data: existing, mode: 0o600)
             }
         }
 
@@ -802,8 +827,7 @@ public enum ClientConfigHelper {
             settingsRoot = parsed
             let bak = dir.appendingPathComponent("settings.openag.bak")
             if !FileManager.default.fileExists(atPath: bak.path) {
-                try? existing.write(to: bak)
-                try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: bak.path)
+                try? SystemOps.atomicReplace(path: bak.path, data: existing, mode: 0o600)
             }
         }
         settingsRoot["defaultProvider"] = "openag"
@@ -836,8 +860,13 @@ public enum ClientConfigHelper {
                 root.removeValue(forKey: "defaultProvider")
                 root.removeValue(forKey: "defaultModel")
             }
-            if let enabled = root["enabledModels"] as? [String], enabled == ["openag/*"] {
-                root.removeValue(forKey: "enabledModels")
+            if let enabled = root["enabledModels"] as? [String] {
+                let remaining = enabled.filter { $0 != "openag/*" && !$0.hasPrefix("openag/") }
+                if remaining.isEmpty {
+                    root.removeValue(forKey: "enabledModels")
+                } else {
+                    root["enabledModels"] = remaining
+                }
             }
             try writeJSONAtomic(root, to: settingsURL)
         }
@@ -846,40 +875,44 @@ public enum ClientConfigHelper {
     public static func openCodeConfigSnippet(baseURL: String, apiKey: String, defaultModel: String) -> String {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let key = apiKey.isEmpty ? "sk-openag-local" : apiKey
-        return """
-        {
-          "$schema": "https://opencode.ai/config.json",
-          "provider": {
-            "openag": {
-              "npm": "@ai-sdk/openai-compatible",
-              "name": "Open AGManager Proxy",
-              "options": {
-                "baseURL": "\(cleanBase)/v1",
-                "apiKey": "\(key)"
-              },
-              "models": {
-                "claude-opus-5-5-high": { "name": "Claude Opus 5.5" },
-                "claude-sonnet-5-5-high": { "name": "Claude Sonnet 5.5" },
-                "gemini-4-neon-high": { "name": "Gemini 4 Neon" },
-                "gemini-4-carbon-high": { "name": "Gemini 4 Carbon" },
-                "gemini-4-hydrogen-high": { "name": "Gemini 4 Hydrogen" }
-              }
-            }
-          },
-          "model": "openag/\(defaultModel)"
+        let payload: [String: Any] = [
+            "$schema": "https://opencode.ai/config.json",
+            "provider": [
+                "openag": [
+                    "npm": "@ai-sdk/openai-compatible",
+                    "name": "Open AGManager Proxy",
+                    "options": [
+                        "baseURL": "\(cleanBase)/v1",
+                        "apiKey": key
+                    ],
+                    "models": [
+                        "claude-opus-5-5-high": ["name": "Claude Opus 5.5"],
+                        "claude-sonnet-5-5-high": ["name": "Claude Sonnet 5.5"],
+                        "gemini-4-neon-high": ["name": "Gemini 4 Neon"],
+                        "gemini-4-carbon-high": ["name": "Gemini 4 Carbon"],
+                        "gemini-4-hydrogen-high": ["name": "Gemini 4 Hydrogen"]
+                    ]
+                ]
+            ],
+            "model": "openag/\(defaultModel)"
+        ]
+        if let data = try? JSONSerialization.data(withJSONObject: payload, options: [.prettyPrinted, .sortedKeys, .withoutEscapingSlashes]),
+           let str = String(data: data, encoding: .utf8) {
+            return str
         }
-        """
+        return "{}"
     }
 
     public static func piEnvSnippet(baseURL: String, apiKey: String, defaultModel: String) -> String {
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let key = apiKey.isEmpty ? "sk-openag-local" : apiKey
+        let safeModel = defaultModel.replacingOccurrences(of: "\r", with: "").replacingOccurrences(of: "\n", with: " ")
         return """
-        export ANTHROPIC_BASE_URL="\(cleanBase)"
-        export ANTHROPIC_API_KEY="\(key)"
-        export OPENAI_BASE_URL="\(cleanBase)/v1"
-        export OPENAI_API_KEY="\(key)"
-        # Model: \(defaultModel)
+        export ANTHROPIC_BASE_URL=\(shellQuote(cleanBase))
+        export ANTHROPIC_API_KEY=\(shellQuote(key))
+        export OPENAI_BASE_URL=\(shellQuote("\(cleanBase)/v1"))
+        export OPENAI_API_KEY=\(shellQuote(key))
+        # Model: \(safeModel)
         """
     }
 
@@ -895,11 +928,6 @@ public enum ClientConfigHelper {
     }
 
     private static func writeDataAtomic(_ data: Data, to url: URL) throws {
-        let dir = url.deletingLastPathComponent()
-        let tmp = dir.appendingPathComponent(".\(url.lastPathComponent).tmp.\(UUID().uuidString)")
-        try data.write(to: tmp, options: .atomic)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: tmp.path)
-        _ = try FileManager.default.replaceItemAt(url, withItemAt: tmp)
-        try? FileManager.default.setAttributes([.posixPermissions: 0o600], ofItemAtPath: url.path)
+        try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600)
     }
 }

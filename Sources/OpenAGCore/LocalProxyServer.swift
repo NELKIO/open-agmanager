@@ -22,6 +22,7 @@ private final class AsyncClientConnection: @unchecked Sendable {
     private let queue: DispatchQueue
     private let stateLock = NSLock()
     private var _isClosed = false
+    private var _didFinish = false
 
     init(connection: NWConnection, queue: DispatchQueue) {
         self.connection = connection
@@ -49,24 +50,65 @@ private final class AsyncClientConnection: @unchecked Sendable {
         stateLock.unlock()
     }
 
-    func readChunk(maxLength: Int = 65536) async -> Data? {
+    func readChunk(maxLength: Int = 65536, timeoutSeconds: TimeInterval = 30) async -> Data? {
         if isClosed { return nil }
         return await withCheckedContinuation { cont in
+            final class ResumeGate: @unchecked Sendable {
+                private let lock = NSLock()
+                private var resumed = false
+                private var timeoutItem: DispatchWorkItem?
+
+                func setTimeout(_ item: DispatchWorkItem) {
+                    lock.lock()
+                    if resumed {
+                        lock.unlock()
+                        item.cancel()
+                        return
+                    }
+                    timeoutItem = item
+                    lock.unlock()
+                }
+
+                func tryResume(_ cont: CheckedContinuation<Data?, Never>, with value: Data?) -> Bool {
+                    lock.lock()
+                    guard !resumed else {
+                        lock.unlock()
+                        return false
+                    }
+                    resumed = true
+                    let item = timeoutItem
+                    timeoutItem = nil
+                    lock.unlock()
+                    item?.cancel()
+                    cont.resume(returning: value)
+                    return true
+                }
+            }
+
+            let gate = ResumeGate()
+            let timeoutItem = DispatchWorkItem { [weak self] in
+                if gate.tryResume(cont, with: nil) {
+                    self?.close()
+                }
+            }
+            gate.setTimeout(timeoutItem)
+            queue.asyncAfter(deadline: .now() + timeoutSeconds, execute: timeoutItem)
+
             connection.receive(minimumIncompleteLength: 1, maximumLength: maxLength) { [weak self] content, _, isComplete, error in
                 if let error {
                     _ = error
                     self?.markClosed()
-                    cont.resume(returning: nil)
+                    _ = gate.tryResume(cont, with: nil)
                     return
                 }
                 if let data = content, !data.isEmpty {
-                    cont.resume(returning: data)
+                    _ = gate.tryResume(cont, with: data)
                     return
                 }
                 if isComplete {
                     self?.markClosed()
                 }
-                cont.resume(returning: nil)
+                _ = gate.tryResume(cont, with: nil)
             }
         }
     }
@@ -88,11 +130,21 @@ private final class AsyncClientConnection: @unchecked Sendable {
     }
 
     func finishAndClose() async {
-        if isClosed {
+        let state: (didFinish: Bool, alreadyClosed: Bool) = stateLock.withLock {
+            if _didFinish {
+                return (true, true)
+            }
+            let closed = _isClosed
+            _didFinish = true
+            _isClosed = true
+            return (false, closed)
+        }
+        if state.didFinish { return }
+
+        if state.alreadyClosed {
             connection.cancel()
             return
         }
-        markClosed()
         await withCheckedContinuation { (cont: CheckedContinuation<Void, Never>) in
             connection.send(content: nil, contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
                 cont.resume()
@@ -118,6 +170,7 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
     private var responseContinuation: CheckedContinuation<(Int, AsyncThrowingStream<Data, Error>), Error>?
     private var chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation?
     private var hasResponded = false
+    private var isCancelled = false
     private weak var task: URLSessionDataTask?
 
     func attach(
@@ -125,9 +178,31 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
         responseContinuation: CheckedContinuation<(Int, AsyncThrowingStream<Data, Error>), Error>
     ) {
         lock.lock()
+        if isCancelled || hasResponded {
+            lock.unlock()
+            task.cancel()
+            responseContinuation.resume(throwing: CancellationError())
+            return
+        }
         self.task = task
         self.responseContinuation = responseContinuation
         lock.unlock()
+    }
+
+    func cancel() {
+        lock.lock()
+        isCancelled = true
+        let respCont = responseContinuation
+        responseContinuation = nil
+        let chunkCont = chunkContinuation
+        chunkContinuation = nil
+        hasResponded = true
+        let t = task
+        lock.unlock()
+
+        t?.cancel()
+        respCont?.resume(throwing: CancellationError())
+        chunkCont?.finish()
     }
 
     func urlSession(
@@ -146,6 +221,12 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
         }
 
         lock.lock()
+        if isCancelled || hasResponded {
+            lock.unlock()
+            streamCont?.finish()
+            completionHandler(.cancel)
+            return
+        }
         self.chunkContinuation = streamCont
         let respCont = self.responseContinuation
         self.responseContinuation = nil
@@ -190,6 +271,25 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
         }
         session.finishTasksAndInvalidate()
     }
+
+    func urlSession(_ session: URLSession, didBecomeInvalidWithError error: Error?) {
+        lock.lock()
+        let respCont = responseContinuation
+        responseContinuation = nil
+        let chunkCont = chunkContinuation
+        chunkContinuation = nil
+        let alreadyResponded = hasResponded
+        hasResponded = true
+        lock.unlock()
+
+        if !alreadyResponded {
+            respCont?.resume(throwing: error ?? CancellationError())
+        } else if let error {
+            chunkCont?.finish(throwing: error)
+        } else {
+            chunkCont?.finish()
+        }
+    }
 }
 
 // MARK: - Local Proxy Server
@@ -199,13 +299,17 @@ public final class LocalProxyServer: @unchecked Sendable {
     private let ioQueue = DispatchQueue(label: "com.nelkio.openagmanager.proxy.io", qos: .userInitiated, attributes: .concurrent)
     private var listener: NWListener?
     private var running: Bool = false
+    private var starting: Bool = false
     private var currentConfig: ProxyConfig
     private var currentAccounts: [ManagedAccount]
     private var boundPort: UInt16 = 0
+    private var activeConnections: [UUID: AsyncClientConnection] = [:]
+    private var inFlightAccountRefreshes: [String: Task<OAuthTokenData, Error>] = [:]
     private let codexStore: CodexAuthStore
 
     public var onRequestLog: (@Sendable (ProxyRequestLog) -> Void)?
     public var onAccountTokenRefreshed: (@Sendable (ManagedAccount) -> Void)?
+    public var onUnexpectedStop: (@Sendable (String) -> Void)?
 
     private static let antigravityStreamEndpoints: [URL] = [
         URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")!,
@@ -268,12 +372,22 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     public func start(port overridePort: Int? = nil) throws {
         lock.lock()
-        if running {
+        if running || starting {
             lock.unlock()
             throw LocalProxyError.alreadyRunning
         }
+        starting = true
         let targetPort = overridePort ?? currentConfig.port
         lock.unlock()
+
+        var succeeded = false
+        defer {
+            if !succeeded {
+                lock.lock()
+                starting = false
+                lock.unlock()
+            }
+        }
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
@@ -304,10 +418,10 @@ public final class LocalProxyServer: @unchecked Sendable {
         let startSem = DispatchSemaphore(value: 0)
         let box = StartResultBox()
 
-        newListener.stateUpdateHandler = { [weak self] state in
+        newListener.stateUpdateHandler = { [weak self, weak newListener] state in
             switch state {
             case .ready:
-                let actualPort = newListener.port?.rawValue ?? 0
+                let actualPort = newListener?.port?.rawValue ?? 0
                 box.lock.lock()
                 if !box.resolved {
                     box.resolved = true
@@ -319,6 +433,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 }
             case .failed(let err):
                 box.lock.lock()
+                let wasResolved = box.resolved
                 if !box.resolved {
                     box.resolved = true
                     box.errorMessage = err.localizedDescription
@@ -327,7 +442,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                 } else {
                     box.lock.unlock()
                 }
-                self?.handleListenerFailed()
+                if wasResolved, let failedListener = newListener {
+                    self?.handleListenerFailed(failedListener, reason: err.localizedDescription)
+                }
             case .cancelled:
                 box.lock.lock()
                 if !box.resolved {
@@ -348,8 +465,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                 nwConn.cancel()
                 return
             }
+            let connId = UUID()
             let client = AsyncClientConnection(connection: nwConn, queue: self.ioQueue)
+            self.registerConnection(id: connId, client: client)
             Task(priority: .userInitiated) { [weak self] in
+                defer { self?.unregisterConnection(id: connId) }
                 guard let self else {
                     client.close()
                     return
@@ -379,15 +499,35 @@ public final class LocalProxyServer: @unchecked Sendable {
         self.listener = newListener
         self.boundPort = actualPort
         self.running = true
+        self.starting = false
+        succeeded = true
         lock.unlock()
     }
 
-    private func handleListenerFailed() {
+    private func registerConnection(id: UUID, client: AsyncClientConnection) {
         lock.lock()
+        activeConnections[id] = client
+        lock.unlock()
+    }
+
+    private func unregisterConnection(id: UUID) {
+        lock.lock()
+        activeConnections.removeValue(forKey: id)
+        lock.unlock()
+    }
+
+    private func handleListenerFailed(_ failedListener: NWListener, reason: String) {
+        lock.lock()
+        guard listener === failedListener, running else {
+            lock.unlock()
+            return
+        }
         running = false
         boundPort = 0
         listener = nil
+        let callback = onUnexpectedStop
         lock.unlock()
+        callback?(reason)
     }
 
     public func stop() {
@@ -395,10 +535,21 @@ public final class LocalProxyServer: @unchecked Sendable {
         let activeListener = listener
         listener = nil
         running = false
+        starting = false
         boundPort = 0
+        let conns = Array(activeConnections.values)
+        activeConnections.removeAll()
+        let refreshes = Array(inFlightAccountRefreshes.values)
+        inFlightAccountRefreshes.removeAll()
         lock.unlock()
 
         activeListener?.cancel()
+        for conn in conns {
+            conn.close()
+        }
+        for task in refreshes {
+            task.cancel()
+        }
     }
 
     deinit {
@@ -421,7 +572,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 task.resume()
             }
         } onCancel: {
-            task.cancel()
+            delegate.cancel()
             session.invalidateAndCancel()
         }
     }
@@ -570,9 +721,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 status: 204,
                 statusText: "No Content",
                 headers: [
-                    "Access-Control-Allow-Origin": "*",
-                    "Access-Control-Allow-Methods": "GET, POST, OPTIONS",
-                    "Access-Control-Allow-Headers": "Authorization, Content-Type, x-api-key, anthropic-version, anthropic-beta"
+                    "Allow": "GET, POST, OPTIONS"
                 ],
                 body: Data()
             )
@@ -613,7 +762,14 @@ public final class LocalProxyServer: @unchecked Sendable {
             return
         }
         if req.method == "GET" && (cleanPath.hasPrefix("/v1/models/") || cleanPath.hasPrefix("/models/")) {
-            let modelId = cleanPath.components(separatedBy: "/").last ?? ""
+            let rawModelId: String
+            if cleanPath.hasPrefix("/v1/models/") {
+                rawModelId = String(cleanPath.dropFirst("/v1/models/".count))
+            } else {
+                rawModelId = String(cleanPath.dropFirst("/models/".count))
+            }
+            let modelId = (rawModelId.removingPercentEncoding ?? rawModelId)
+                .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
             let catalog = config.catalogModels(accounts: accounts)
             if let found = catalog.first(where: { $0.id.lowercased() == modelId.lowercased() }) {
                 let obj: [String: Any] = [
@@ -725,6 +881,51 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - Antigravity Pool Execution (with automatic failover)
 
+    private func refreshGoogleAccountToken(_ candidate: ManagedAccount, force: Bool) async throws -> ManagedAccount {
+        var account = candidate
+        if !force {
+            let freshToken: OAuthTokenData? = lock.withLock {
+                if let cached = currentAccounts.first(where: { $0.id == candidate.id }),
+                   !cached.token.isExpiredOrExpiringSoon {
+                    return cached.token
+                }
+                return nil
+            }
+            if let freshToken {
+                account.token = freshToken
+                return account
+            }
+        }
+
+        let rt = account.token.refreshToken
+        let (task, isOwner): (Task<OAuthTokenData, Error>, Bool) = lock.withLock {
+            if let existing = inFlightAccountRefreshes[candidate.id] {
+                return (existing, false)
+            }
+            let created = Task<OAuthTokenData, Error> {
+                try await GoogleAPIClient.refreshAccessToken(refreshToken: rt)
+            }
+            inFlightAccountRefreshes[candidate.id] = created
+            return (created, true)
+        }
+
+        defer {
+            if isOwner {
+                _ = lock.withLock {
+                    inFlightAccountRefreshes.removeValue(forKey: candidate.id)
+                }
+            }
+        }
+
+        let refreshed = try await task.value
+        account.token = refreshed
+        if isOwner {
+            updateCachedAccount(account)
+            onAccountTokenRefreshed?(account)
+        }
+        return account
+    }
+
     private func handleAntigravityRequest(
         client: AsyncClientConnection,
         bodyObj: [String: Any],
@@ -752,10 +953,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             var account = candidate
             do {
                 if account.token.isExpiredOrExpiringSoon {
-                    let refreshed = try await GoogleAPIClient.refreshAccessToken(refreshToken: account.token.refreshToken)
-                    account.token = refreshed
-                    updateCachedAccount(account)
-                    onAccountTokenRefreshed?(account)
+                    account = try await refreshGoogleAccountToken(account, force: false)
                 }
             } catch {
                 lastStatus = 401
@@ -774,8 +972,11 @@ public final class LocalProxyServer: @unchecked Sendable {
 
             let endpoints = isStream ? Self.antigravityStreamEndpoints : Self.antigravityGenerateEndpoints
             var shouldTryNextAccount = false
+            var retried401 = false
+            var endpointIdx = 0
 
-            for endpoint in endpoints {
+            while endpointIdx < endpoints.count {
+                let endpoint = endpoints[endpointIdx]
                 if client.isClosed { return }
                 var urlReq = URLRequest(url: endpoint)
                 urlReq.httpMethod = "POST"
@@ -788,12 +989,34 @@ public final class LocalProxyServer: @unchecked Sendable {
                 do {
                     if isStream {
                         let (status, stream) = try await Self.openUpstreamStream(for: urlReq)
-                        if status == 429 || status == 403 || status == 401 || status >= 500 {
+                        if status == 401 {
+                            let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
+                            lastStatus = 401
+                            lastErrorMsg = String(data: errBytes, encoding: .utf8) ?? "HTTP 401"
+                            if !retried401 && !account.token.refreshToken.isEmpty {
+                                retried401 = true
+                                if let refreshed = try? await refreshGoogleAccountToken(account, force: true) {
+                                    account = refreshed
+                                    continue
+                                }
+                            }
+                            shouldTryNextAccount = true
+                            break
+                        }
+                        if status == 429 || status == 403 {
                             let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
                             lastStatus = status
                             lastErrorMsg = String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)"
                             shouldTryNextAccount = true
                             break
+                        }
+                        if status >= 500 {
+                            let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
+                            lastStatus = status
+                            lastErrorMsg = String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)"
+                            endpointIdx += 1
+                            shouldTryNextAccount = true
+                            continue
                         }
                         guard (200..<300).contains(status) else {
                             let errBytes = await Self.collectErrorBody(from: stream)
@@ -846,11 +1069,31 @@ public final class LocalProxyServer: @unchecked Sendable {
                     } else {
                         let (data, resp) = try await Self.upstreamSession.data(for: urlReq)
                         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                        if status == 429 || status == 403 || status == 401 || status >= 500 {
+                        if status == 401 {
+                            lastStatus = 401
+                            lastErrorMsg = String(data: data, encoding: .utf8) ?? "HTTP 401"
+                            if !retried401 && !account.token.refreshToken.isEmpty {
+                                retried401 = true
+                                if let refreshed = try? await refreshGoogleAccountToken(account, force: true) {
+                                    account = refreshed
+                                    continue
+                                }
+                            }
+                            shouldTryNextAccount = true
+                            break
+                        }
+                        if status == 429 || status == 403 {
                             lastStatus = status
                             lastErrorMsg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
                             shouldTryNextAccount = true
                             break
+                        }
+                        if status >= 500 || status == 0 {
+                            lastStatus = status == 0 ? 502 : status
+                            lastErrorMsg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+                            endpointIdx += 1
+                            shouldTryNextAccount = true
+                            continue
                         }
                         guard (200..<300).contains(status) else {
                             let errStr = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
@@ -876,8 +1119,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                     }
                     lastStatus = 502
                     lastErrorMsg = error.localizedDescription
+                    endpointIdx += 1
                     shouldTryNextAccount = true
-                    break
+                    continue
                 }
             }
             if !shouldTryNextAccount { break }
@@ -937,12 +1181,15 @@ public final class LocalProxyServer: @unchecked Sendable {
                 let (status, stream) = try await Self.openUpstreamStream(for: req)
 
                 if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
-                    _ = await Self.collectErrorBody(from: stream, limit: 256)
-                    if let refreshed = try? await CodexAuthStore.refreshOAuthToken(auth) {
-                        try? codexStore.save(refreshed)
+                    let initialErrData = await Self.collectErrorBody(from: stream)
+                    if let refreshed = try? await codexStore.ensureFreshAuth(forceRefresh: true) {
                         auth = refreshed
                         continue
                     }
+                    let errStr = String(data: initialErrData, encoding: .utf8) ?? "Codex HTTP 401"
+                    await writeErrorJSON(to: client, status: 401, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: routeLabel, status: 401, startTime: startTime, error: String(errStr.prefix(120)))
+                    return
                 }
 
                 guard (200..<300).contains(status) else {
@@ -1097,19 +1344,9 @@ public final class LocalProxyServer: @unchecked Sendable {
         var req = URLRequest(url: targetURL)
         req.httpMethod = "POST"
         req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-        if upstreamIsAnthropic {
-            if !provider.apiKey.isEmpty {
-                req.setValue(provider.apiKey, forHTTPHeaderField: "x-api-key")
-                req.setValue("Bearer \(provider.apiKey)", forHTTPHeaderField: "Authorization")
-            }
-            req.setValue(originalHeaders["anthropic-version"] ?? "2023-06-01", forHTTPHeaderField: "anthropic-version")
-            if let beta = originalHeaders["anthropic-beta"] {
-                req.setValue(beta, forHTTPHeaderField: "anthropic-beta")
-            }
-        } else {
-            if !provider.apiKey.isEmpty {
-                req.setValue("Bearer \(provider.apiKey)", forHTTPHeaderField: "Authorization")
-            }
+        provider.applyAuthHeaders(to: &req, anthropicVersion: originalHeaders["anthropic-version"] ?? "2023-06-01")
+        if upstreamIsAnthropic, let beta = originalHeaders["anthropic-beta"] {
+            req.setValue(beta, forHTTPHeaderField: "anthropic-beta")
         }
         req.httpBody = payloadData
 
@@ -1134,7 +1371,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                 var completed = true
 
                 if !needsCrossTranslation {
-                    // Buffered chunk passthrough with immediate client-disconnect cancellation
+                    // Buffered chunk passthrough with immediate client-disconnect cancellation + SSE usage telemetry
+                    var telemetryBuf = Data()
+                    let maxTelemetryLine = 2 * 1024 * 1024
                     for try await chunk in stream {
                         if client.isClosed {
                             completed = false
@@ -1144,6 +1383,33 @@ public final class LocalProxyServer: @unchecked Sendable {
                         if !(await writeChunkedData(to: client, data: chunk)) {
                             completed = false
                             break
+                        }
+                        if telemetryBuf.count + chunk.count <= maxTelemetryLine {
+                            telemetryBuf.append(chunk)
+                            while let nlIdx = telemetryBuf.firstIndex(of: 0x0A) {
+                                let rawLine = telemetryBuf[..<nlIdx]
+                                telemetryBuf.removeSubrange(...nlIdx)
+                                if let line = String(data: rawLine, encoding: .utf8)?
+                                    .trimmingCharacters(in: .whitespacesAndNewlines),
+                                   line.hasPrefix("data:") {
+                                    let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                                    if !payloadStr.isEmpty && payloadStr != "[DONE]",
+                                       let d = payloadStr.data(using: .utf8) {
+                                        usage.absorbJSON(d)
+                                    }
+                                }
+                            }
+                        } else {
+                            telemetryBuf.removeAll(keepingCapacity: false)
+                        }
+                    }
+                    if completed, !telemetryBuf.isEmpty,
+                       let line = String(data: telemetryBuf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       line.hasPrefix("data:") {
+                        let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
+                        if !payloadStr.isEmpty && payloadStr != "[DONE]",
+                           let d = payloadStr.data(using: .utf8) {
+                            usage.absorbJSON(d)
                         }
                     }
                 } else if isAnthropic && !upstreamIsAnthropic {
@@ -1288,7 +1554,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         var headerEndRange: Range<Data.Index>? = nil
 
         while headerEndRange == nil {
-            guard let chunk = await client.readChunk() else { return nil }
+            guard let chunk = await client.readChunk(timeoutSeconds: 30) else { return nil }
             buffer.append(chunk)
             headerEndRange = buffer.range(of: delimiter)
             if buffer.count > 262_144 && headerEndRange == nil { return nil } // 256 KB max headers
@@ -1311,7 +1577,20 @@ public final class LocalProxyServer: @unchecked Sendable {
             if let colon = line.firstIndex(of: ":") {
                 let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
                 let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                headers[k] = v
+                if k == "content-length", let existing = headers[k], existing != v {
+                    return nil
+                }
+                if let existing = headers[k] {
+                    headers[k] = "\(existing), \(v)"
+                } else {
+                    headers[k] = v
+                }
+            }
+        }
+
+        if let expect = headers["expect"]?.lowercased(), expect.contains("100-continue") {
+            guard await client.sendAll(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) else {
+                return nil
             }
         }
 
@@ -1330,7 +1609,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 return nil
             }
             while bodyData.count < contentLength {
-                guard let chunk = await client.readChunk() else {
+                guard let chunk = await client.readChunk(timeoutSeconds: 120) else {
                     // Reject truncated body when client drops mid-transfer
                     return nil
                 }
@@ -1348,10 +1627,11 @@ public final class LocalProxyServer: @unchecked Sendable {
         var out = Data()
         let crlf = Data([0x0D, 0x0A])
         let maxSizeLineBytes = 1024
+        let maxTrailerBytes = 8192
 
         func ensureBytes(_ minCount: Int) async -> Bool {
             while raw.count < minCount {
-                guard let chunk = await client.readChunk() else { return false }
+                guard let chunk = await client.readChunk(timeoutSeconds: 120) else { return false }
                 raw.append(chunk)
                 if raw.count > maxBytes + maxSizeLineBytes { return false }
             }
@@ -1361,7 +1641,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         while true {
             while raw.range(of: crlf) == nil {
                 if raw.count > maxSizeLineBytes { return nil }
-                guard let chunk = await client.readChunk() else { return nil }
+                guard let chunk = await client.readChunk(timeoutSeconds: 120) else { return nil }
                 raw.append(chunk)
                 if raw.count > maxBytes + maxSizeLineBytes { return nil }
             }
@@ -1375,10 +1655,27 @@ public final class LocalProxyServer: @unchecked Sendable {
 
             guard let chunkSize = Int(sizeStr, radix: 16), chunkSize >= 0 else { return nil }
             if chunkSize == 0 {
-                // Consume trailing CRLF after terminating 0-size chunk if present
-                return out
+                // Drain optional trailer header lines + terminating empty CRLF
+                var trailerConsumed = 0
+                while true {
+                    if let tRange = raw.range(of: crlf) {
+                        let lineLen = raw.distance(from: raw.startIndex, to: tRange.lowerBound)
+                        trailerConsumed += lineLen + 2
+                        raw.removeSubrange(..<tRange.upperBound)
+                        if lineLen == 0 {
+                            return out
+                        }
+                        if trailerConsumed > maxTrailerBytes { return nil }
+                    } else {
+                        if trailerConsumed + raw.count > maxTrailerBytes { return nil }
+                        guard let chunk = await client.readChunk(timeoutSeconds: 5) else {
+                            return out
+                        }
+                        raw.append(chunk)
+                    }
+                }
             }
-            guard out.count + chunkSize <= maxBytes else { return nil }
+            guard chunkSize <= maxBytes - out.count else { return nil }
             guard await ensureBytes(chunkSize + 2) else { return nil }
             // Verify chunk ends with CRLF
             let trailStart = raw.index(raw.startIndex, offsetBy: chunkSize)
@@ -1397,8 +1694,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             status: status,
             statusText: httpStatusText(status),
             headers: [
-                "Content-Type": "application/json; charset=utf-8",
-                "Access-Control-Allow-Origin": "*"
+                "Content-Type": "application/json; charset=utf-8"
             ],
             body: body
         )
@@ -1440,16 +1736,20 @@ public final class LocalProxyServer: @unchecked Sendable {
         for (k, v) in headers {
             head += "\(k): \(v)\r\n"
         }
-        head += "Content-Length: \(body.count)\r\nConnection: close\r\n\r\n"
+        let forbidBody = (status == 204 || status == 304 || (100..<200).contains(status))
+        if !forbidBody {
+            head += "Content-Length: \(body.count)\r\n"
+        }
+        head += "Connection: close\r\n\r\n"
         var payload = Data(head.utf8)
-        if !body.isEmpty {
+        if !forbidBody && !body.isEmpty {
             payload.append(body)
         }
         return await client.sendAll(payload)
     }
 
     private func writeSSEHeaders(to client: AsyncClientConnection) async -> Bool {
-        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nAccess-Control-Allow-Origin: *\r\nConnection: close\r\n\r\n"
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
         return await client.sendAll(Data(head.utf8))
     }
 

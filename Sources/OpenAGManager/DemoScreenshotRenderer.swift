@@ -54,7 +54,8 @@ enum DemoScreenshotRenderer {
         let outURL = URL(fileURLWithPath: outputDir, isDirectory: true)
         try? FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
 
-        let (patcher, accounts, proxy) = makeDemoEngines()
+        let (patcher, accounts, proxy, demoDir) = makeDemoEngines()
+        defer { try? FileManager.default.removeItem(at: demoDir) }
 
         renderView(
             ContentView(patcher: patcher, accounts: accounts, proxy: proxy, initialTab: .accounts, showLog: false),
@@ -84,7 +85,7 @@ enum DemoScreenshotRenderer {
                 startPoint: .topLeading,
                 endPoint: .bottomTrailing
             )
-            MenuBarView(accounts: accounts, proxy: proxy)
+            MenuBarView(accounts: accounts, proxy: proxy, launchAtLoginOverride: true)
                 .background(
                     RoundedRectangle(cornerRadius: 16, style: .continuous)
                         .fill(Color(nsColor: NSColor(calibratedRed: 0.12, green: 0.12, blue: 0.14, alpha: 1.0)))
@@ -161,12 +162,18 @@ enum DemoScreenshotRenderer {
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
 
         if let png = rep.representation(using: .png, properties: [:]) {
-            try? png.write(to: fileURL)
+            do {
+                try png.write(to: fileURL)
+            } catch {
+                fputs("Failed to write \(fileURL.lastPathComponent): \(error.localizedDescription)\n", stderr)
+            }
+        } else {
+            fputs("Failed to encode PNG for \(fileURL.lastPathComponent)\n", stderr)
         }
         window.orderOut(nil)
     }
 
-    private static func makeDemoEngines() -> (PatcherEngine, AccountsEngine, ProxyEngine) {
+    private static func makeDemoEngines() -> (PatcherEngine, AccountsEngine, ProxyEngine, URL) {
         let iso = ISO8601DateFormatter()
         let now = Date()
         let in3h = iso.string(from: now.addingTimeInterval(3 * 3600 + 25 * 60))
@@ -437,6 +444,6 @@ enum DemoScreenshotRenderer {
             )
         ]
 
-        return (patcher, accounts, proxy)
+        return (patcher, accounts, proxy, demoDir)
     }
 }
