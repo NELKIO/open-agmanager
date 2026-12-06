@@ -76,9 +76,15 @@ public enum ProxyTranslators {
     ) -> String {
         let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else {
-            return applyAntigravityEffort(to: defaultModel, effort: effort)
+            let fallback = defaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+            return resolveAntigravityModel(fallback.isEmpty ? "claude-sonnet-5-5-high" : fallback, effort: effort, defaultModel: "claude-sonnet-5-5-high")
         }
-        let lower = trimmed.lowercased()
+        var lower = trimmed.lowercased()
+        if lower.hasPrefix("ag/") {
+            lower = String(lower.dropFirst(3))
+        } else if lower.hasPrefix("antigravity/") {
+            lower = String(lower.dropFirst("antigravity/".count))
+        }
 
         // Strip trailing [1m] style context suffix if present
         let cleanLower: String
@@ -663,7 +669,7 @@ public enum ProxyTranslators {
             ]
         }
         let body: [String: Any] = ["object": "list", "data": items]
-        return (try? JSONSerialization.data(withJSONObject: body)) ?? Data("{\"object\":\"list\",\"data\":[]}".utf8)
+        return (try? JSONSerialization.data(withJSONObject: body, options: [.withoutEscapingSlashes])) ?? Data("{\"object\":\"list\",\"data\":[]}".utf8)
     }
 
     /// Strips unsigned thinking blocks from Anthropic message history so switching mid-chat from

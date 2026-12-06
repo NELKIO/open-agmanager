@@ -780,7 +780,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     "created": Int(Date().timeIntervalSince1970),
                     "owned_by": found.providerLabel
                 ]
-                let data = (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
+                let data = (try? JSONSerialization.data(withJSONObject: obj, options: [.withoutEscapingSlashes])) ?? Data("{}".utf8)
                 await writeJSONResponse(to: client, status: 200, body: data)
                 await client.finishAndClose()
                 return

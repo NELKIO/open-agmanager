@@ -435,8 +435,8 @@ struct SelfTestRunner {
                 // Disabling Antigravity Pool excludes it from routing and catalog
                 var disabledAG = loaded
                 disabledAG.antigravityEnabled = false
-                try check(!disabledAG.catalogModels().contains(where: { $0.id == "gemini-4-hydrogen-high" }), "Disabled AG pool should not advertise Gemini 4")
-                let r3 = disabledAG.resolveRoute(for: "gemini-4-hydrogen-high")
+                try check(!disabledAG.catalogModels().contains(where: { $0.id == "gemini-4-hydrogen" }), "Disabled AG pool should not advertise Gemini 4")
+                let r3 = disabledAG.resolveRoute(for: "gemini-4-hydrogen")
                 try check(r3.targetId != ProxyConfig.antigravityTargetId, "Disabled AG pool must not be routed to: \(r3)")
 
                 // Claude Code settings apply + reset in isolated fake home (verifying modelPicker)
@@ -676,7 +676,7 @@ struct SelfTestRunner {
                 mReq.setValue("Bearer secret-key", forHTTPHeaderField: "Authorization")
                 let (mData, mResp) = try await URLSession.shared.data(for: mReq)
                 try check((mResp as? HTTPURLResponse)?.statusCode == 200, "/v1/models expected 200")
-                try check((String(data: mData, encoding: .utf8) ?? "").contains("claude-sonnet-5-5-high"), "/v1/models missing model")
+                try check((String(data: mData, encoding: .utf8) ?? "").contains("ag/claude-sonnet-5-5"), "/v1/models missing model")
 
                 // count_tokens
                 var ctReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages/count_tokens")!)

@@ -215,7 +215,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         requireAuth: Bool = false,
         autoStart: Bool = false,
         defaultTargetId: String = ProxyConfig.antigravityTargetId,
-        defaultAntigravityModel: String = "claude-sonnet-5-5-high",
+        defaultAntigravityModel: String = "ag/claude-sonnet-5-5",
         defaultCodexModel: String = "gpt-6.2-sol",
         antigravityEnabled: Bool = true,
         codexEnabled: Bool = true,
@@ -227,7 +227,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         self.requireAuth = requireAuth
         self.autoStart = autoStart
         self.defaultTargetId = defaultTargetId
-        self.defaultAntigravityModel = defaultAntigravityModel
+        self.defaultAntigravityModel = Self.normalizeDefaultAntigravityModel(defaultAntigravityModel)
         self.defaultCodexModel = defaultCodexModel
         self.antigravityEnabled = antigravityEnabled
         self.codexEnabled = codexEnabled
@@ -242,12 +242,30 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         self.requireAuth = try c.decodeIfPresent(Bool.self, forKey: .requireAuth) ?? false
         self.autoStart = try c.decodeIfPresent(Bool.self, forKey: .autoStart) ?? false
         self.defaultTargetId = try c.decodeIfPresent(String.self, forKey: .defaultTargetId) ?? Self.antigravityTargetId
-        self.defaultAntigravityModel = try c.decodeIfPresent(String.self, forKey: .defaultAntigravityModel) ?? "claude-sonnet-5-5-high"
+        let rawAG = try c.decodeIfPresent(String.self, forKey: .defaultAntigravityModel) ?? "ag/claude-sonnet-5-5"
+        self.defaultAntigravityModel = Self.normalizeDefaultAntigravityModel(rawAG)
         self.defaultCodexModel = try c.decodeIfPresent(String.self, forKey: .defaultCodexModel) ?? "gpt-6.2-sol"
         self.antigravityEnabled = try c.decodeIfPresent(Bool.self, forKey: .antigravityEnabled) ?? true
         self.codexEnabled = try c.decodeIfPresent(Bool.self, forKey: .codexEnabled) ?? true
         self.providers = try c.decodeIfPresent([CustomAPIProvider].self, forKey: .providers) ?? []
         self.modelRoutes = try c.decodeIfPresent([ModelRouteRule].self, forKey: .modelRoutes) ?? []
+    }
+
+    public static func normalizeDefaultAntigravityModel(_ raw: String) -> String {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "claude-sonnet-5-5-high", "claude-sonnet-5-5-medium", "claude-sonnet-5-5-low":
+            return "ag/claude-sonnet-5-5"
+        case "claude-opus-5-5-high", "claude-opus-5-5-medium", "claude-opus-5-5-low":
+            return "ag/claude-opus-5-5"
+        case "gemini-4-neon-high", "gemini-4-neon-medium", "gemini-4-neon-low", "gemini-4-neon-xhigh":
+            return "gemini-4-neon"
+        case "gemini-4-carbon-high", "gemini-4-carbon-medium", "gemini-4-carbon-low":
+            return "gemini-4-carbon"
+        case "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "gemini-4-hydrogen-xhigh":
+            return "gemini-4-hydrogen"
+        default:
+            return raw
+        }
     }
 
     public var baseURL: String {
@@ -286,6 +304,11 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
 
         func normalizeFamily(_ id: String) -> String {
             var s = id.lowercased()
+            if s.hasPrefix("ag/") {
+                s = String(s.dropFirst(3))
+            } else if s.hasPrefix("antigravity/") {
+                s = String(s.dropFirst("antigravity/".count))
+            }
             for suffix in ["-xhigh", "-high", "-medium", "-low"] {
                 if s.hasSuffix(suffix) {
                     s = String(s.dropLast(suffix.count))
@@ -308,13 +331,13 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         }
 
         if antigravityEnabled {
-            // Gemini 4 Neon & Hydrogen support low/medium/high/xhigh -> claude-opus-4-8 enables full effort slider including xhigh
-            add(CatalogModel(id: "gemini-4-neon-high", name: "Gemini 4 Neon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
-            // Gemini 4 Carbon & Antigravity Claude 5.5 support low/medium/high -> claude-sonnet-4-6 / claude-opus-4-6 enables low/medium/high/max slider
-            add(CatalogModel(id: "gemini-4-carbon-high", name: "Gemini 4 Carbon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
-            add(CatalogModel(id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
-            add(CatalogModel(id: "claude-opus-5-5-high", name: "Claude Opus 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-6"), trackAGFamily: true)
-            add(CatalogModel(id: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
+            // Clean effort-free IDs: Claude Code's effort slider dynamically selects -low/-medium/-high/-xhigh in the proxy.
+            // Claude models use the `ag/` prefix so they never collide with direct Anthropic/SKD providers.
+            add(CatalogModel(id: "gemini-4-neon", name: "Gemini 4 Neon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
+            add(CatalogModel(id: "gemini-4-carbon", name: "Gemini 4 Carbon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
+            add(CatalogModel(id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
+            add(CatalogModel(id: "ag/claude-opus-5-5", name: "Claude Opus 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-6"), trackAGFamily: true)
+            add(CatalogModel(id: "ag/claude-sonnet-5-5", name: "Claude Sonnet 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
             add(CatalogModel(id: "gemini-3-flash", name: "Gemini 3 Flash", providerLabel: "Antigravity", reasoning: false, behavesAs: "claude-haiku-4-5"), trackAGFamily: true)
         }
 
@@ -424,7 +447,8 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         }
         if antigravityEnabled {
             let isEffortSuffixed = lower.hasSuffix("-high") || lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-xhigh")
-            if lower.hasPrefix("gemini-4-") || lower == "gemini-3-flash"
+            if lower.hasPrefix("ag/") || lower.hasPrefix("antigravity/")
+                || lower.hasPrefix("gemini-4-") || lower == "gemini-3-flash"
                 || lower == "claude-sonnet-5-5" || lower == "claude-opus-5-5"
                 || ((lower.hasPrefix("gemini-") || lower.hasPrefix("claude-")) && isEffortSuffixed) {
                 return (Self.antigravityTargetId, trimmed)
@@ -915,11 +939,11 @@ public enum ClientConfigHelper {
                         "apiKey": key
                     ],
                     "models": [
-                        "claude-opus-5-5-high": ["name": "Claude Opus 5.5"],
-                        "claude-sonnet-5-5-high": ["name": "Claude Sonnet 5.5"],
-                        "gemini-4-neon-high": ["name": "Gemini 4 Neon"],
-                        "gemini-4-carbon-high": ["name": "Gemini 4 Carbon"],
-                        "gemini-4-hydrogen-high": ["name": "Gemini 4 Hydrogen"]
+                        "ag/claude-opus-5-5": ["name": "Claude Opus 5.5"],
+                        "ag/claude-sonnet-5-5": ["name": "Claude Sonnet 5.5"],
+                        "gemini-4-neon": ["name": "Gemini 4 Neon"],
+                        "gemini-4-carbon": ["name": "Gemini 4 Carbon"],
+                        "gemini-4-hydrogen": ["name": "Gemini 4 Hydrogen"]
                     ]
                 ]
             ],

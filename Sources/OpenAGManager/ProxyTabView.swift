@@ -25,11 +25,11 @@ struct ProxyTabView: View {
     @State private var routeRewriteModel = ""
 
     private let antigravityModels: [(id: String, label: String)] = [
-        ("claude-sonnet-5-5-high", "Claude Sonnet 5.5"),
-        ("claude-opus-5-5-high", "Claude Opus 5.5"),
-        ("gemini-4-neon-high", "Gemini 4 Neon"),
-        ("gemini-4-carbon-high", "Gemini 4 Carbon"),
-        ("gemini-4-hydrogen-high", "Gemini 4 Hydrogen"),
+        ("ag/claude-sonnet-5-5", "Claude Sonnet 5.5"),
+        ("ag/claude-opus-5-5", "Claude Opus 5.5"),
+        ("gemini-4-neon", "Gemini 4 Neon"),
+        ("gemini-4-carbon", "Gemini 4 Carbon"),
+        ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
         ("gemini-3-flash", "Gemini 3 Flash")
     ]
 

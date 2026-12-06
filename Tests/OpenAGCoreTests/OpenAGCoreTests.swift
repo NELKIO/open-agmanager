@@ -605,16 +605,21 @@ struct OpenAGCoreTests {
         ]) == "low")
         #expect(ProxyTranslators.extractRequestedEffort(from: ["reasoning_effort": "medium"]) == "medium")
 
-        // 2. Antigravity model suffix mapping + per-family xhigh clamping
+        // 2. Antigravity model suffix mapping + clean IDs (`ag/` prefix & suffix-free Gemini) + per-family xhigh clamping
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon", effort: nil) == "gemini-4-neon-high")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon", effort: "low") == "gemini-4-neon-low")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon", effort: "medium") == "gemini-4-neon-medium")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon", effort: "xhigh") == "gemini-4-neon-xhigh")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon", effort: "max") == "gemini-4-neon-xhigh")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-hydrogen", effort: "xhigh") == "gemini-4-hydrogen-xhigh")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-carbon", effort: "xhigh") == "gemini-4-carbon-high")
+        #expect(ProxyTranslators.resolveAntigravityModel("ag/claude-opus-5-5", effort: nil) == "claude-opus-5-5-high")
+        #expect(ProxyTranslators.resolveAntigravityModel("ag/claude-opus-5-5", effort: "xhigh") == "claude-opus-5-5-high")
+        #expect(ProxyTranslators.resolveAntigravityModel("ag/claude-sonnet-5-5", effort: "medium") == "claude-sonnet-5-5-medium")
+        #expect(ProxyTranslators.resolveAntigravityModel("ag/claude-sonnet-5-5", effort: "none") == "claude-sonnet-5-5-low")
+        // Legacy suffixed IDs still work identically
         #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon-high", effort: "low") == "gemini-4-neon-low")
-        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon-high", effort: "medium") == "gemini-4-neon-medium")
-        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon-high", effort: "xhigh") == "gemini-4-neon-xhigh")
-        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon-high", effort: "max") == "gemini-4-neon-xhigh")
-        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-hydrogen-high", effort: "xhigh") == "gemini-4-hydrogen-xhigh")
-        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-carbon-high", effort: "xhigh") == "gemini-4-carbon-high")
-        #expect(ProxyTranslators.resolveAntigravityModel("claude-opus-5-5-high", effort: "xhigh") == "claude-opus-5-5-high")
         #expect(ProxyTranslators.resolveAntigravityModel("claude-sonnet-5-5-high", effort: "medium") == "claude-sonnet-5-5-medium")
-        #expect(ProxyTranslators.resolveAntigravityModel("claude-sonnet-5-5-high", effort: "none") == "claude-sonnet-5-5-low")
         #expect(ProxyTranslators.resolveAntigravityModel("gemini-3-flash", effort: "low") == "gemini-3-flash")
         #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-hydrogen-low", effort: nil) == "gemini-4-hydrogen-low")
 
@@ -657,7 +662,9 @@ struct OpenAGCoreTests {
         )
         let cfg = ProxyConfig(antigravityEnabled: true, codexEnabled: true, providers: [skd])
         let cat = cfg.catalogModels()
-        #expect(cat.first(where: { $0.id == "gemini-4-hydrogen-high" })?.behavesAs == "claude-opus-4-8")
+        #expect(cat.first(where: { $0.id == "gemini-4-hydrogen" })?.behavesAs == "claude-opus-4-8")
+        #expect(cat.first(where: { $0.id == "ag/claude-opus-5-5" })?.behavesAs == "claude-opus-4-6")
+        #expect(cat.first(where: { $0.id == "ag/claude-sonnet-5-5" })?.behavesAs == "claude-sonnet-4-6")
         #expect(cat.first(where: { $0.id == "gpt-6.2-astra" })?.behavesAs == "claude-opus-4-8")
         #expect(cat.first(where: { $0.id == "gemini-3-flash" })?.behavesAs == "claude-haiku-4-5")
         let skdSonnet = cat.first(where: { $0.id == "claude-sonnet-5-5" })
@@ -668,6 +675,8 @@ struct OpenAGCoreTests {
         // Exact routes without collision between SKD and Antigravity
         #expect(cfg.resolveRoute(for: "claude-opus-5-5").targetId == "skd-1")
         #expect(cfg.resolveRoute(for: "claude-sonnet-5-5").targetId == "skd-1")
+        #expect(cfg.resolveRoute(for: "ag/claude-opus-5-5").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "ag/claude-sonnet-5-5").targetId == ProxyConfig.antigravityTargetId)
         #expect(cfg.resolveRoute(for: "claude-opus-5-5-high").targetId == ProxyConfig.antigravityTargetId)
         #expect(cfg.resolveRoute(for: "claude-sonnet-5-5-high").targetId == ProxyConfig.antigravityTargetId)
     }
