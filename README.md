@@ -49,7 +49,7 @@
 - **Tier awareness & sorting:** distinguishes `Google AI Ultra`, `Google AI Pro`, `Google AI Pro · Trial`, and `Free`, placing non-trial paid subscriptions first.
 - **One-click `agy` CLI switching** (syncs macOS Keychain `go-keyring-base64` + `~/.gemini`).
 - **Smart Rotate (`⌘⇧K`):** automatically picks the best healthy account by subscription tier and remaining quota.
-- **One-click Quota Warm-Up (`🔥`):** sends a minimal `"hi"` (`maxOutputTokens: 1`) ping using the cheapest model (`gemini-3-flash` + `claude-sonnet-5-5-low` if available) to start the 5-hour quota window at the exact time you want, then refreshes the countdown automatically.
+- **One-click Quota Warm-Up (`🔥`):** sends a minimal `"hi"` (`maxOutputTokens: 1`) ping using the cheapest model in each quota group (`gemini-4-hydrogen-low` + `claude-sonnet-5-5-low` if available) to start the 5-hour quota window at the exact time you want, then refreshes the countdown automatically.
 - **Sign-in & Verification:** Google OAuth via browser or **Copy Link** (for logging in via a separate browser/profile), refresh token import, and on-demand fresh `Verification Required` links.
 - **Batch Export / Import:** export all `agy` accounts (refresh tokens only — no API keys or proxy settings) to a `0600` JSON file or clipboard to sign in on another device in one click.
 - **macOS Menu Bar widget:** switch accounts, trigger Smart Rotate, toggle the local proxy, and toggle **Launch at Login** right from the menu bar.

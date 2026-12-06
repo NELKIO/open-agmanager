@@ -831,7 +831,7 @@ public enum GoogleAPIClient {
     public static func warmUpTargets(for account: ManagedAccount, scope: WarmUpScope = .all) -> [WarmUpTarget] {
         let gemini = WarmUpTarget(
             groupLabel: "Gemini",
-            candidateModels: ["gemini-3-flash", "gemini-4-hydrogen-low"]
+            candidateModels: ["gemini-4-hydrogen-low", "gemini-4-carbon-low", "gemini-4-neon-low", "gemini-3-flash"]
         )
         let claude = WarmUpTarget(
             groupLabel: "Claude",

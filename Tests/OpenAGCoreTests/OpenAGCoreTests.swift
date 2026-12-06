@@ -283,7 +283,7 @@ struct OpenAGCoreTests {
 
         let t1 = GoogleAPIClient.warmUpTargets(for: geminiOnlyAcc, scope: .all)
         #expect(t1.map(\.groupLabel) == ["Gemini"])
-        #expect(t1[0].candidateModels.first == "gemini-3-flash")
+        #expect(t1[0].candidateModels.first == "gemini-4-hydrogen-low")
 
         let t2 = GoogleAPIClient.warmUpTargets(for: proAcc, scope: .all)
         #expect(t2.map(\.groupLabel) == ["Gemini", "Claude"])

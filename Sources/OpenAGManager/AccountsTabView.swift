@@ -510,7 +510,7 @@ struct AccountCardView: View {
                         onWarmUp(.all)
                     }
                     .disabled(isWarmingUp || account.quota?.needsVerification == true)
-                    Button("Warm Up Gemini Only (gemini-3-flash)") {
+                    Button("Warm Up Gemini Only (gemini-4-hydrogen-low)") {
                         onWarmUp(.geminiOnly)
                     }
                     .disabled(isWarmingUp || account.quota?.needsVerification == true)
