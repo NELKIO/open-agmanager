@@ -7,6 +7,7 @@ final class AccountsEngine: ObservableObject {
     @Published var accounts: [ManagedAccount] = []
     @Published var activeCLIRefreshToken: String?
     @Published var refreshingIds: Set<String> = []
+    @Published var warmingUpIds: Set<String> = []
     @Published var verifyingIds: Set<String> = []
     @Published var isRefreshingAll: Bool = false
     @Published var isSwitchingId: String?
@@ -179,6 +180,56 @@ final class AccountsEngine: ObservableObject {
             }
         } catch {
             logSink(.error, "Failed to save \(account.email): \(error.localizedDescription)")
+        }
+    }
+
+    func warmUpAccount(for accountId: String, scope: GoogleAPIClient.WarmUpScope = .all) async {
+        guard var account = accounts.first(where: { $0.id == accountId }) else { return }
+        guard !warmingUpIds.contains(accountId) else { return }
+        warmingUpIds.insert(accountId)
+        defer { warmingUpIds.remove(accountId) }
+
+        let targets = GoogleAPIClient.warmUpTargets(for: account, scope: scope)
+        let targetDesc = targets.map(\.groupLabel).joined(separator: " + ")
+        logSink(.step, "Warming up \(account.email) (\(targetDesc))…")
+
+        do {
+            if account.token.isExpiredOrExpiringSoon {
+                let fresh = try await GoogleAPIClient.refreshAccessToken(refreshToken: account.token.refreshToken)
+                account.token = fresh
+                _ = try? store.updateToken(accountId: account.id, email: account.email, token: fresh)
+            }
+        } catch {
+            logSink(.error, "Warm-up token refresh failed for \(account.email): \(error.localizedDescription)")
+            return
+        }
+
+        let tokenStr = account.token.accessToken
+        let projectId = account.quota?.projectId
+        let result = await Task.detached(priority: .userInitiated) {
+            await GoogleAPIClient.warmUpAccount(
+                accessToken: tokenStr,
+                projectId: projectId,
+                targets: targets
+            )
+        }.value
+
+        if result.succeeded {
+            let modelsList = result.pingedModels.joined(separator: ", ")
+            if result.errors.isEmpty {
+                logSink(.success, "Warmed up \(account.email) via \(modelsList) — refreshing quota window…")
+            } else {
+                logSink(.warning, "Warmed up \(account.email) via \(modelsList) (partial: \(result.errors.joined(separator: "; ")))")
+            }
+            // Brief pause so Google updates the 5h window resetTime before we fetch fresh quota
+            try? await Task.sleep(nanoseconds: 600_000_000)
+            let updated = await Self.fetchFreshAccountState(account)
+            if let db = try? store.upsert(updated) {
+                setSortedAccounts(db.accounts)
+            }
+        } else {
+            let errText = result.errors.joined(separator: "; ")
+            logSink(.error, "Warm-up failed for \(account.email): \(errText)")
         }
     }
 

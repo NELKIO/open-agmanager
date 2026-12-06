@@ -29,10 +29,12 @@ struct AccountsTabView: View {
                                 account: account,
                                 isActiveCLI: engine.isActiveInCLI(account),
                                 isRefreshing: engine.refreshingIds.contains(account.id),
+                                isWarmingUp: engine.warmingUpIds.contains(account.id),
                                 isVerifying: engine.verifyingIds.contains(account.id),
                                 isSwitching: engine.isSwitchingId == account.id,
                                 anyBusy: engine.isSwitchingId != nil,
                                 onUseInCLI: { Task { await engine.switchToCLI(accountId: account.id) } },
+                                onWarmUp: { scope in Task { await engine.warmUpAccount(for: account.id, scope: scope) } },
                                 onRefresh: { Task { await engine.refreshQuota(for: account.id) } },
                                 onCopyRefreshToken: {
                                     NSPasteboard.general.clearContents()
@@ -366,10 +368,12 @@ struct AccountCardView: View {
     let account: ManagedAccount
     let isActiveCLI: Bool
     let isRefreshing: Bool
+    let isWarmingUp: Bool
     let isVerifying: Bool
     let isSwitching: Bool
     let anyBusy: Bool
     let onUseInCLI: () -> Void
+    let onWarmUp: (GoogleAPIClient.WarmUpScope) -> Void
     let onRefresh: () -> Void
     let onCopyRefreshToken: () -> Void
     let onOpenVerification: () -> Void
@@ -469,6 +473,21 @@ struct AccountCardView: View {
                     .disabled(anyBusy || isRefreshing)
                 }
 
+                Button {
+                    onWarmUp(.all)
+                } label: {
+                    if isWarmingUp {
+                        ProgressView().controlSize(.small).scaleEffect(0.65)
+                    } else {
+                        Image(systemName: "flame.fill")
+                            .foregroundStyle(.orange)
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .help("Warm up 5h quota window(s) with a minimal 'hi' ping (cheapest model)")
+                .disabled(isWarmingUp || isRefreshing || account.quota?.needsVerification == true)
+
                 Button(action: onRefresh) {
                     if isRefreshing {
                         ProgressView().controlSize(.small).scaleEffect(0.65)
@@ -479,7 +498,7 @@ struct AccountCardView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.small)
                 .help("Refresh quota")
-                .disabled(isRefreshing)
+                .disabled(isRefreshing || isWarmingUp)
 
                 Menu {
                     if account.quota?.needsVerification == true {
@@ -487,6 +506,21 @@ struct AccountCardView: View {
                         Button("Copy Fresh Verification Link", action: onCopyVerification)
                         Divider()
                     }
+                    Button("Warm Up All Windows") {
+                        onWarmUp(.all)
+                    }
+                    .disabled(isWarmingUp || account.quota?.needsVerification == true)
+                    Button("Warm Up Gemini Only (gemini-3-flash)") {
+                        onWarmUp(.geminiOnly)
+                    }
+                    .disabled(isWarmingUp || account.quota?.needsVerification == true)
+                    if GoogleAPIClient.accountSupportsClaude(account) {
+                        Button("Warm Up Claude Only (claude-sonnet-5-5)") {
+                            onWarmUp(.claudeOnly)
+                        }
+                        .disabled(isWarmingUp || account.quota?.needsVerification == true)
+                    }
+                    Divider()
                     Button("Copy Refresh Token", action: onCopyRefreshToken)
                     Divider()
                     Button("Remove Account", role: .destructive, action: onDelete)

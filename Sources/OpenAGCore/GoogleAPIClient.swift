@@ -784,4 +784,145 @@ public enum GoogleAPIClient {
         }
         return groups
     }
+
+    // MARK: - Quota Window Warm-Up (minimal "hi" ping with cheapest model)
+
+    public enum WarmUpScope: String, Sendable {
+        case all
+        case geminiOnly
+        case claudeOnly
+    }
+
+    public struct WarmUpTarget: Equatable, Sendable {
+        public let groupLabel: String
+        public let candidateModels: [String]
+
+        public init(groupLabel: String, candidateModels: [String]) {
+            self.groupLabel = groupLabel
+            self.candidateModels = candidateModels
+        }
+    }
+
+    public struct WarmUpResult: Sendable {
+        public let pingedModels: [String]
+        public let errors: [String]
+
+        public var succeeded: Bool { !pingedModels.isEmpty }
+    }
+
+    private static let generateEndpoints: [URL] = [
+        URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:generateContent")!,
+        URL(string: "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:generateContent")!
+    ]
+
+    public static func accountSupportsClaude(_ account: ManagedAccount) -> Bool {
+        if let q = account.quota {
+            if q.quotaGroups.contains(where: { $0.displayName.lowercased().contains("claude") }) {
+                return true
+            }
+            if q.models.contains(where: { $0.name.lowercased().contains("claude") }) {
+                return true
+            }
+        }
+        return false
+    }
+
+    /// Selects the cheapest model(s) needed to start the 5h quota window(s) for an account.
+    public static func warmUpTargets(for account: ManagedAccount, scope: WarmUpScope = .all) -> [WarmUpTarget] {
+        let gemini = WarmUpTarget(
+            groupLabel: "Gemini",
+            candidateModels: ["gemini-3-flash", "gemini-4-hydrogen-low"]
+        )
+        let claude = WarmUpTarget(
+            groupLabel: "Claude",
+            candidateModels: ["claude-sonnet-5-5-low", "claude-sonnet-5-5-high"]
+        )
+
+        switch scope {
+        case .geminiOnly:
+            return [gemini]
+        case .claudeOnly:
+            return [claude]
+        case .all:
+            if accountSupportsClaude(account) {
+                return [gemini, claude]
+            }
+            return [gemini]
+        }
+    }
+
+    public static func buildWarmUpPayload(model: String, projectId: String?) -> [String: Any] {
+        let effProject = (projectId?.isEmpty == false) ? projectId! : "rising-fact-p41fc"
+        return [
+            "project": effProject,
+            "model": model,
+            "request": [
+                "contents": [
+                    [
+                        "role": "user",
+                        "parts": [["text": "hi"]]
+                    ]
+                ],
+                "generationConfig": [
+                    "maxOutputTokens": 1,
+                    "temperature": 0
+                ]
+            ]
+        ]
+    }
+
+    public static func warmUpAccount(
+        accessToken: String,
+        projectId: String?,
+        targets: [WarmUpTarget]
+    ) async -> WarmUpResult {
+        var pinged: [String] = []
+        var errors: [String] = []
+
+        for target in targets {
+            var groupOK = false
+            var lastErr = "No response"
+
+            outer: for model in target.candidateModels {
+                let envelope = buildWarmUpPayload(model: model, projectId: projectId)
+                guard let body = try? JSONSerialization.data(withJSONObject: envelope) else {
+                    lastErr = "Failed to encode payload"
+                    continue
+                }
+
+                for endpoint in generateEndpoints {
+                    var req = URLRequest(url: endpoint)
+                    req.httpMethod = "POST"
+                    req.timeoutInterval = 30
+                    req.setValue("Bearer \(accessToken)", forHTTPHeaderField: "Authorization")
+                    req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    req.setValue(cliUserAgent, forHTTPHeaderField: "User-Agent")
+                    req.httpBody = body
+
+                    do {
+                        let (data, resp) = try await session.data(for: req)
+                        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                        if (200..<300).contains(status) {
+                            pinged.append(model)
+                            groupOK = true
+                            break outer
+                        }
+                        let snippet = (String(data: data, encoding: .utf8) ?? "").prefix(140)
+                        lastErr = "\(model) HTTP \(status)\(snippet.isEmpty ? "" : ": \(snippet)")"
+                        if status == 401 || status == 403 || status == 429 {
+                            break outer
+                        }
+                    } catch {
+                        lastErr = "\(model): \(error.localizedDescription)"
+                    }
+                }
+            }
+
+            if !groupOK {
+                errors.append("\(target.groupLabel): \(lastErr)")
+            }
+        }
+
+        return WarmUpResult(pingedModels: pinged, errors: errors)
+    }
 }

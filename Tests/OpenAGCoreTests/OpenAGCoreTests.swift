@@ -259,6 +259,47 @@ struct OpenAGCoreTests {
         #expect(r1.mappedModel == "openai/o3-mini")
     }
 
+    @Test("GoogleAPIClient warm-up target selection & minimal payload")
+    func warmUpTargetSelectionAndPayload() {
+        let geminiOnlyAcc = ManagedAccount(
+            email: "trial@example.com",
+            token: OAuthTokenData(accessToken: "a", refreshToken: "r"),
+            quota: AccountQuota(
+                quotaGroups: [QuotaGroup(displayName: "Gemini Models", buckets: [])],
+                projectId: "proj-1"
+            )
+        )
+        let proAcc = ManagedAccount(
+            email: "pro@example.com",
+            token: OAuthTokenData(accessToken: "a", refreshToken: "r"),
+            quota: AccountQuota(
+                quotaGroups: [
+                    QuotaGroup(displayName: "Gemini Models", buckets: []),
+                    QuotaGroup(displayName: "Claude and GPT models", buckets: [])
+                ],
+                projectId: "proj-2"
+            )
+        )
+
+        let t1 = GoogleAPIClient.warmUpTargets(for: geminiOnlyAcc, scope: .all)
+        #expect(t1.map(\.groupLabel) == ["Gemini"])
+        #expect(t1[0].candidateModels.first == "gemini-3-flash")
+
+        let t2 = GoogleAPIClient.warmUpTargets(for: proAcc, scope: .all)
+        #expect(t2.map(\.groupLabel) == ["Gemini", "Claude"])
+        #expect(t2[1].candidateModels.first == "claude-sonnet-5-5-low")
+
+        let t3 = GoogleAPIClient.warmUpTargets(for: proAcc, scope: .claudeOnly)
+        #expect(t3.map(\.groupLabel) == ["Claude"])
+
+        let payload = GoogleAPIClient.buildWarmUpPayload(model: "gemini-3-flash", projectId: "proj-2")
+        #expect((payload["project"] as? String) == "proj-2")
+        #expect((payload["model"] as? String) == "gemini-3-flash")
+        let req = payload["request"] as? [String: Any]
+        let genCfg = req?["generationConfig"] as? [String: Any]
+        #expect((genCfg?["maxOutputTokens"] as? Int) == 1)
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {
