@@ -10,6 +10,7 @@ final class AccountsEngine: ObservableObject {
     @Published var warmingUpIds: Set<String> = []
     @Published var verifyingIds: Set<String> = []
     @Published var isRefreshingAll: Bool = false
+    @Published var isWarmingUpAll: Bool = false
     @Published var isSwitchingId: String?
     @Published var isSigningIn: Bool = false
     @Published var pendingOAuthURL: String? = nil
@@ -231,6 +232,107 @@ final class AccountsEngine: ObservableObject {
             let errText = result.errors.joined(separator: "; ")
             logSink(.error, "Warm-up failed for \(account.email): \(errText)")
         }
+    }
+
+    func warmUpAllAccounts() async {
+        guard !isWarmingUpAll, !accounts.isEmpty else { return }
+        let eligible = accounts.filter { acc in
+            !(acc.quota?.needsVerification ?? false) && !(acc.quota?.isForbidden ?? false)
+        }
+        guard !eligible.isEmpty else {
+            logSink(.warning, "Warm Up All: no eligible accounts (all require verification or are forbidden)")
+            return
+        }
+
+        isWarmingUpAll = true
+        for acc in eligible {
+            warmingUpIds.insert(acc.id)
+        }
+        defer {
+            for acc in eligible {
+                warmingUpIds.remove(acc.id)
+            }
+            isWarmingUpAll = false
+        }
+
+        logSink(.step, "Warming up \(eligible.count) account(s) (minimal 'hi' ping)…")
+
+        struct SingleOutcome: Sendable {
+            let account: ManagedAccount
+            let succeeded: Bool
+            let pingedModels: [String]
+            let errors: [String]
+        }
+
+        let outcomes: [SingleOutcome] = await withTaskGroup(of: SingleOutcome.self) { group in
+            for acc in eligible {
+                group.addTask {
+                    var current = acc
+                    do {
+                        if current.token.isExpiredOrExpiringSoon {
+                            let fresh = try await GoogleAPIClient.refreshAccessToken(refreshToken: current.token.refreshToken)
+                            current.token = fresh
+                        }
+                    } catch {
+                        return SingleOutcome(
+                            account: current,
+                            succeeded: false,
+                            pingedModels: [],
+                            errors: ["Token refresh failed: \(error.localizedDescription)"]
+                        )
+                    }
+                    let targets = GoogleAPIClient.warmUpTargets(for: current, scope: .all)
+                    let res = await GoogleAPIClient.warmUpAccount(
+                        accessToken: current.token.accessToken,
+                        projectId: current.quota?.projectId,
+                        targets: targets
+                    )
+                    return SingleOutcome(
+                        account: current,
+                        succeeded: res.succeeded,
+                        pingedModels: res.pingedModels,
+                        errors: res.errors
+                    )
+                }
+            }
+            var list: [SingleOutcome] = []
+            for await item in group {
+                list.append(item)
+            }
+            return list
+        }
+
+        let okOutcomes = outcomes.filter(\.succeeded)
+        for item in outcomes where !item.succeeded {
+            logSink(.warning, "Warm-up failed for \(item.account.email): \(item.errors.joined(separator: "; "))")
+        }
+
+        guard !okOutcomes.isEmpty else {
+            logSink(.error, "Warm Up All failed for all \(eligible.count) account(s)")
+            return
+        }
+
+        // Wait briefly so Google commits the new 5h resetTime before refreshing quotas
+        try? await Task.sleep(nanoseconds: 800_000_000)
+
+        let refreshedAccounts: [ManagedAccount] = await withTaskGroup(of: ManagedAccount.self) { group in
+            for item in okOutcomes {
+                let acc = item.account
+                group.addTask {
+                    await Self.fetchFreshAccountState(acc)
+                }
+            }
+            var out: [ManagedAccount] = []
+            for await acc in group {
+                out.append(acc)
+            }
+            return out
+        }
+
+        let savedDB = (try? store.upsertMany(refreshedAccounts)) ?? store.load()
+        lastRefreshCompletedAt = Date()
+        setSortedAccounts(savedDB.accounts)
+        logSink(.success, "Warmed up \(okOutcomes.count)/\(eligible.count) account(s) — 5h quota windows active")
     }
 
     func refreshAllQuotas(reason: String? = nil) async {

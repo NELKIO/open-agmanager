@@ -83,7 +83,7 @@ struct AccountsTabView: View {
     // MARK: - Sub-toolbar
 
     private var toolbarRow: some View {
-        HStack(spacing: 10) {
+        HStack(spacing: 8) {
             HStack(spacing: 6) {
                 Circle()
                     .fill(engine.activeCLIAccount != nil ? Color.green : Color.secondary.opacity(0.4))
@@ -121,7 +121,25 @@ struct AccountsTabView: View {
             .tint(.indigo)
             .controlSize(.small)
             .help("Auto-pick best healthy account by subscription tier and remaining quota")
-            .disabled(engine.accounts.isEmpty || engine.isSwitchingId != nil || engine.isRefreshingAll)
+            .disabled(engine.accounts.isEmpty || engine.isSwitchingId != nil || engine.isRefreshingAll || engine.isWarmingUpAll)
+
+            Button {
+                Task { await engine.warmUpAllAccounts() }
+            } label: {
+                HStack(spacing: 5) {
+                    if engine.isWarmingUpAll {
+                        ProgressView().controlSize(.small).scaleEffect(0.7)
+                    } else {
+                        Image(systemName: "flame.fill")
+                            .foregroundStyle(.orange)
+                    }
+                    Text("Warm Up All")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Warm up 5h quota windows for all eligible accounts with a minimal 'hi' ping")
+            .disabled(engine.accounts.isEmpty || engine.isWarmingUpAll || engine.isRefreshingAll)
 
             Button {
                 Task { await engine.refreshAllQuotas() }
@@ -132,12 +150,13 @@ struct AccountsTabView: View {
                     } else {
                         Image(systemName: "arrow.clockwise")
                     }
-                    Text("Refresh Quotas")
+                    Text("Refresh")
                 }
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(engine.accounts.isEmpty || engine.isRefreshingAll)
+            .help("Refresh quotas for all accounts")
+            .disabled(engine.accounts.isEmpty || engine.isRefreshingAll || engine.isWarmingUpAll)
 
             Menu {
                 Button {
