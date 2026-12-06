@@ -9,12 +9,15 @@ struct ProxyTabView: View {
     @State private var showAddProvider = false
     @State private var showAddRoute = false
 
-    // Add Provider fields
+    // Add / Edit Provider fields
+    @State private var editingProviderId: String? = nil
     @State private var provName = ""
     @State private var provProtocol: ProviderProtocol = .openai
     @State private var provBaseURL = ""
     @State private var provAPIKey = ""
     @State private var provDefaultModel = ""
+    @State private var provExtraModels = ""
+    @State private var provEnabled = true
 
     // Add Route fields
     @State private var routePattern = ""
@@ -451,7 +454,7 @@ struct ProxyTabView: View {
                                     .background(Color.indigo.opacity(0.14), in: Capsule())
                             }
                         }
-                        Text("\(prov.normalizedBaseURL)\(prov.defaultModel.isEmpty ? "" : " · \(prov.defaultModel)")")
+                        Text("\(prov.normalizedBaseURL)\(prov.allConfiguredModels.isEmpty ? "" : " · \(prov.allConfiguredModels.joined(separator: ", "))")")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -459,6 +462,16 @@ struct ProxyTabView: View {
                     }
 
                     Spacer()
+
+                    Button {
+                        beginEditProvider(prov)
+                        showAddProvider = true
+                    } label: {
+                        Image(systemName: "pencil")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .help("Edit provider settings and models")
 
                     Button {
                         Task { await engine.fetchModels(forProviderId: prov.id) }
@@ -609,9 +622,11 @@ struct ProxyTabView: View {
                                 .font(.system(size: 10, weight: .bold, design: .monospaced))
                                 .foregroundStyle(log.statusCode < 300 ? .green : .orange)
                                 .frame(width: 30, alignment: .leading)
-                            Text(log.requestedModel)
+                            let shownModel = log.resolvedModel.isEmpty ? log.requestedModel : log.resolvedModel
+                            Text(shownModel)
                                 .font(.system(size: 11, weight: .medium, design: .monospaced))
                                 .lineLimit(1)
+                                .help(log.requestedModel == shownModel ? shownModel : "Requested: \(log.requestedModel) → Resolved: \(shownModel)")
                             Image(systemName: "arrow.right")
                                 .font(.system(size: 9))
                                 .foregroundStyle(.tertiary)
@@ -647,35 +662,41 @@ struct ProxyTabView: View {
     // MARK: - Sheets
 
     private var addProviderSheet: some View {
-        VStack(alignment: .leading, spacing: 12) {
-            Text("Add Custom API Provider")
+        let isEditing = editingProviderId != nil
+        return VStack(alignment: .leading, spacing: 12) {
+            Text(isEditing ? "Edit Custom API Provider" : "Add Custom API Provider")
                 .font(.system(size: 15, weight: .semibold))
 
-            HStack(spacing: 6) {
-                Text("Presets:")
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                Button("DeepSeek") {
-                    provName = "DeepSeek"
-                    provProtocol = .openai
-                    provBaseURL = "https://api.deepseek.com"
-                    provDefaultModel = "deepseek-v4-pro"
+            if !isEditing {
+                HStack(spacing: 6) {
+                    Text("Presets:")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.secondary)
+                    Button("DeepSeek") {
+                        provName = "DeepSeek"
+                        provProtocol = .openai
+                        provBaseURL = "https://api.deepseek.com"
+                        provDefaultModel = "deepseek-v4-pro"
+                        provExtraModels = "deepseek-flash"
+                    }
+                    .controlSize(.mini)
+                    Button("OpenRouter") {
+                        provName = "OpenRouter"
+                        provProtocol = .openai
+                        provBaseURL = "https://openrouter.ai/api/v1"
+                        provDefaultModel = "anthropic/claude-sonnet-4"
+                        provExtraModels = ""
+                    }
+                    .controlSize(.mini)
+                    Button("Anthropic API") {
+                        provName = "Anthropic Custom"
+                        provProtocol = .anthropic
+                        provBaseURL = "https://api.anthropic.com"
+                        provDefaultModel = "claude-opus-5-5"
+                        provExtraModels = "claude-sonnet-5-5"
+                    }
+                    .controlSize(.mini)
                 }
-                .controlSize(.mini)
-                Button("OpenRouter") {
-                    provName = "OpenRouter"
-                    provProtocol = .openai
-                    provBaseURL = "https://openrouter.ai/api/v1"
-                    provDefaultModel = "anthropic/claude-sonnet-4"
-                }
-                .controlSize(.mini)
-                Button("Anthropic API") {
-                    provName = "Anthropic Custom"
-                    provProtocol = .anthropic
-                    provBaseURL = "https://api.anthropic.com"
-                    provDefaultModel = "claude-sonnet-4-5"
-                }
-                .controlSize(.mini)
             }
 
             Form {
@@ -690,6 +711,8 @@ struct ProxyTabView: View {
                 SecureField("API Key", text: $provAPIKey)
                 TextField("Default Model", text: $provDefaultModel)
                     .font(.system(size: 12, design: .monospaced))
+                TextField("Extra Models (comma-separated)", text: $provExtraModels, prompt: Text("e.g. claude-sonnet-5-5, claude-haiku-5-5"))
+                    .font(.system(size: 12, design: .monospaced))
             }
             .formStyle(.grouped)
 
@@ -697,15 +720,26 @@ struct ProxyTabView: View {
                 Spacer()
                 Button("Cancel") { showAddProvider = false }
                     .keyboardShortcut(.cancelAction)
-                Button("Add") {
+                Button(isEditing ? "Save" : "Add") {
+                    let parsedModels = provExtraModels
+                        .components(separatedBy: CharacterSet(charactersIn: ",\n"))
+                        .map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }
+                        .filter { !$0.isEmpty }
                     let p = CustomAPIProvider(
+                        id: editingProviderId ?? UUID().uuidString.lowercased(),
                         name: provName.trimmingCharacters(in: .whitespacesAndNewlines),
                         protocolKind: provProtocol,
                         baseURL: provBaseURL.trimmingCharacters(in: .whitespacesAndNewlines),
                         apiKey: provAPIKey.trimmingCharacters(in: .whitespacesAndNewlines),
-                        defaultModel: provDefaultModel.trimmingCharacters(in: .whitespacesAndNewlines)
+                        defaultModel: provDefaultModel.trimmingCharacters(in: .whitespacesAndNewlines),
+                        models: parsedModels,
+                        enabled: isEditing ? provEnabled : true
                     )
-                    engine.addProvider(p)
+                    if isEditing {
+                        engine.updateProvider(p)
+                    } else {
+                        engine.addProvider(p)
+                    }
                     showAddProvider = false
                 }
                 .buttonStyle(.borderedProminent)
@@ -715,7 +749,7 @@ struct ProxyTabView: View {
             }
         }
         .padding(18)
-        .frame(width: 440)
+        .frame(width: 460)
     }
 
     private var addRouteSheet: some View {
@@ -785,10 +819,27 @@ struct ProxyTabView: View {
     }
 
     private func resetProviderForm() {
+        editingProviderId = nil
         provName = ""
         provProtocol = .openai
         provBaseURL = ""
         provAPIKey = ""
         provDefaultModel = ""
+        provExtraModels = ""
+        provEnabled = true
+    }
+
+    private func beginEditProvider(_ prov: CustomAPIProvider) {
+        editingProviderId = prov.id
+        provName = prov.name
+        provProtocol = prov.protocolKind
+        provBaseURL = prov.baseURL
+        provAPIKey = prov.apiKey
+        provDefaultModel = prov.defaultModel
+        let defLower = prov.defaultModel.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        provExtraModels = prov.models
+            .filter { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != defLower }
+            .joined(separator: ", ")
+        provEnabled = prov.enabled
     }
 }

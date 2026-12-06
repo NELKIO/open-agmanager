@@ -814,6 +814,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         let requestedModel = (bodyObj["model"] as? String) ?? ""
+        let requestedEffort = ProxyTranslators.extractRequestedEffort(from: bodyObj)
         let isStream = (bodyObj["stream"] as? Bool) == true
         let route = config.resolveRoute(for: requestedModel)
 
@@ -825,6 +826,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
             let resolvedModel = ProxyTranslators.resolveAntigravityModel(
                 route.mappedModel,
+                effort: requestedEffort,
                 defaultModel: config.defaultAntigravityModel
             )
             await handleAntigravityRequest(
@@ -853,6 +855,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 bodyObj: bodyObj,
                 requestedModel: requestedModel.isEmpty ? resolvedModel : requestedModel,
                 resolvedModel: resolvedModel,
+                requestedEffort: requestedEffort,
                 isAnthropic: isAnthropic,
                 isStream: isStream,
                 path: cleanPath,
@@ -866,6 +869,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 originalHeaders: req.headers,
                 requestedModel: requestedModel,
                 mappedModel: route.mappedModel,
+                requestedEffort: requestedEffort,
                 isAnthropic: isAnthropic,
                 isStream: isStream,
                 path: cleanPath,
@@ -1138,17 +1142,20 @@ public final class LocalProxyServer: @unchecked Sendable {
         bodyObj: [String: Any],
         requestedModel: String,
         resolvedModel: String,
+        requestedEffort: String? = nil,
         isAnthropic: Bool,
         isStream: Bool,
         path: String,
         startTime: CFAbsoluteTime
     ) async {
+        let codexEffort = CodexTranslators.resolveReasoningEffort(requestedEffort, model: resolvedModel)
+        let loggedModel = codexEffort.map { "\(resolvedModel) (\($0))" } ?? resolvedModel
         var auth: CodexAuthData
         do {
             auth = try await codexStore.ensureFreshAuth()
         } catch {
             await writeErrorJSON(to: client, status: 401, message: error.localizedDescription, isAnthropic: isAnthropic)
-            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: "Native Codex", status: 401, startTime: startTime, error: error.localizedDescription)
+            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: "Native Codex", status: 401, startTime: startTime, error: error.localizedDescription)
             return
         }
 
@@ -1188,7 +1195,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     }
                     let errStr = String(data: initialErrData, encoding: .utf8) ?? "Codex HTTP 401"
                     await writeErrorJSON(to: client, status: 401, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
-                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: routeLabel, status: 401, startTime: startTime, error: String(errStr.prefix(120)))
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 401, startTime: startTime, error: String(errStr.prefix(120)))
                     return
                 }
 
@@ -1196,7 +1203,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     let errData = await Self.collectErrorBody(from: stream)
                     let errStr = String(data: errData, encoding: .utf8) ?? "Codex HTTP \(status)"
                     await writeErrorJSON(to: client, status: status, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
-                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: routeLabel, status: status, startTime: startTime, error: String(errStr.prefix(120)))
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: status, startTime: startTime, error: String(errStr.prefix(120)))
                     return
                 }
 
@@ -1231,7 +1238,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                         method: "POST",
                         path: path,
                         reqModel: requestedModel,
-                        resModel: resolvedModel,
+                        resModel: loggedModel,
                         route: routeLabel,
                         status: completed ? 200 : 499,
                         startTime: startTime,
@@ -1255,7 +1262,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                         method: "POST",
                         path: path,
                         reqModel: requestedModel,
-                        resModel: resolvedModel,
+                        resModel: loggedModel,
                         route: routeLabel,
                         status: completed ? 200 : 499,
                         startTime: startTime,
@@ -1270,7 +1277,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 } else {
                     await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
                 }
-                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: routeLabel, status: 502, startTime: startTime, error: error.localizedDescription)
+                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 502, startTime: startTime, error: error.localizedDescription)
                 return
             }
         }
@@ -1285,6 +1292,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         originalHeaders: [String: String],
         requestedModel: String,
         mappedModel: String,
+        requestedEffort: String? = nil,
         isAnthropic: Bool,
         isStream: Bool,
         path: String,
@@ -1315,6 +1323,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         let effectiveModel = mappedModel.isEmpty ? provider.defaultModel : mappedModel
+        let loggedModel = requestedEffort.map { "\(effectiveModel) (\($0))" } ?? effectiveModel
         let forwardBody: [String: Any]
         if !needsCrossTranslation {
             var copy = isAnthropic
@@ -1362,7 +1371,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     } else {
                         await writeJSONResponse(to: client, status: status, body: errData)
                     }
-                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: status, startTime: startTime, error: "Upstream HTTP \(status)")
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, error: "Upstream HTTP \(status)")
                     return
                 }
                 guard await writeSSEHeaders(to: client) else { return }
@@ -1457,7 +1466,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     method: "POST",
                     path: path,
                     reqModel: requestedModel,
-                    resModel: effectiveModel,
+                    resModel: loggedModel,
                     route: provider.name,
                     status: completed ? status : 499,
                     startTime: startTime,
@@ -1474,7 +1483,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     } else {
                         await writeJSONResponse(to: client, status: status, body: data)
                     }
-                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: status, startTime: startTime, error: "Upstream HTTP \(status)")
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, error: "Upstream HTTP \(status)")
                     return
                 }
                 var usage = UsageTracker()
@@ -1488,7 +1497,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     outData = ProxyTranslators.anthropicResponseToOpenAI(data, requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
                 }
                 await writeJSONResponse(to: client, status: status, body: outData)
-                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: status, startTime: startTime, usage: usage)
+                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, usage: usage)
             }
         } catch {
             if sseHeadersSent {
@@ -1496,7 +1505,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             } else {
                 await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
             }
-            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: effectiveModel, route: provider.name, status: 502, startTime: startTime, error: error.localizedDescription)
+            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: 502, startTime: startTime, error: error.localizedDescription)
         }
     }
 

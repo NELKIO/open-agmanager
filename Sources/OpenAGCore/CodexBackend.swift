@@ -326,6 +326,22 @@ public enum CodexTranslators {
         return defaultModel
     }
 
+    public static func resolveReasoningEffort(_ requestedEffort: String?, model: String) -> String? {
+        guard let requestedEffort, let norm = ProxyTranslators.normalizeEffortLevel(requestedEffort) else {
+            return nil
+        }
+        let lower = model.lowercased()
+        let supportsMax = lower.hasPrefix("gpt-6") || lower.hasPrefix("gpt-5.6") || lower.contains("codex-auto-review")
+        switch norm {
+        case "none", "low": return "low"
+        case "medium": return "medium"
+        case "high": return "high"
+        case "xhigh": return "xhigh"
+        case "max": return supportsMax ? "max" : "xhigh"
+        default: return nil
+        }
+    }
+
     public static func anthropicToCodexResponses(_ body: [String: Any], resolvedModel: String) -> [String: Any] {
         var instructions = ""
         if let sysStr = body["system"] as? String, !sysStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
@@ -421,6 +437,12 @@ public enum CodexTranslators {
             "store": false,
             "stream": true
         ]
+        if let effort = resolveReasoningEffort(ProxyTranslators.extractRequestedEffort(from: body), model: resolvedModel) {
+            payload["reasoning"] = [
+                "effort": effort,
+                "summary": "auto"
+            ]
+        }
 
         if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
             let codexTools: [[String: Any]] = tools.compactMap { t in
@@ -516,6 +538,12 @@ public enum CodexTranslators {
             "store": false,
             "stream": true
         ]
+        if let effort = resolveReasoningEffort(ProxyTranslators.extractRequestedEffort(from: body), model: resolvedModel) {
+            payload["reasoning"] = [
+                "effort": effort,
+                "summary": "auto"
+            ]
+        }
         if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
             let codexTools: [[String: Any]] = tools.compactMap { t in
                 guard let fn = t["function"] as? [String: Any],

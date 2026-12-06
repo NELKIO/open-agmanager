@@ -586,6 +586,92 @@ struct OpenAGCoreTests {
         #expect(cfg.resolveRoute(for: "claude-opus-5-5").targetId == "skd")
     }
 
+    // MARK: - 11. Claude Code Effort Slider Propagation & Multi-Model SKD Routing
+
+    @Test("Effort extraction and translation for Antigravity, Codex, OpenAI, and multi-model SKD catalog")
+    func effortPropagationAndMultiModelSKD() {
+        // 1. Effort extraction priority
+        #expect(ProxyTranslators.extractRequestedEffort(from: ["output_config": ["effort": "xhigh"]]) == "xhigh")
+        #expect(ProxyTranslators.extractRequestedEffort(from: [
+            "output_config": ["effort": "low"],
+            "messages": [["role": "user", "content": "hi", "output_config": ["effort": "medium"]]]
+        ]) == "medium")
+        #expect(ProxyTranslators.extractRequestedEffort(from: [
+            "output_config": ["effort": "high"],
+            "thinking": ["type": "disabled"]
+        ]) == "none")
+        #expect(ProxyTranslators.extractRequestedEffort(from: [
+            "thinking": ["type": "enabled", "budget_tokens": 2048]
+        ]) == "low")
+        #expect(ProxyTranslators.extractRequestedEffort(from: ["reasoning_effort": "medium"]) == "medium")
+
+        // 2. Antigravity model suffix mapping + per-family xhigh clamping
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon-high", effort: "low") == "gemini-4-neon-low")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon-high", effort: "medium") == "gemini-4-neon-medium")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon-high", effort: "xhigh") == "gemini-4-neon-xhigh")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon-high", effort: "max") == "gemini-4-neon-xhigh")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-hydrogen-high", effort: "xhigh") == "gemini-4-hydrogen-xhigh")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-carbon-high", effort: "xhigh") == "gemini-4-carbon-high")
+        #expect(ProxyTranslators.resolveAntigravityModel("claude-opus-5-5-high", effort: "xhigh") == "claude-opus-5-5-high")
+        #expect(ProxyTranslators.resolveAntigravityModel("claude-sonnet-5-5-high", effort: "medium") == "claude-sonnet-5-5-medium")
+        #expect(ProxyTranslators.resolveAntigravityModel("claude-sonnet-5-5-high", effort: "none") == "claude-sonnet-5-5-low")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-3-flash", effort: "low") == "gemini-3-flash")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-hydrogen-low", effort: nil) == "gemini-4-hydrogen-low")
+
+        // 3. Codex Responses API reasoning.effort mapping & clamping
+        let codexHigh = CodexTranslators.anthropicToCodexResponses([
+            "model": "gpt-6.2-sol",
+            "output_config": ["effort": "xhigh"],
+            "messages": [["role": "user", "content": "hi"]]
+        ], resolvedModel: "gpt-6.2-sol")
+        let reasoning62 = codexHigh["reasoning"] as? [String: Any]
+        #expect((reasoning62?["effort"] as? String) == "xhigh")
+        #expect((reasoning62?["summary"] as? String) == "auto")
+
+        #expect(CodexTranslators.resolveReasoningEffort("max", model: "gpt-6.2-sol") == "max")
+        #expect(CodexTranslators.resolveReasoningEffort("max", model: "gpt-5.4") == "xhigh")
+        #expect(CodexTranslators.resolveReasoningEffort("none", model: "gpt-6.2-astra") == "low")
+
+        // 4. OpenAI cross-protocol forwards reasoning_effort for non-DeepSeek only
+        let orReq = ProxyTranslators.anthropicRequestToOpenAI([
+            "output_config": ["effort": "medium"],
+            "messages": [["role": "user", "content": "hi"]]
+        ], model: "openai/o3-mini", stream: false)
+        #expect((orReq["reasoning_effort"] as? String) == "medium")
+        let dsReq = ProxyTranslators.anthropicRequestToOpenAI([
+            "output_config": ["effort": "medium"],
+            "messages": [["role": "user", "content": "hi"]]
+        ], model: "deepseek-v4-pro", stream: false)
+        #expect(dsReq["reasoning_effort"] == nil)
+
+        // 5. Catalog behavesAs & SKD Opus + Sonnet coexistence with Antigravity
+        let skd = CustomAPIProvider(
+            id: "skd-1",
+            name: "SKD API #1",
+            protocolKind: .anthropic,
+            baseURL: "https://relay.example.com",
+            apiKey: "k",
+            defaultModel: "claude-opus-5-5",
+            models: ["claude-sonnet-5-5"],
+            enabled: true
+        )
+        let cfg = ProxyConfig(antigravityEnabled: true, codexEnabled: true, providers: [skd])
+        let cat = cfg.catalogModels()
+        #expect(cat.first(where: { $0.id == "gemini-4-hydrogen-high" })?.behavesAs == "claude-opus-4-8")
+        #expect(cat.first(where: { $0.id == "gpt-6.2-astra" })?.behavesAs == "claude-opus-4-8")
+        #expect(cat.first(where: { $0.id == "gemini-3-flash" })?.behavesAs == "claude-haiku-4-5")
+        let skdSonnet = cat.first(where: { $0.id == "claude-sonnet-5-5" })
+        #expect(skdSonnet?.name == "Claude Sonnet 5.5")
+        #expect(skdSonnet?.providerLabel == "SKD API #1")
+        #expect(skdSonnet?.behavesAs == "claude-sonnet-5-5")
+
+        // Exact routes without collision between SKD and Antigravity
+        #expect(cfg.resolveRoute(for: "claude-opus-5-5").targetId == "skd-1")
+        #expect(cfg.resolveRoute(for: "claude-sonnet-5-5").targetId == "skd-1")
+        #expect(cfg.resolveRoute(for: "claude-opus-5-5-high").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "claude-sonnet-5-5-high").targetId == ProxyConfig.antigravityTargetId)
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {

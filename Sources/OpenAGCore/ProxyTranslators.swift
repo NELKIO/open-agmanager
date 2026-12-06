@@ -2,45 +2,162 @@ import Foundation
 
 public enum ProxyTranslators {
 
-    // MARK: - Model Alias Resolution
+    // MARK: - Effort Extraction & Model Alias Resolution
 
-    public static func resolveAntigravityModel(_ requested: String, defaultModel: String = "claude-sonnet-5-5-high") -> String {
+    /// Extracts requested reasoning effort from Anthropic (`output_config.effort`, per-turn `messages[].output_config.effort`,
+    /// `thinking`) or OpenAI (`reasoning_effort`, `reasoning.effort`) request payloads.
+    /// Returns one of `"none"`, `"low"`, `"medium"`, `"high"`, `"xhigh"`, `"max"`, or `nil` if unspecified.
+    public static func extractRequestedEffort(from body: [String: Any]) -> String? {
+        // Explicit thinking disabled always maps to "none"
+        if let thinking = body["thinking"] as? [String: Any],
+           let tType = (thinking["type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+           tType == "disabled" {
+            return "none"
+        }
+
+        // 1. Latest per-turn Anthropic effort (Claude 5.5 per_turn_effort)
+        if let messages = body["messages"] as? [[String: Any]] {
+            for msg in messages.reversed() {
+                if let oc = msg["output_config"] as? [String: Any],
+                   let raw = oc["effort"] as? String,
+                   let norm = normalizeEffortLevel(raw) {
+                    return norm
+                }
+            }
+        }
+
+        // 2. Top-level Anthropic output_config.effort (Claude Code /model slider & /effort)
+        if let oc = body["output_config"] as? [String: Any],
+           let raw = oc["effort"] as? String,
+           let norm = normalizeEffortLevel(raw) {
+            return norm
+        }
+
+        // 3. OpenAI / Responses API reasoning effort fields
+        if let raw = body["reasoning_effort"] as? String,
+           let norm = normalizeEffortLevel(raw) {
+            return norm
+        }
+        if let reasoning = body["reasoning"] as? [String: Any],
+           let raw = reasoning["effort"] as? String,
+           let norm = normalizeEffortLevel(raw) {
+            return norm
+        }
+
+        // 4. Legacy Anthropic thinking.budget_tokens fallback
+        if let thinking = body["thinking"] as? [String: Any],
+           (thinking["type"] as? String)?.lowercased() == "enabled",
+           let budget = (thinking["budget_tokens"] as? NSNumber)?.intValue, budget > 0 {
+            if budget <= 4096 { return "low" }
+            if budget <= 12000 { return "medium" }
+            if budget <= 28000 { return "high" }
+            return "xhigh"
+        }
+
+        return nil
+    }
+
+    public static func normalizeEffortLevel(_ raw: String) -> String? {
+        switch raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() {
+        case "none", "off", "disabled": return "none"
+        case "minimal", "low": return "low"
+        case "medium", "med": return "medium"
+        case "high": return "high"
+        case "xhigh", "extra_high", "extra-high": return "xhigh"
+        case "max", "ultra": return "max"
+        default: return nil
+        }
+    }
+
+    public static func resolveAntigravityModel(
+        _ requested: String,
+        effort: String? = nil,
+        defaultModel: String = "claude-sonnet-5-5-high"
+    ) -> String {
         let trimmed = requested.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty else { return defaultModel }
+        guard !trimmed.isEmpty else {
+            return applyAntigravityEffort(to: defaultModel, effort: effort)
+        }
         let lower = trimmed.lowercased()
 
+        // Strip trailing [1m] style context suffix if present
+        let cleanLower: String
+        if let bracket = lower.firstIndex(of: "[") {
+            cleanLower = String(lower[..<bracket])
+        } else {
+            cleanLower = lower
+        }
+
         // Already includes explicit effort suffix
-        let effortSuffixes = ["-low", "-medium", "-high", "-xhigh"]
-        if effortSuffixes.contains(where: { lower.hasSuffix($0) }) {
-            return lower
+        let effortSuffixes = ["-xhigh", "-high", "-medium", "-low"]
+        if effortSuffixes.contains(where: { cleanLower.hasSuffix($0) }) {
+            return applyAntigravityEffort(to: cleanLower, effort: effort)
         }
 
-        // Exact known base families -> default to -high
-        switch lower {
-        case "gemini-4-neon": return "gemini-4-neon-high"
-        case "gemini-4-carbon": return "gemini-4-carbon-high"
-        case "gemini-4-hydrogen": return "gemini-4-hydrogen-high"
-        case "claude-opus-5-5", "opus": return "claude-opus-5-5-high"
-        case "claude-sonnet-5-5", "sonnet": return "claude-sonnet-5-5-high"
-        case "haiku": return "gemini-3-flash"
-        case "gemini-3-flash": return "gemini-3-flash"
-        default: break
+        let resolvedBase: String
+        switch cleanLower {
+        case "gemini-4-neon": resolvedBase = "gemini-4-neon-high"
+        case "gemini-4-carbon": resolvedBase = "gemini-4-carbon-high"
+        case "gemini-4-hydrogen": resolvedBase = "gemini-4-hydrogen-high"
+        case "claude-opus-5-5", "opus": resolvedBase = "claude-opus-5-5-high"
+        case "claude-sonnet-5-5", "sonnet": resolvedBase = "claude-sonnet-5-5-high"
+        case "haiku", "gemini-3-flash": return "gemini-3-flash"
+        default:
+            if cleanLower.contains("claude") && cleanLower.contains("opus") {
+                resolvedBase = "claude-opus-5-5-high"
+            } else if cleanLower.contains("claude") && cleanLower.contains("sonnet") {
+                resolvedBase = "claude-sonnet-5-5-high"
+            } else if cleanLower.contains("claude") && cleanLower.contains("haiku") {
+                return "gemini-3-flash"
+            } else if cleanLower.hasPrefix("gemini-4-neon") {
+                resolvedBase = "gemini-4-neon-high"
+            } else if cleanLower.hasPrefix("gemini-4-carbon") {
+                resolvedBase = "gemini-4-carbon-high"
+            } else if cleanLower.hasPrefix("gemini-4-hydrogen") {
+                resolvedBase = "gemini-4-hydrogen-high"
+            } else {
+                return trimmed
+            }
+        }
+        return applyAntigravityEffort(to: resolvedBase, effort: effort)
+    }
+
+    /// Maps a requested effort level (`none`/`low`/`medium`/`high`/`xhigh`/`max`) onto the
+    /// exact thinking-level suffixes supported by each Antigravity model family.
+    private static func applyAntigravityEffort(to resolvedWithSuffix: String, effort: String?) -> String {
+        guard let effort, let normalized = normalizeEffortLevel(effort) else {
+            return resolvedWithSuffix
+        }
+        let lower = resolvedWithSuffix.lowercased()
+        if lower == "gemini-3-flash" { return "gemini-3-flash" }
+
+        var family = lower
+        for suffix in ["-xhigh", "-high", "-medium", "-low"] {
+            if family.hasSuffix(suffix) {
+                family = String(family.dropLast(suffix.count))
+                break
+            }
         }
 
-        if lower.contains("claude") && lower.contains("opus") {
-            return "claude-opus-5-5-high"
-        }
-        if lower.contains("claude") && lower.contains("sonnet") {
-            return "claude-sonnet-5-5-high"
-        }
-        if lower.contains("claude") && lower.contains("haiku") {
-            return "gemini-3-flash"
-        }
-        if lower.hasPrefix("gemini-4-neon") { return "gemini-4-neon-high" }
-        if lower.hasPrefix("gemini-4-carbon") { return "gemini-4-carbon-high" }
-        if lower.hasPrefix("gemini-4-hydrogen") { return "gemini-4-hydrogen-high" }
+        // Antigravity live-verified thinking levels:
+        // - gemini-4-neon & gemini-4-hydrogen: low, medium, high, xhigh
+        // - gemini-4-carbon, claude-opus-5-5, claude-sonnet-5-5: low, medium, high
+        let supportsXHigh = (family == "gemini-4-neon" || family == "gemini-4-hydrogen")
+        let isEffortFamily = supportsXHigh
+            || family == "gemini-4-carbon"
+            || family == "claude-opus-5-5"
+            || family == "claude-sonnet-5-5"
+        guard isEffortFamily else { return resolvedWithSuffix }
 
-        return trimmed
+        let targetSuffix: String
+        switch normalized {
+        case "none", "low": targetSuffix = "low"
+        case "medium": targetSuffix = "medium"
+        case "high": targetSuffix = "high"
+        case "xhigh", "max": targetSuffix = supportsXHigh ? "xhigh" : "high"
+        default: targetSuffix = "high"
+        }
+        return "\(family)-\(targetSuffix)"
     }
 
     // MARK: - JSON Schema Sanitizer for Gemini functionDeclarations
@@ -917,6 +1034,16 @@ public enum ProxyTranslators {
         if !isReasoner {
             if let temp = (body["temperature"] as? NSNumber)?.doubleValue { req["temperature"] = temp }
             if let topP = (body["top_p"] as? NSNumber)?.doubleValue { req["top_p"] = topP }
+        }
+        // Forward reasoning effort to OpenAI-compatible reasoning models (excluding DeepSeek which selects reasoning by model ID)
+        if !lowerModel.hasPrefix("deepseek"), let effort = extractRequestedEffort(from: body), effort != "none" {
+            let mappedEffort: String
+            switch effort {
+            case "low": mappedEffort = "low"
+            case "medium": mappedEffort = "medium"
+            default: mappedEffort = "high"
+            }
+            req["reasoning_effort"] = mappedEffort
         }
         if let stops = body["stop_sequences"] as? [String], !stops.isEmpty { req["stop"] = stops }
         if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {

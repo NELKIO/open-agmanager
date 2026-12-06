@@ -308,21 +308,24 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         }
 
         if antigravityEnabled {
+            // Gemini 4 Neon & Hydrogen support low/medium/high/xhigh -> claude-opus-4-8 enables full effort slider including xhigh
             add(CatalogModel(id: "gemini-4-neon-high", name: "Gemini 4 Neon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
+            // Gemini 4 Carbon & Antigravity Claude 5.5 support low/medium/high -> claude-sonnet-4-6 / claude-opus-4-6 enables low/medium/high/max slider
             add(CatalogModel(id: "gemini-4-carbon-high", name: "Gemini 4 Carbon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
-            add(CatalogModel(id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
-            add(CatalogModel(id: "claude-opus-5-5-high", name: "Claude Opus 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
+            add(CatalogModel(id: "gemini-4-hydrogen-high", name: "Gemini 4 Hydrogen", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
+            add(CatalogModel(id: "claude-opus-5-5-high", name: "Claude Opus 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-6"), trackAGFamily: true)
             add(CatalogModel(id: "claude-sonnet-5-5-high", name: "Claude Sonnet 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
-            add(CatalogModel(id: "gemini-3-flash", name: "Gemini 3 Flash", providerLabel: "Antigravity", reasoning: false, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
+            add(CatalogModel(id: "gemini-3-flash", name: "Gemini 3 Flash", providerLabel: "Antigravity", reasoning: false, behavesAs: "claude-haiku-4-5"), trackAGFamily: true)
         }
 
         if codexEnabled {
+            // All Codex models support low/medium/high/xhigh(/max) via Responses API `reasoning.effort`
             add(CatalogModel(id: "gpt-6.2-sol", name: "GPT 6.2 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
-            add(CatalogModel(id: "gpt-6.2-astra", name: "GPT 6.2 Astra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
-            add(CatalogModel(id: "gpt-6.1-sol", name: "GPT 6.1 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
-            add(CatalogModel(id: "gpt-6-luna", name: "GPT 6 Luna", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
-            add(CatalogModel(id: "gpt-5.4", name: "GPT 5.4", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
-            add(CatalogModel(id: "gpt-5.3-codex", name: "GPT 5.3 Codex", providerLabel: "Codex", reasoning: true, behavesAs: "claude-sonnet-4-6"))
+            add(CatalogModel(id: "gpt-6.2-astra", name: "GPT 6.2 Astra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
+            add(CatalogModel(id: "gpt-6.1-sol", name: "GPT 6.1 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
+            add(CatalogModel(id: "gpt-6-luna", name: "GPT 6 Luna", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
+            add(CatalogModel(id: "gpt-5.4", name: "GPT 5.4", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
+            add(CatalogModel(id: "gpt-5.3-codex", name: "GPT 5.3 Codex", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
         }
 
         for prov in providers where prov.enabled {
@@ -340,13 +343,39 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
                 if isDeepSeek && (lower == "deepseek-chat" || lower == "deepseek-reasoner") {
                     continue
                 }
-                let isReasoning = lower.contains("reasoner") || lower.contains("v4-pro") || lower.contains("opus") || lower.contains("sonnet") || lower.contains("gpt-6") || lower.contains("gemini-4") || lower.contains("r1")
-                let behaves = (lower.contains("opus") || lower.contains("v4-pro") || lower.contains("reasoner") || lower.contains("6.2-sol")) ? "claude-opus-4-8" : "claude-sonnet-4-6"
+                let isReasoning = lower.contains("reasoner") || lower.contains("v4-pro") || lower.contains("opus") || lower.contains("sonnet") || lower.contains("haiku-5-5") || lower.contains("gpt-6") || lower.contains("gpt-5") || lower.contains("gemini-4") || lower.contains("r1") || lower.contains("o3") || lower.contains("o4")
+                let behaves: String
+                switch lower {
+                case "claude-opus-5-5": behaves = "claude-opus-5-5"
+                case "claude-sonnet-5-5": behaves = "claude-sonnet-5-5"
+                case "claude-haiku-5-5": behaves = "claude-haiku-5-5"
+                case "claude-opus-4-8": behaves = "claude-opus-4-8"
+                case "claude-opus-4-7": behaves = "claude-opus-4-7"
+                case "claude-opus-4-6": behaves = "claude-opus-4-6"
+                case "claude-sonnet-4-6": behaves = "claude-sonnet-4-6"
+                case "claude-haiku-4-5": behaves = "claude-haiku-4-5"
+                default:
+                    if lower.contains("opus") || lower.contains("v4-pro") || lower.contains("reasoner") || lower.contains("gpt-6") || lower.contains("gpt-5") || lower.contains("o3") || lower.contains("o4") {
+                        behaves = "claude-opus-4-8"
+                    } else if lower.contains("haiku") || lower.contains("flash") {
+                        behaves = "claude-haiku-4-5"
+                    } else {
+                        behaves = "claude-sonnet-4-6"
+                    }
+                }
                 let niceName: String
-                if lower == "deepseek-v4-pro" { niceName = "DeepSeek V4 Pro" }
-                else if lower == "deepseek-flash" { niceName = "DeepSeek V4.1 Flash" }
-                else if lower == "claude-opus-5-5" { niceName = "Claude Opus 5.5" }
-                else { niceName = m }
+                switch lower {
+                case "deepseek-v4-pro": niceName = "DeepSeek V4 Pro"
+                case "deepseek-flash": niceName = "DeepSeek V4.1 Flash"
+                case "claude-opus-5-5": niceName = "Claude Opus 5.5"
+                case "claude-sonnet-5-5": niceName = "Claude Sonnet 5.5"
+                case "claude-haiku-5-5": niceName = "Claude Haiku 5.5"
+                case "claude-opus-4-8": niceName = "Claude Opus 4.8"
+                case "claude-opus-4-7": niceName = "Claude Opus 4.7"
+                case "claude-opus-4-6": niceName = "Claude Opus 4.6"
+                case "claude-sonnet-4-6": niceName = "Claude Sonnet 4.6"
+                default: niceName = m
+                }
                 add(CatalogModel(id: m, name: niceName, providerLabel: prov.name, reasoning: isReasoning, behavesAs: behaves))
             }
         }

@@ -280,6 +280,14 @@ final class ProxyEngine: ObservableObject {
         logSink(.success, "Added custom provider '\(provider.name)' (\(provider.protocolKind.displayName))")
     }
 
+    func updateProvider(_ updated: CustomAPIProvider) {
+        guard let idx = config.providers.firstIndex(where: { $0.id == updated.id }) else { return }
+        config.providers[idx] = updated
+        persistConfig()
+        flashBanner("Updated '\(updated.name)' (\(updated.allConfiguredModels.count) model(s))")
+        logSink(.success, "Updated custom provider '\(updated.name)' (models: \(updated.allConfiguredModels.joined(separator: ", ")))")
+    }
+
     func fetchModels(forProviderId id: String) async {
         guard let provider = config.providers.first(where: { $0.id == id }) else { return }
         guard !fetchingProviderIds.contains(id) else { return }
