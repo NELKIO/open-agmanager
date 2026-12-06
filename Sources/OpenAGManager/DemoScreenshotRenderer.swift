@@ -2,12 +2,55 @@ import SwiftUI
 import AppKit
 import OpenAGCore
 
+private final class KeyRenderWindow: NSWindow {
+    override var canBecomeKey: Bool { true }
+    override var canBecomeMain: Bool { true }
+}
+
+@MainActor
+private final class ScreenshotRenderDelegate: NSObject, NSApplicationDelegate {
+    let outputDir: String
+    private var didStart = false
+
+    init(outputDir: String) {
+        self.outputDir = outputDir
+    }
+
+    func applicationDidFinishLaunching(_ notification: Notification) {
+        NSApp.setActivationPolicy(.regular)
+        NSApp.appearance = NSAppearance(named: .darkAqua)
+        NSRunningApplication.current.activate(options: [.activateAllWindows, .activateIgnoringOtherApps])
+        NSApp.activate(ignoringOtherApps: true)
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.35) { [weak self] in
+            self?.runCapture()
+        }
+    }
+
+    func applicationDidBecomeActive(_ notification: Notification) {
+        DispatchQueue.main.asyncAfter(deadline: .now() + 0.15) { [weak self] in
+            self?.runCapture()
+        }
+    }
+
+    private func runCapture() {
+        guard !didStart else { return }
+        didStart = true
+        DemoScreenshotRenderer.captureAllNow(to: outputDir)
+        NSApp.terminate(nil)
+    }
+}
+
 @MainActor
 enum DemoScreenshotRenderer {
     static func renderAll(to outputDir: String) {
         let app = NSApplication.shared
-        app.setActivationPolicy(.prohibited)
+        let delegate = ScreenshotRenderDelegate(outputDir: outputDir)
+        app.delegate = delegate
+        app.setActivationPolicy(.regular)
+        app.run()
+    }
 
+    fileprivate static func captureAllNow(to outputDir: String) {
         let outURL = URL(fileURLWithPath: outputDir, isDirectory: true)
         try? FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
 
@@ -71,13 +114,14 @@ enum DemoScreenshotRenderer {
             .frame(width: size.width, height: size.height)
             .environment(\.colorScheme, .dark)
             .environment(\.locale, Locale(identifier: "en_US"))
+            .environment(\.controlActiveState, .key)
 
         let hosting = NSHostingView(rootView: root)
         hosting.appearance = dark
         hosting.frame = CGRect(origin: .zero, size: size)
 
-        let window = NSWindow(
-            contentRect: CGRect(origin: CGPoint(x: -5000, y: -5000), size: size),
+        let window = KeyRenderWindow(
+            contentRect: CGRect(origin: CGPoint(x: 40, y: 40), size: size),
             styleMask: [.borderless],
             backing: .buffered,
             defer: false
@@ -85,12 +129,14 @@ enum DemoScreenshotRenderer {
         window.appearance = dark
         window.backgroundColor = NSColor(calibratedRed: 0.11, green: 0.11, blue: 0.13, alpha: 1.0)
         window.contentView = hosting
-        window.orderBack(nil)
+        NSApp.activate(ignoringOtherApps: true)
+        window.makeKeyAndOrderFront(nil)
 
         hosting.layoutSubtreeIfNeeded()
-        RunLoop.main.run(until: Date().addingTimeInterval(0.18))
+        RunLoop.main.run(until: Date().addingTimeInterval(0.25))
         hosting.layoutSubtreeIfNeeded()
         hosting.displayIfNeeded()
+        print("Render \(fileURL.lastPathComponent): appActive=\(NSApp.isActive) key=\(window.isKeyWindow)")
 
         let scale: CGFloat = 2.0
         let pixelW = Int(size.width * scale)
@@ -316,6 +362,7 @@ enum DemoScreenshotRenderer {
                     baseURL: "https://openrouter.ai/api",
                     apiKey: "sk-or-demo-key",
                     defaultModel: "anthropic/claude-sonnet-4",
+                    models: ["anthropic/claude-sonnet-4", "openai/o3-mini", "meta-llama/llama-4-maverick"],
                     enabled: true
                 )
             ],
@@ -324,7 +371,7 @@ enum DemoScreenshotRenderer {
         proxy.isRunning = true
         proxy.activePort = 8317
         proxy.totalRequests = 148
-        proxy.isClaudeCodeLinked = true
+        proxy.isClaudeCodeLinked = false
         proxy.isOpenCodeLinked = true
         proxy.isPiLinked = true
         proxy.codexAuth = CodexAuthData(
@@ -344,7 +391,10 @@ enum DemoScreenshotRenderer {
                 resolvedModel: "gpt-6.2-sol",
                 routeLabel: "Native Codex (ChatGPT)",
                 statusCode: 200,
-                durationMs: 1420
+                durationMs: 1420,
+                ttftMs: 380,
+                inputTokens: 1240,
+                outputTokens: 318
             ),
             ProxyRequestLog(
                 timestamp: now.addingTimeInterval(-26),
@@ -354,7 +404,10 @@ enum DemoScreenshotRenderer {
                 resolvedModel: "gemini-4-neon-high",
                 routeLabel: "Antigravity Pool · studio.ultra@gmail.com",
                 statusCode: 200,
-                durationMs: 1185
+                durationMs: 1185,
+                ttftMs: 295,
+                inputTokens: 2850,
+                outputTokens: 412
             ),
             ProxyRequestLog(
                 timestamp: now.addingTimeInterval(-49),
@@ -364,7 +417,10 @@ enum DemoScreenshotRenderer {
                 resolvedModel: "deepseek-v4-pro",
                 routeLabel: "DeepSeek",
                 statusCode: 200,
-                durationMs: 1840
+                durationMs: 1840,
+                ttftMs: 510,
+                inputTokens: 960,
+                outputTokens: 540
             ),
             ProxyRequestLog(
                 timestamp: now.addingTimeInterval(-82),
@@ -374,7 +430,10 @@ enum DemoScreenshotRenderer {
                 resolvedModel: "claude-opus-5-5-high",
                 routeLabel: "Antigravity Pool · alex.dev@gmail.com",
                 statusCode: 200,
-                durationMs: 1650
+                durationMs: 1650,
+                ttftMs: 420,
+                inputTokens: 3120,
+                outputTokens: 286
             )
         ]
 
