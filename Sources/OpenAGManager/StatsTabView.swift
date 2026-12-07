@@ -8,8 +8,16 @@ private enum HeroChartMetric: String, CaseIterable, Identifiable {
     case tokens = "Tokens"
     case requests = "Requests"
     case latency = "Latency"
+    case speed = "Speed"
 
     var id: String { rawValue }
+}
+
+private struct TokenSegment: Identifiable {
+    let id: String
+    let label: String
+    let tokens: Int
+    let color: Color
 }
 
 struct StatsTabView: View {
@@ -51,6 +59,9 @@ struct StatsTabView: View {
                 ScrollView {
                     VStack(spacing: 12) {
                         kpiRow
+                        if summary.totalTokens > 0 {
+                            tokenCompositionCard
+                        }
                         heroChartCard
                         breakdownRow
                         insightsRow
@@ -83,7 +94,40 @@ struct StatsTabView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 190)
+            .frame(width: 186)
+
+            if snapshot.availableProviders.count > 1 {
+                Menu {
+                    Button {
+                        engine.selectedProvider = nil
+                    } label: {
+                        HStack {
+                            Text("All Providers")
+                            if engine.selectedProvider == nil {
+                                Image(systemName: "checkmark")
+                            }
+                        }
+                    }
+                    Divider()
+                    ForEach(snapshot.availableProviders, id: \.self) { prov in
+                        Button {
+                            engine.selectedProvider = prov
+                        } label: {
+                            HStack {
+                                Text(prov)
+                                if engine.selectedProvider == prov {
+                                    Image(systemName: "checkmark")
+                                }
+                            }
+                        }
+                    }
+                } label: {
+                    Label(engine.selectedProvider ?? "All Providers", systemImage: "line.3.horizontal.decrease.circle")
+                }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+            }
 
             HStack(spacing: 5) {
                 Circle()
@@ -161,11 +205,11 @@ struct StatsTabView: View {
             if engine.events.isEmpty {
                 Text("No Usage Statistics Yet")
                     .font(.system(size: 15, weight: .semibold))
-                Text("Every request routed through the local proxy is automatically tracked here — tokens, latency, cache hits, providers, and effort levels.")
+                Text("Every request routed through the local proxy is automatically tracked here — tokens, cache hits, speed, latency, reasoning tokens, and effort levels.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
-                    .frame(maxWidth: 420)
+                    .frame(maxWidth: 430)
 
                 Button {
                     onOpenProxy()
@@ -184,6 +228,7 @@ struct StatsTabView: View {
 
                 Button("Show All Time") {
                     engine.selectedRange = .all
+                    engine.selectedProvider = nil
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
@@ -222,20 +267,20 @@ struct StatsTabView: View {
             kpiCard(
                 title: "Avg TTFT",
                 value: summary.avgTTFTMs.map(UsageAnalytics.formatDurationMs) ?? "—",
-                badge: nil,
+                badge: summary.avgTokensPerSec.map(UsageAnalytics.formatTokensPerSec),
                 badgeColor: .cyan,
                 subtitle: latencySubtitle,
                 icon: "bolt.fill",
                 tint: .cyan
             )
 
-            if summary.totalCacheReadTokens > 0 {
+            if summary.totalCacheReadTokens > 0 || summary.totalCacheWriteTokens > 0 {
                 kpiCard(
                     title: "Cache Hit",
                     value: UsageAnalytics.formatPercent(summary.cacheHitRate),
                     badge: nil,
                     badgeColor: .mint,
-                    subtitle: "\(UsageAnalytics.formatCompactNumber(summary.totalCacheReadTokens)) cached tok",
+                    subtitle: cacheSubtitle,
                     icon: "memorychip.fill",
                     tint: .mint
                 )
@@ -254,13 +299,11 @@ struct StatsTabView: View {
     }
 
     private var requestsSubtitle: String {
-        if summary.errorRequests == 0 && summary.cancelledRequests == 0 {
-            return "0 errors · \(summary.uniqueProviders) provider\(summary.uniqueProviders == 1 ? "" : "s")"
+        let nonOk = summary.statusBreakdown.filter { $0.id != "2xx" }
+        if !nonOk.isEmpty {
+            return nonOk.prefix(2).map { "\($0.label): \($0.count)" }.joined(separator: " · ")
         }
-        var parts: [String] = []
-        if summary.errorRequests > 0 { parts.append("\(summary.errorRequests) err") }
-        if summary.cancelledRequests > 0 { parts.append("\(summary.cancelledRequests) stop") }
-        return parts.joined(separator: " · ")
+        return "0 errors · \(summary.uniqueProviders) provider\(summary.uniqueProviders == 1 ? "" : "s")"
     }
 
     private var latencySubtitle: String {
@@ -273,6 +316,13 @@ struct StatsTabView: View {
         return "Streaming & sync"
     }
 
+    private var cacheSubtitle: String {
+        if summary.totalCacheWriteTokens > 0 {
+            return "\(UsageAnalytics.formatCompactNumber(summary.totalCacheReadTokens)) read · \(UsageAnalytics.formatCompactNumber(summary.totalCacheWriteTokens)) write"
+        }
+        return "\(UsageAnalytics.formatCompactNumber(summary.totalCacheReadTokens)) cached tok"
+    }
+
     private func kpiCard(
         title: String,
         value: String,
@@ -283,7 +333,7 @@ struct StatsTabView: View {
         tint: Color
     ) -> some View {
         VStack(alignment: .leading, spacing: 7) {
-            HStack(spacing: 6) {
+            HStack(spacing: 5) {
                 Image(systemName: icon)
                     .font(.system(size: 11, weight: .semibold))
                     .foregroundStyle(tint)
@@ -299,6 +349,7 @@ struct StatsTabView: View {
                         .padding(.horizontal, 5.5)
                         .padding(.vertical, 2)
                         .background(badgeColor.opacity(0.14), in: Capsule())
+                        .lineLimit(1)
                 }
             }
 
@@ -328,6 +379,105 @@ struct StatsTabView: View {
         )
     }
 
+    // MARK: - Token Composition Bar Card
+
+    private var tokenSegments: [TokenSegment] {
+        var list: [TokenSegment] = []
+        if summary.totalCacheReadTokens > 0 {
+            list.append(TokenSegment(id: "cache-read", label: "Cache Read", tokens: summary.totalCacheReadTokens, color: .mint))
+        }
+        if summary.totalCacheWriteTokens > 0 {
+            list.append(TokenSegment(id: "cache-write", label: "Cache Write", tokens: summary.totalCacheWriteTokens, color: .cyan))
+        }
+        if summary.totalUncachedInputTokens > 0 {
+            list.append(TokenSegment(id: "fresh-in", label: "Fresh In", tokens: summary.totalUncachedInputTokens, color: .indigo))
+        }
+        if summary.totalVisibleOutputTokens > 0 {
+            list.append(TokenSegment(id: "output", label: "Output", tokens: summary.totalVisibleOutputTokens, color: .orange))
+        }
+        if summary.totalReasoningTokens > 0 {
+            list.append(TokenSegment(id: "reasoning", label: "Thinking", tokens: summary.totalReasoningTokens, color: .purple))
+        }
+        return list
+    }
+
+    private var tokenCompositionCard: some View {
+        let segs = tokenSegments
+        let total = max(1, segs.reduce(0) { $0 + $1.tokens })
+        let totalProto = summary.anthropicRequests + summary.openAIRequests
+
+        return VStack(alignment: .leading, spacing: 9) {
+            HStack(spacing: 8) {
+                Label("Token Breakdown", systemImage: "chart.bar.doc.horizontal.fill")
+                    .font(.system(size: 12, weight: .semibold))
+
+                Spacer()
+
+                if totalProto > 0 {
+                    let protoParts: [String] = [
+                        summary.anthropicRequests > 0 ? "Anthropic \(summary.anthropicRequests)" : nil,
+                        summary.openAIRequests > 0 ? "OpenAI \(summary.openAIRequests)" : nil
+                    ].compactMap { $0 }
+                    Text(protoParts.joined(separator: " · "))
+                        .font(.system(size: 10, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                        .padding(.horizontal, 8)
+                        .padding(.vertical, 2)
+                        .background(Color.secondary.opacity(0.1), in: Capsule())
+                }
+            }
+
+            GeometryReader { geo in
+                let gap: CGFloat = 2
+                let available = max(1, geo.size.width - gap * CGFloat(max(0, segs.count - 1)))
+                HStack(spacing: gap) {
+                    ForEach(segs) { seg in
+                        let frac = Double(seg.tokens) / Double(total)
+                        RoundedRectangle(cornerRadius: 4, style: .continuous)
+                            .fill(seg.color.opacity(0.9))
+                            .frame(width: max(5, available * frac))
+                    }
+                }
+            }
+            .frame(height: 9)
+
+            HStack(spacing: 0) {
+                ForEach(Array(segs.enumerated()), id: \.element.id) { idx, seg in
+                    if idx > 0 {
+                        Spacer(minLength: 6)
+                    }
+                    let pct = Double(seg.tokens) / Double(total)
+                    HStack(spacing: 4) {
+                        Circle()
+                            .fill(seg.color)
+                            .frame(width: 6, height: 6)
+                        Text(seg.label)
+                            .font(.system(size: 10))
+                            .foregroundStyle(.secondary)
+                        Text(UsageAnalytics.formatCompactNumber(seg.tokens))
+                            .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.primary)
+                        Text(UsageAnalytics.formatPercent(pct))
+                            .font(.system(size: 9.5, design: .monospaced))
+                            .foregroundStyle(.tertiary)
+                    }
+                    .fixedSize(horizontal: true, vertical: false)
+                }
+            }
+        }
+        .padding(.horizontal, 14)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
     // MARK: - Hero Time-Series Chart Card
 
     private var hoveredBucket: UsageTimeBucket? {
@@ -347,7 +497,8 @@ struct StatsTabView: View {
                             .foregroundStyle(.indigo)
                             .lineLimit(1)
                     } else {
-                        Text(snapshot.range.displayTitle)
+                        let scope = snapshot.providerFilter.map { "\(snapshot.range.displayTitle) · \($0)" } ?? snapshot.range.displayTitle
+                        Text(scope)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
                     }
@@ -364,11 +515,11 @@ struct StatsTabView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 215)
+                .frame(width: 264)
             }
 
             heroChart
-                .frame(height: 186)
+                .frame(height: 178)
         }
         .padding(14)
         .background(
@@ -386,6 +537,7 @@ struct StatsTabView: View {
         case .tokens: return "Token Throughput"
         case .requests: return "Request Volume"
         case .latency: return "Time to First Token (TTFT)"
+        case .speed: return "Generation Speed (tok/s)"
         }
     }
 
@@ -401,6 +553,8 @@ struct StatsTabView: View {
                 legendDot(color: .orange, label: "Err")
             case .latency:
                 legendDot(color: .cyan, label: "Avg TTFT")
+            case .speed:
+                legendDot(color: .purple, label: "tok/s")
             }
         }
     }
@@ -419,13 +573,17 @@ struct StatsTabView: View {
     private func hoverReadout(for b: UsageTimeBucket) -> String {
         switch metric {
         case .tokens:
-            return "\(b.label) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok (In \(UsageAnalytics.formatCompactNumber(b.inputTokens)) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens)))"
+            let cachePart = b.cacheReadTokens > 0 ? " · Cache \(UsageAnalytics.formatCompactNumber(b.cacheReadTokens))" : ""
+            return "\(b.label) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok (In \(UsageAnalytics.formatCompactNumber(b.inputTokens)) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens))\(cachePart))"
         case .requests:
             return "\(b.label) · \(b.requests) req (\(b.successCount) OK, \(b.errorCount) err)"
         case .latency:
             let ttftStr = b.avgTTFTMs.map(UsageAnalytics.formatDurationMs) ?? "—"
             let durStr = b.avgDurationMs.map(UsageAnalytics.formatDurationMs) ?? "—"
             return "\(b.label) · TTFT \(ttftStr) · Total \(durStr)"
+        case .speed:
+            let spdStr = b.avgTokensPerSec.map(UsageAnalytics.formatTokensPerSec) ?? "—"
+            return "\(b.label) · \(spdStr) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens))"
         }
     }
 
@@ -546,6 +704,40 @@ struct StatsTabView: View {
                     .foregroundStyle(Color.cyan)
                     .symbolSize(24)
                 }
+
+            case .speed:
+                let valid = buckets.filter { $0.avgTokensPerSec != nil }
+                ForEach(valid) { b in
+                    let tps = b.avgTokensPerSec ?? 0
+                    AreaMark(
+                        x: .value("Time", b.bucketStart),
+                        yStart: .value("Zero", 0.0),
+                        yEnd: .value("TPS", tps)
+                    )
+                    .interpolationMethod(valid.count >= 3 ? .catmullRom : .linear)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [Color.purple.opacity(0.34), Color.purple.opacity(0.02)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    LineMark(
+                        x: .value("Time", b.bucketStart),
+                        y: .value("TPS", tps)
+                    )
+                    .interpolationMethod(valid.count >= 3 ? .catmullRom : .linear)
+                    .foregroundStyle(Color.purple)
+                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
+
+                    PointMark(
+                        x: .value("Time", b.bucketStart),
+                        y: .value("TPS", tps)
+                    )
+                    .foregroundStyle(Color.purple)
+                    .symbolSize(24)
+                }
             }
 
             if let hovered = hoveredBucket {
@@ -573,7 +765,11 @@ struct StatsTabView: View {
                 AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
                     .foregroundStyle(Color.primary.opacity(0.08))
                 AxisValueLabel {
-                    if let num = value.as(Int.self) {
+                    if metric == .speed, let dbl = value.as(Double.self) {
+                        Text(UsageAnalytics.formatTokensPerSec(dbl))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else if let num = value.as(Int.self) {
                         Text(formatYAxis(num))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
@@ -627,6 +823,8 @@ struct StatsTabView: View {
             return UsageAnalytics.formatCompactNumber(value)
         case .latency:
             return UsageAnalytics.formatDurationMs(value)
+        case .speed:
+            return "\(value) t/s"
         }
     }
 
@@ -644,33 +842,53 @@ struct StatsTabView: View {
 
     private var providerMixCard: some View {
         let items = Array(snapshot.providers.prefix(6))
+        let totalRangeTokens = items.reduce(0) { $0 + $1.totalTokens }
+
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
                 Label("Provider Share", systemImage: "square.stack.3d.up.fill")
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
-                Text("\(snapshot.providers.count) active")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+                if let active = engine.selectedProvider {
+                    Button {
+                        engine.selectedProvider = nil
+                    } label: {
+                        HStack(spacing: 3) {
+                            Text(active)
+                            Image(systemName: "xmark.circle.fill")
+                        }
+                        .font(.system(size: 10, weight: .medium))
+                        .foregroundStyle(.indigo)
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 2)
+                        .background(Color.indigo.opacity(0.14), in: Capsule())
+                    }
+                    .buttonStyle(.plain)
+                } else {
+                    Text("\(snapshot.providers.count) active")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
             }
 
             if #available(macOS 14.0, *) {
                 HStack(spacing: 14) {
                     ZStack {
                         Chart(items) { item in
+                            let isDimmed = engine.selectedProvider != nil && engine.selectedProvider != item.name
                             SectorMark(
                                 angle: .value("Tokens", max(1, item.totalTokens > 0 ? item.totalTokens : item.requests)),
                                 innerRadius: .ratio(0.64),
                                 angularInset: 2.0
                             )
                             .cornerRadius(4)
-                            .foregroundStyle(colorForProvider(item.name))
+                            .foregroundStyle(colorForProvider(item.name).opacity(isDimmed ? 0.25 : 1.0))
                         }
                         .chartLegend(.hidden)
                         .frame(width: 124, height: 124)
 
                         VStack(spacing: 1) {
-                            Text(UsageAnalytics.formatCompactNumber(summary.totalTokens))
+                            Text(UsageAnalytics.formatCompactNumber(engine.selectedProvider == nil ? totalRangeTokens : summary.totalTokens))
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
                                 .monospacedDigit()
                             Text("tokens")
@@ -683,13 +901,13 @@ struct StatsTabView: View {
                 }
                 .frame(maxHeight: .infinity, alignment: .center)
             } else {
-                // macOS 13 clean segmented proportional bar fallback
                 VStack(spacing: 10) {
                     GeometryReader { geo in
                         HStack(spacing: 2) {
                             ForEach(items) { item in
+                                let isDimmed = engine.selectedProvider != nil && engine.selectedProvider != item.name
                                 RoundedRectangle(cornerRadius: 4, style: .continuous)
-                                    .fill(colorForProvider(item.name))
+                                    .fill(colorForProvider(item.name).opacity(isDimmed ? 0.25 : 1.0))
                                     .frame(width: max(6, geo.size.width * item.tokenShare - 2))
                             }
                         }
@@ -713,25 +931,41 @@ struct StatsTabView: View {
     }
 
     private func providerLegendList(_ items: [UsageCategoryStat]) -> some View {
-        VStack(alignment: .leading, spacing: 7) {
+        VStack(alignment: .leading, spacing: 6) {
             ForEach(items) { item in
-                HStack(spacing: 6) {
-                    Circle()
-                        .fill(colorForProvider(item.name))
-                        .frame(width: 7.5, height: 7.5)
-                    Text(item.name)
-                        .font(.system(size: 11.5, weight: .medium))
-                        .lineLimit(1)
-                        .truncationMode(.tail)
-                    Spacer(minLength: 4)
-                    Text(UsageAnalytics.formatCompactNumber(item.totalTokens))
-                        .font(.system(size: 10.5, design: .monospaced))
-                        .foregroundStyle(.secondary)
-                    Text(UsageAnalytics.formatPercent(item.tokenShare))
-                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
-                        .foregroundStyle(.primary)
-                        .frame(width: 38, alignment: .trailing)
+                let isSelected = engine.selectedProvider == item.name
+                let isDimmed = engine.selectedProvider != nil && !isSelected
+
+                Button {
+                    engine.toggleProviderFilter(item.name)
+                } label: {
+                    HStack(spacing: 6) {
+                        Circle()
+                            .fill(colorForProvider(item.name))
+                            .frame(width: 7.5, height: 7.5)
+                        Text(item.name)
+                            .font(.system(size: 11.5, weight: isSelected ? .semibold : .medium))
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                        Spacer(minLength: 4)
+                        Text(UsageAnalytics.formatCompactNumber(item.totalTokens))
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                        Text(UsageAnalytics.formatPercent(item.tokenShare))
+                            .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(.primary)
+                            .frame(width: 38, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 4)
+                    .padding(.vertical, 2)
+                    .background(
+                        RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            .fill(isSelected ? Color.indigo.opacity(0.14) : Color.clear)
+                    )
+                    .opacity(isDimmed ? 0.45 : 1.0)
                 }
+                .buttonStyle(.plain)
+                .help("Click to filter by \(item.name)")
             }
         }
         .frame(maxWidth: .infinity, alignment: .leading)
@@ -760,7 +994,7 @@ struct StatsTabView: View {
                         : Double(item.requests) / Double(max(1, items.map(\.requests).max() ?? 1))
 
                     VStack(alignment: .leading, spacing: 4) {
-                        HStack(spacing: 6) {
+                        HStack(spacing: 5) {
                             Text(item.name)
                                 .font(.system(size: 11.5, weight: .semibold))
                                 .lineLimit(1)
@@ -777,6 +1011,12 @@ struct StatsTabView: View {
                             }
 
                             Spacer(minLength: 4)
+
+                            if let tps = item.avgTokensPerSec {
+                                Text(UsageAnalytics.formatTokensPerSec(tps))
+                                    .font(.system(size: 9.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.cyan)
+                            }
 
                             Text("\(UsageAnalytics.formatCompactNumber(item.totalTokens)) · \(item.requests)r")
                                 .font(.system(size: 10.5, design: .monospaced))

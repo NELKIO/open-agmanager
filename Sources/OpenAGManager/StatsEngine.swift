@@ -17,6 +17,13 @@ final class StatsEngine: ObservableObject {
             }
         }
     }
+    @Published var selectedProvider: String? = nil {
+        didSet {
+            if oldValue != selectedProvider {
+                recomputeSnapshot()
+            }
+        }
+    }
     @Published var snapshot: StatsSnapshot
     @Published var banner: ProxyBanner? = nil
 
@@ -84,9 +91,26 @@ final class StatsEngine: ObservableObject {
         recomputeSnapshot()
     }
 
+    func toggleProviderFilter(_ provider: String) {
+        if selectedProvider == provider {
+            selectedProvider = nil
+        } else {
+            selectedProvider = provider
+        }
+    }
+
     func recomputeSnapshot() {
         let now = referenceDateOverride ?? Date()
-        snapshot = UsageAnalytics.compute(events: events, range: selectedRange, now: now)
+        let computed = UsageAnalytics.compute(
+            events: events,
+            range: selectedRange,
+            providerFilter: selectedProvider,
+            now: now
+        )
+        if selectedProvider != nil && computed.providerFilter == nil {
+            selectedProvider = nil
+        }
+        snapshot = computed
     }
 
     func clearAll() {
@@ -108,7 +132,10 @@ final class StatsEngine: ObservableObject {
     }
 
     func export(to url: URL, format: StatsExportFormat) {
-        let filtered = UsageAnalytics.filter(events: events, range: selectedRange, now: referenceDateOverride ?? Date())
+        var filtered = UsageAnalytics.filter(events: events, range: selectedRange, now: referenceDateOverride ?? Date())
+        if let pf = selectedProvider, !pf.isEmpty {
+            filtered = filtered.filter { $0.provider == pf }
+        }
         let targetEvents = filtered.isEmpty ? events : filtered
         do {
             let data: Data

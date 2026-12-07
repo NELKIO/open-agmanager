@@ -71,9 +71,9 @@
   - **Pi:** configures `~/.pi/agent/models.json` and `~/.pi/agent/settings.json` (`enabledModels: ["openag/*"]`).
 
 ### 3. Usage Statistics & Charts
-- **Persistent local telemetry** stored strictly on your Mac (`usage_stats.json`, `0600` permissions, 90-day retention) for every completed proxy request.
-- **Interactive native Swift Charts:** switch between `24H`, `7D`, `30D`, and `All` ranges with hover readouts across **Token Throughput** (Input & Output area/line chart), **Request Volume** (OK vs Errors), and **Latency (TTFT)**.
-- **Breakdowns at a glance:** **Provider Share** donut chart (`SectorMark` on macOS 14+, proportional bar on macOS 13), **Top Models**, **Prompt Cache Hit Rate**, **Reasoning Effort** distribution (`Low` → `Max`), **24h Activity Rhythm**, and **Account Pool Load**.
+- **Persistent local telemetry** stored strictly on your Mac (`usage_stats.json`, `0600` permissions, 90-day retention) for every completed proxy request, including prompt cache hits/writes, reasoning/thinking tokens, TTFT, and generation speed (`tok/s`).
+- **Interactive native Swift Charts:** switch between `24H`, `7D`, `30D`, and `All` ranges, filter by provider, and inspect hover readouts across **Token Throughput**, **Request Volume**, **Latency (TTFT)**, and **Generation Speed (`tok/s`)**.
+- **Breakdowns at a glance:** **Token Breakdown** stacked bar (Cache Read · Cache Write · Fresh Input · Output · Reasoning), **Provider Share** interactive donut chart (`SectorMark` on macOS 14+, proportional bar on macOS 13), **Top Models** with speed, **Reasoning Effort** (`Low` → `Max`), **24h Activity Rhythm**, and **Account Pool Load**.
 - **One-click Export & Reset:** export filtered statistics to CSV or JSON, or copy a concise Markdown summary to your clipboard.
 
 ### 4. Binary & IDE Patcher

@@ -71,7 +71,7 @@ enum DemoScreenshotRenderer {
 
         renderView(
             ContentView(patcher: patcher, accounts: accounts, proxy: proxy, stats: stats, initialTab: .stats, showLog: false),
-            size: CGSize(width: 820, height: 1070),
+            size: CGSize(width: 820, height: 1135),
             to: outURL.appendingPathComponent("stats.png")
         )
 
@@ -478,18 +478,18 @@ enum DemoScreenshotRenderer {
             let outBase: Int
             let cacheRatio: Double
             let ttft: Int
-            let dur: Int
+            let tps: Double
         }
 
         let templates: [Template] = [
-            Template(model: "gemini-4-neon-high", base: "gemini-4-neon", effort: "high", provider: "Antigravity", account: "studio.ultra@gmail.com", inBase: 14_200, outBase: 1_950, cacheRatio: 0.62, ttft: 310, dur: 1520),
-            Template(model: "claude-opus-5-5-high", base: "claude-opus-5-5", effort: "high", provider: "Antigravity", account: "alex.dev@gmail.com", inBase: 18_600, outBase: 2_400, cacheRatio: 0.74, ttft: 390, dur: 2180),
-            Template(model: "gpt-6.2-sol (xhigh)", base: "gpt-6.2-sol", effort: "xhigh", provider: "Codex", account: "alex.dev@gmail.com", inBase: 12_800, outBase: 1_780, cacheRatio: 0.58, ttft: 440, dur: 2450),
-            Template(model: "claude-sonnet-5-5-medium", base: "claude-sonnet-5-5", effort: "medium", provider: "Antigravity", account: "studio.ultra@gmail.com", inBase: 9_400, outBase: 1_320, cacheRatio: 0.68, ttft: 280, dur: 1260),
-            Template(model: "deepseek-v4-pro", base: "deepseek-v4-pro", effort: "medium", provider: "DeepSeek", account: nil, inBase: 8_200, outBase: 1_640, cacheRatio: 0.45, ttft: 490, dur: 1890),
-            Template(model: "gemini-4-hydrogen-low", base: "gemini-4-hydrogen", effort: "low", provider: "Antigravity", account: "sandbox.trial@gmail.com", inBase: 5_400, outBase: 820, cacheRatio: 0.38, ttft: 220, dur: 880),
-            Template(model: "gpt-6.2-astra (max)", base: "gpt-6.2-astra", effort: "max", provider: "Codex", account: "alex.dev@gmail.com", inBase: 16_100, outBase: 2_120, cacheRatio: 0.55, ttft: 510, dur: 3120),
-            Template(model: "anthropic/claude-sonnet-4", base: "anthropic/claude-sonnet-4", effort: "high", provider: "OpenRouter", account: nil, inBase: 7_600, outBase: 1_190, cacheRatio: 0.52, ttft: 360, dur: 1580)
+            Template(model: "gemini-4-neon-high", base: "gemini-4-neon", effort: "high", provider: "Antigravity", account: "studio.ultra@gmail.com", inBase: 14_200, outBase: 1_950, cacheRatio: 0.62, ttft: 310, tps: 142),
+            Template(model: "claude-opus-5-5-high", base: "claude-opus-5-5", effort: "high", provider: "Antigravity", account: "alex.dev@gmail.com", inBase: 18_600, outBase: 2_400, cacheRatio: 0.74, ttft: 390, tps: 118),
+            Template(model: "gpt-6.2-sol (xhigh)", base: "gpt-6.2-sol", effort: "xhigh", provider: "Codex", account: "alex.dev@gmail.com", inBase: 12_800, outBase: 1_780, cacheRatio: 0.58, ttft: 440, tps: 94),
+            Template(model: "claude-sonnet-5-5-medium", base: "claude-sonnet-5-5", effort: "medium", provider: "Antigravity", account: "studio.ultra@gmail.com", inBase: 9_400, outBase: 1_320, cacheRatio: 0.68, ttft: 280, tps: 134),
+            Template(model: "deepseek-v4-pro", base: "deepseek-v4-pro", effort: "medium", provider: "DeepSeek", account: nil, inBase: 8_200, outBase: 1_640, cacheRatio: 0.45, ttft: 490, tps: 76),
+            Template(model: "gemini-4-hydrogen-low", base: "gemini-4-hydrogen", effort: "low", provider: "Antigravity", account: "sandbox.trial@gmail.com", inBase: 5_400, outBase: 820, cacheRatio: 0.38, ttft: 220, tps: 168),
+            Template(model: "gpt-6.2-astra (max)", base: "gpt-6.2-astra", effort: "max", provider: "Codex", account: "alex.dev@gmail.com", inBase: 16_100, outBase: 2_120, cacheRatio: 0.55, ttft: 510, tps: 86),
+            Template(model: "anthropic/claude-sonnet-4", base: "anthropic/claude-sonnet-4", effort: "high", provider: "OpenRouter", account: nil, inBase: 7_600, outBase: 1_190, cacheRatio: 0.52, ttft: 360, tps: 108)
         ]
 
         var events: [UsageEvent] = []
@@ -511,9 +511,12 @@ enum DemoScreenshotRenderer {
                 let inTok = Int(Double(tpl.inBase) * wave)
                 let outTok = Int(Double(tpl.outBase) * wave)
                 let cacheTok = Int(Double(inTok) * tpl.cacheRatio)
+                let cacheWriteTok = inTok / 14
+                let reasoningTok = tpl.effort == "low" ? outTok / 5 : Int(Double(outTok) * 0.42)
                 let isErr = (seq % 47 == 0)
                 let ttft = max(140, tpl.ttft + ((seq * 29) % 160) - 70)
-                let dur = max(450, tpl.dur + ((seq * 43) % 900) - 350)
+                let jitterTps = max(35.0, tpl.tps * (0.9 + Double((seq * 13) % 21) / 100.0))
+                let dur = max(ttft + 400, Int(Double(outTok) / jitterTps * 1000.0) + ttft)
 
                 events.append(UsageEvent(
                     timestamp: Int64(eventDate.timeIntervalSince1970),
@@ -528,7 +531,10 @@ enum DemoScreenshotRenderer {
                     inputTokens: isErr ? 0 : inTok,
                     outputTokens: isErr ? 0 : outTok,
                     cacheReadTokens: isErr ? 0 : cacheTok,
-                    cacheWriteTokens: isErr ? 0 : inTok / 12,
+                    cacheWriteTokens: isErr ? 0 : cacheWriteTok,
+                    reasoningTokens: isErr ? 0 : reasoningTok,
+                    endpoint: (seq % 5 == 0) ? "openai" : "anthropic",
+                    isStream: true,
                     error: isErr ? "Upstream HTTP 429" : nil
                 ))
             }

@@ -578,6 +578,13 @@ public enum ProxyTranslators {
         }
 
         let stopReason = mapAnthropicStopReason(parsed.finishReason, hasToolUse: hasToolUse)
+        var usageDict: [String: Any] = [
+            "input_tokens": max(0, parsed.inputTokens - parsed.cacheReadTokens),
+            "output_tokens": parsed.outputTokens
+        ]
+        if parsed.cacheReadTokens > 0 {
+            usageDict["cache_read_input_tokens"] = parsed.cacheReadTokens
+        }
         let response: [String: Any] = [
             "id": parsed.responseId ?? "msg_\(UUID().uuidString.prefix(16))",
             "type": "message",
@@ -586,10 +593,7 @@ public enum ProxyTranslators {
             "content": contentBlocks,
             "stop_reason": stopReason,
             "stop_sequence": NSNull(),
-            "usage": [
-                "input_tokens": parsed.inputTokens,
-                "output_tokens": parsed.outputTokens
-            ]
+            "usage": usageDict
         ]
         return (try? JSONSerialization.data(withJSONObject: response)) ?? Data("{}".utf8)
     }
@@ -715,6 +719,7 @@ public enum ProxyTranslators {
         private var hasToolUse = false
         private var inputTokens = 0
         private var outputTokens = 0
+        private var cacheReadTokens = 0
         private var lastFinishReason: String? = nil
 
         public init(requestedModel: String, messageId: String = "msg_\(UUID().uuidString.prefix(16))") {
@@ -724,8 +729,9 @@ public enum ProxyTranslators {
 
         public func processAntigravityChunk(_ data: Data) -> [String] {
             let parsed = extractAntigravityParts(data)
-            if parsed.inputTokens > 0 { inputTokens = parsed.inputTokens }
-            if parsed.outputTokens > 0 { outputTokens = parsed.outputTokens }
+            if parsed.inputTokens > 0 { inputTokens = max(inputTokens, parsed.inputTokens) }
+            if parsed.outputTokens > 0 { outputTokens = max(outputTokens, parsed.outputTokens) }
+            if parsed.cacheReadTokens > 0 { cacheReadTokens = max(cacheReadTokens, parsed.cacheReadTokens) }
             if let fr = parsed.finishReason { lastFinishReason = fr }
 
             var events: [String] = []
@@ -829,10 +835,17 @@ public enum ProxyTranslators {
             }
             closeCurrentBlock(&events)
             let stopReason = ProxyTranslators.mapAnthropicStopReason(lastFinishReason, hasToolUse: hasToolUse)
+            var deltaUsage: [String: Any] = ["output_tokens": outputTokens]
+            if inputTokens > 0 {
+                deltaUsage["input_tokens"] = max(0, inputTokens - cacheReadTokens)
+            }
+            if cacheReadTokens > 0 {
+                deltaUsage["cache_read_input_tokens"] = cacheReadTokens
+            }
             events.append(formatSSE(event: "message_delta", json: [
                 "type": "message_delta",
                 "delta": ["stop_reason": stopReason, "stop_sequence": NSNull()],
-                "usage": ["output_tokens": outputTokens]
+                "usage": deltaUsage
             ]))
             events.append(formatSSE(event: "message_stop", json: ["type": "message_stop"]))
             return events
@@ -1632,17 +1645,33 @@ public enum ProxyTranslators {
         let finishReason: String?
         let inputTokens: Int
         let outputTokens: Int
+        let cacheReadTokens: Int
+        let reasoningTokens: Int
     }
 
     private static func extractAntigravityParts(_ data: Data) -> ParsedAntigravityResponse {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return ParsedAntigravityResponse(responseId: nil, parts: [], finishReason: nil, inputTokens: 0, outputTokens: 0)
+            return ParsedAntigravityResponse(responseId: nil, parts: [], finishReason: nil, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0)
         }
         let resp = (root["response"] as? [String: Any]) ?? root
         let responseId = resp["responseId"] as? String
         let usage = resp["usageMetadata"] as? [String: Any]
         let inTok = (usage?["promptTokenCount"] as? NSNumber)?.intValue ?? 0
-        let outTok = (usage?["candidatesTokenCount"] as? NSNumber)?.intValue ?? 0
+        let candTok = (usage?["candidatesTokenCount"] as? NSNumber)?.intValue ?? 0
+        let thoughtTok = (usage?["thoughtsTokenCount"] as? NSNumber)?.intValue ?? 0
+        let totalTok = (usage?["totalTokenCount"] as? NSNumber)?.intValue
+        let cacheTok = (usage?["cachedContentTokenCount"] as? NSNumber)?.intValue ?? 0
+
+        let outTok: Int
+        if thoughtTok > 0 {
+            if let totalTok, inTok > 0, (inTok + candTok) == totalTok {
+                outTok = candTok
+            } else {
+                outTok = candTok + thoughtTok
+            }
+        } else {
+            outTok = candTok
+        }
 
         var parts: [ParsedPart] = []
         var finishReason: String? = nil
@@ -1673,7 +1702,9 @@ public enum ProxyTranslators {
             parts: parts,
             finishReason: finishReason,
             inputTokens: inTok,
-            outputTokens: outTok
+            outputTokens: outTok,
+            cacheReadTokens: cacheTok,
+            reasoningTokens: thoughtTok
         )
     }
 

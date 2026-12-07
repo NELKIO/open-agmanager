@@ -646,13 +646,16 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - Usage Telemetry Extraction
 
-    private struct UsageTracker {
+    struct UsageTracker {
         var inputTokens: Int?
         var outputTokens: Int?
         var cacheReadTokens: Int?
         var cacheWriteTokens: Int?
+        var reasoningTokens: Int?
         var firstTokenAt: CFAbsoluteTime?
+        var firstResponseAt: CFAbsoluteTime?
         private var isAnthropicCacheAccounting: Bool = false
+        private var anthropicBaseInput: Int?
 
         mutating func markFirstTokenIfNeeded() {
             if firstTokenAt == nil {
@@ -660,77 +663,228 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
         }
 
+        mutating func markFirstResponseIfNeeded() {
+            if firstResponseAt == nil {
+                firstResponseAt = CFAbsoluteTimeGetCurrent()
+            }
+        }
+
         func ttftMs(from startTime: CFAbsoluteTime) -> Int? {
-            guard let first = firstTokenAt else { return nil }
+            guard let first = firstTokenAt ?? firstResponseAt else { return nil }
             return max(0, Int((first - startTime) * 1000))
         }
 
-        mutating func absorbJSON(_ data: Data) {
+        mutating func absorbJSON(_ data: Data, detectFirstToken: Bool = false) {
             guard let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else { return }
-            absorbDict(obj)
+            absorbDict(obj, detectFirstToken: detectFirstToken)
         }
 
-        mutating func absorbDict(_ obj: [String: Any]) {
-            // Antigravity: response.usageMetadata.{promptTokenCount, candidatesTokenCount, cachedContentTokenCount}
+        mutating func absorbDict(_ obj: [String: Any], detectFirstToken: Bool = false) {
+            if detectFirstToken {
+                detectFirstTokenEvent(obj)
+            }
+
+            // 1. Antigravity / Gemini: response.usageMetadata (or top-level usageMetadata)
             if let resp = obj["response"] as? [String: Any] {
                 if let um = resp["usageMetadata"] as? [String: Any] {
-                    if let p = (um["promptTokenCount"] as? NSNumber)?.intValue { inputTokens = p }
-                    if let c = (um["candidatesTokenCount"] as? NSNumber)?.intValue { outputTokens = c }
-                    if let cr = (um["cachedContentTokenCount"] as? NSNumber)?.intValue, cr > 0 {
-                        cacheReadTokens = cr
-                    }
+                    absorbGeminiUsageMetadata(um)
                 }
-                // Codex Responses: response.usage.{input_tokens, output_tokens, input_tokens_details.cached_tokens}
+                // 2. Codex Responses API: response.usage
                 if let u = resp["usage"] as? [String: Any] {
-                    if let i = (u["input_tokens"] as? NSNumber)?.intValue { inputTokens = i }
-                    if let o = (u["output_tokens"] as? NSNumber)?.intValue { outputTokens = o }
+                    if let i = (u["input_tokens"] as? NSNumber)?.intValue, i >= 0 {
+                        inputTokens = max(inputTokens ?? 0, i)
+                    }
+                    if let o = (u["output_tokens"] as? NSNumber)?.intValue, o >= 0 {
+                        outputTokens = max(outputTokens ?? 0, o)
+                    }
                     if let details = u["input_tokens_details"] as? [String: Any],
                        let cr = (details["cached_tokens"] as? NSNumber)?.intValue, cr > 0 {
-                        cacheReadTokens = cr
+                        cacheReadTokens = max(cacheReadTokens ?? 0, cr)
+                    }
+                    if let details = u["output_tokens_details"] as? [String: Any],
+                       let r = (details["reasoning_tokens"] as? NSNumber)?.intValue, r > 0 {
+                        reasoningTokens = max(reasoningTokens ?? 0, r)
                     }
                 }
             }
-            // Anthropic message_start: message.usage.{input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens}
+            if let um = obj["usageMetadata"] as? [String: Any] {
+                absorbGeminiUsageMetadata(um)
+            }
+
+            // 3. Anthropic message_start: message.usage
             if let msg = obj["message"] as? [String: Any], let u = msg["usage"] as? [String: Any] {
-                let baseIn = (u["input_tokens"] as? NSNumber)?.intValue
-                let cr = (u["cache_read_input_tokens"] as? NSNumber)?.intValue
-                let cw = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue
-                if cr != nil || cw != nil {
-                    isAnthropicCacheAccounting = true
-                }
-                if let cr, cr > 0 { cacheReadTokens = cr }
-                if let cw, cw > 0 { cacheWriteTokens = cw }
-                if let baseIn {
-                    inputTokens = baseIn + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
-                } else if cr != nil || cw != nil {
-                    inputTokens = (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
-                }
-                if let o = (u["output_tokens"] as? NSNumber)?.intValue, o > 0 { outputTokens = o }
+                isAnthropicCacheAccounting = true
+                absorbAnthropicUsage(u)
             }
-            // Direct usage (OpenAI or Anthropic non-stream / message_delta)
+
+            // 4. Direct usage (OpenAI / DeepSeek / OpenRouter or Anthropic non-stream / message_delta)
             if let u = obj["usage"] as? [String: Any] {
-                let crAnthropic = (u["cache_read_input_tokens"] as? NSNumber)?.intValue
-                let cwAnthropic = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue
-                if crAnthropic != nil || cwAnthropic != nil {
+                let hasAnthropicKeys = (u["cache_read_input_tokens"] != nil || u["cache_creation_input_tokens"] != nil)
+                let isAnthropicEvent = hasAnthropicKeys
+                    || (obj["type"] as? String) == "message_delta"
+                    || (obj["type"] as? String) == "message"
+                    || (isAnthropicCacheAccounting && u["prompt_tokens"] == nil)
+
+                if isAnthropicEvent {
                     isAnthropicCacheAccounting = true
-                }
-                if let crAnthropic, crAnthropic > 0 { cacheReadTokens = crAnthropic }
-                if let cwAnthropic, cwAnthropic > 0 { cacheWriteTokens = cwAnthropic }
-
-                if let details = (u["prompt_tokens_details"] as? [String: Any]) ?? (u["input_tokens_details"] as? [String: Any]),
-                   let crOpenAI = (details["cached_tokens"] as? NSNumber)?.intValue, crOpenAI > 0 {
-                    cacheReadTokens = crOpenAI
-                }
-
-                if let i = ((u["input_tokens"] ?? u["prompt_tokens"]) as? NSNumber)?.intValue {
-                    if isAnthropicCacheAccounting && u["prompt_tokens"] == nil {
-                        inputTokens = i + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
-                    } else {
-                        inputTokens = i
+                    absorbAnthropicUsage(u)
+                } else {
+                    // OpenAI / DeepSeek / OpenRouter
+                    if let details = (u["prompt_tokens_details"] as? [String: Any]) ?? (u["input_tokens_details"] as? [String: Any]),
+                       let cr = (details["cached_tokens"] as? NSNumber)?.intValue, cr > 0 {
+                        cacheReadTokens = max(cacheReadTokens ?? 0, cr)
+                    }
+                    // DeepSeek native prompt cache field
+                    if let dsHit = (u["prompt_cache_hit_tokens"] as? NSNumber)?.intValue, dsHit > 0 {
+                        cacheReadTokens = max(cacheReadTokens ?? 0, dsHit)
+                    }
+                    if let details = (u["completion_tokens_details"] as? [String: Any]) ?? (u["output_tokens_details"] as? [String: Any]),
+                       let r = (details["reasoning_tokens"] as? NSNumber)?.intValue, r > 0 {
+                        reasoningTokens = max(reasoningTokens ?? 0, r)
+                    }
+                    if let i = ((u["prompt_tokens"] ?? u["input_tokens"]) as? NSNumber)?.intValue, i >= 0 {
+                        inputTokens = max(inputTokens ?? 0, i)
+                    } else if let dsHit = (u["prompt_cache_hit_tokens"] as? NSNumber)?.intValue,
+                              let dsMiss = (u["prompt_cache_miss_tokens"] as? NSNumber)?.intValue {
+                        inputTokens = max(inputTokens ?? 0, dsHit + dsMiss)
+                    }
+                    if let o = ((u["completion_tokens"] ?? u["output_tokens"]) as? NSNumber)?.intValue, o >= 0 {
+                        outputTokens = max(outputTokens ?? 0, o)
                     }
                 }
-                if let o = ((u["output_tokens"] ?? u["completion_tokens"]) as? NSNumber)?.intValue {
-                    outputTokens = o
+            }
+        }
+
+        private mutating func absorbAnthropicUsage(_ u: [String: Any]) {
+            if let cr = (u["cache_read_input_tokens"] as? NSNumber)?.intValue, cr > 0 {
+                cacheReadTokens = max(cacheReadTokens ?? 0, cr)
+            }
+            if let cw = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue, cw > 0 {
+                cacheWriteTokens = max(cacheWriteTokens ?? 0, cw)
+            }
+            if let baseIn = (u["input_tokens"] as? NSNumber)?.intValue, baseIn >= 0 {
+                // Guard against trailing message_delta sending input_tokens: 0 and clobbering message_start
+                if baseIn > 0 || anthropicBaseInput == nil {
+                    anthropicBaseInput = baseIn
+                }
+            }
+            if anthropicBaseInput != nil || cacheReadTokens != nil || cacheWriteTokens != nil {
+                let recomputed = (anthropicBaseInput ?? 0) + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+                inputTokens = max(inputTokens ?? 0, recomputed)
+            }
+            if let o = (u["output_tokens"] as? NSNumber)?.intValue, o > 0 {
+                outputTokens = max(outputTokens ?? 0, o)
+            } else if let o = (u["output_tokens"] as? NSNumber)?.intValue, o == 0, outputTokens == nil {
+                outputTokens = 0
+            }
+            if let r = (u["thinking_tokens"] as? NSNumber)?.intValue, r > 0 {
+                reasoningTokens = max(reasoningTokens ?? 0, r)
+            }
+        }
+
+        private mutating func absorbGeminiUsageMetadata(_ um: [String: Any]) {
+            let p = (um["promptTokenCount"] as? NSNumber)?.intValue
+            let c = (um["candidatesTokenCount"] as? NSNumber)?.intValue
+            let th = (um["thoughtsTokenCount"] as? NSNumber)?.intValue
+            let tot = (um["totalTokenCount"] as? NSNumber)?.intValue
+            let cr = (um["cachedContentTokenCount"] as? NSNumber)?.intValue
+
+            if let p, p >= 0 {
+                inputTokens = max(inputTokens ?? 0, p)
+            }
+            if let cr, cr > 0 {
+                cacheReadTokens = max(cacheReadTokens ?? 0, cr)
+            }
+            if let th, th > 0 {
+                reasoningTokens = max(reasoningTokens ?? 0, th)
+            }
+
+            if let c {
+                let thVal = th ?? 0
+                let totalOut: Int
+                if thVal > 0 {
+                    if let tot, let p, p > 0, (p + c) == tot {
+                        // Variant where candidatesTokenCount already includes thoughts
+                        totalOut = c
+                    } else {
+                        // Standard Gemini / Vertex / Antigravity: thoughtsTokenCount is separate from candidatesTokenCount
+                        totalOut = c + thVal
+                    }
+                } else {
+                    totalOut = c
+                }
+                outputTokens = max(outputTokens ?? 0, totalOut)
+            } else if let th, th > 0 {
+                outputTokens = max(outputTokens ?? 0, th)
+            }
+        }
+
+        private mutating func detectFirstTokenEvent(_ obj: [String: Any]) {
+            guard firstTokenAt == nil else { return }
+
+            if let type = obj["type"] as? String {
+                switch type {
+                case "ping":
+                    return
+                case "message_start", "response.created", "response.in_progress":
+                    markFirstResponseIfNeeded()
+                    return
+                case "content_block_delta":
+                    markFirstTokenIfNeeded()
+                    return
+                case "content_block_start":
+                    if let cb = obj["content_block"] as? [String: Any],
+                       (cb["type"] as? String) == "tool_use" {
+                        markFirstTokenIfNeeded()
+                    }
+                    return
+                case "response.output_text.delta",
+                     "response.reasoning_summary_text.delta",
+                     "response.function_call_arguments.delta":
+                    if let d = obj["delta"] as? String, !d.isEmpty {
+                        markFirstTokenIfNeeded()
+                    }
+                    return
+                case "response.output_item.added":
+                    if let item = obj["item"] as? [String: Any],
+                       (item["type"] as? String) == "function_call" {
+                        markFirstTokenIfNeeded()
+                    }
+                    return
+                default:
+                    break
+                }
+            }
+
+            // OpenAI Chat Completions streaming chunk
+            if let choices = obj["choices"] as? [[String: Any]], let first = choices.first,
+               let delta = first["delta"] as? [String: Any] {
+                if let c = delta["content"] as? String, !c.isEmpty {
+                    markFirstTokenIfNeeded()
+                } else if let r = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String), !r.isEmpty {
+                    markFirstTokenIfNeeded()
+                } else if let tcs = delta["tool_calls"] as? [[String: Any]], !tcs.isEmpty {
+                    markFirstTokenIfNeeded()
+                } else if delta["role"] != nil {
+                    markFirstResponseIfNeeded()
+                }
+                return
+            }
+
+            // Antigravity / Gemini streaming chunk
+            let resp = (obj["response"] as? [String: Any]) ?? obj
+            if let candidates = resp["candidates"] as? [[String: Any]],
+               let content = candidates.first?["content"] as? [String: Any],
+               let parts = content["parts"] as? [[String: Any]] {
+                for p in parts {
+                    if let t = p["text"] as? String, !t.isEmpty {
+                        markFirstTokenIfNeeded()
+                        return
+                    }
+                    if p["functionCall"] != nil {
+                        markFirstTokenIfNeeded()
+                        return
+                    }
                 }
             }
         }
@@ -1080,12 +1234,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                         var usage = UsageTracker()
 
                         let completed = try await Self.streamSSEPayloads(from: stream, client: client) { chunkData in
-                            usage.absorbJSON(chunkData)
+                            usage.absorbJSON(chunkData, detectFirstToken: true)
                             let outEvents = isAnthropic
                                 ? (anthropicConv?.processAntigravityChunk(chunkData) ?? [])
                                 : (openAIConv?.processAntigravityChunk(chunkData) ?? [])
                             for ev in outEvents {
-                                usage.markFirstTokenIfNeeded()
                                 if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
                                     return false
                                 }
@@ -1110,6 +1263,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                             status: completed ? 200 : 499,
                             startTime: startTime,
                             usage: usage,
+                            isStream: true,
                             error: completed ? nil : "Client disconnected"
                         )
                         return
@@ -1155,7 +1309,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                             ? ProxyTranslators.antigravityToAnthropicResponse(data, requestedModel: requestedModel)
                             : ProxyTranslators.antigravityToOpenAIResponse(data, requestedModel: requestedModel)
                         await writeJSONResponse(to: client, status: 200, body: translated)
-                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 200, startTime: startTime, usage: usage)
+                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 200, startTime: startTime, usage: usage, isStream: false)
                         return
                     }
                 } catch {
@@ -1258,12 +1412,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                     let oConv = isAnthropic ? nil : CodexTranslators.CodexToOpenAISSEConverter(requestedModel: requestedModel)
 
                     let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
-                        usage.absorbJSON(d)
+                        usage.absorbJSON(d, detectFirstToken: true)
                         let outEvents = isAnthropic
                             ? (aConv?.processEvent(d) ?? [])
                             : (oConv?.processEvent(d) ?? [])
                         for ev in outEvents {
-                            usage.markFirstTokenIfNeeded()
                             if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
                                 return false
                             }
@@ -1286,6 +1439,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                         status: completed ? 200 : 499,
                         startTime: startTime,
                         usage: usage,
+                        isStream: true,
                         error: completed ? nil : "Client disconnected"
                     )
                 } else {
@@ -1310,6 +1464,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                         status: completed ? 200 : 499,
                         startTime: startTime,
                         usage: usage,
+                        isStream: false,
                         error: completed ? nil : "Client disconnected"
                     )
                 }
@@ -1373,6 +1528,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                 ? ProxyTranslators.sanitizeAnthropicHistoryForPassthrough(originalBodyObj)
                 : originalBodyObj
             if !effectiveModel.isEmpty { copy["model"] = effectiveModel }
+            if !upstreamIsAnthropic && isStream && copy["stream_options"] == nil {
+                copy["stream_options"] = ["include_usage": true]
+            }
             forwardBody = copy
         } else if isAnthropic && !upstreamIsAnthropic {
             forwardBody = ProxyTranslators.anthropicRequestToOpenAI(
@@ -1431,7 +1589,6 @@ public final class LocalProxyServer: @unchecked Sendable {
                             completed = false
                             break
                         }
-                        usage.markFirstTokenIfNeeded()
                         if !(await writeChunkedData(to: client, data: chunk)) {
                             completed = false
                             break
@@ -1447,7 +1604,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                                     let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                                     if !payloadStr.isEmpty && payloadStr != "[DONE]",
                                        let d = payloadStr.data(using: .utf8) {
-                                        usage.absorbJSON(d)
+                                        usage.absorbJSON(d, detectFirstToken: true)
                                     }
                                 }
                             }
@@ -1461,16 +1618,15 @@ public final class LocalProxyServer: @unchecked Sendable {
                         let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
                         if !payloadStr.isEmpty && payloadStr != "[DONE]",
                            let d = payloadStr.data(using: .utf8) {
-                            usage.absorbJSON(d)
+                            usage.absorbJSON(d, detectFirstToken: true)
                         }
                     }
                 } else if isAnthropic && !upstreamIsAnthropic {
                     // OpenAI SSE -> Anthropic SSE
                     let conv = ProxyTranslators.OpenAIToAnthropicSSEConverter(requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
                     completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
-                        usage.absorbJSON(d)
+                        usage.absorbJSON(d, detectFirstToken: true)
                         for ev in conv.processOpenAIChunk(d) {
-                            usage.markFirstTokenIfNeeded()
                             if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
                                 return false
                             }
@@ -1486,9 +1642,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                     // Anthropic SSE -> OpenAI SSE
                     let conv = ProxyTranslators.AnthropicToOpenAISSEConverter(requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
                     completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
-                        usage.absorbJSON(d)
+                        usage.absorbJSON(d, detectFirstToken: true)
                         for ev in conv.processAnthropicChunk(d) {
-                            usage.markFirstTokenIfNeeded()
                             if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
                                 return false
                             }
@@ -1514,6 +1669,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     status: completed ? status : 499,
                     startTime: startTime,
                     usage: usage,
+                    isStream: true,
                     error: completed ? nil : "Client disconnected"
                 )
             } else {
@@ -1540,7 +1696,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     outData = ProxyTranslators.anthropicResponseToOpenAI(data, requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
                 }
                 await writeJSONResponse(to: client, status: status, body: outData)
-                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, usage: usage)
+                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, usage: usage, isStream: false)
             }
         } catch {
             if sseHeadersSent {
@@ -1569,6 +1725,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         status: Int,
         startTime: CFAbsoluteTime,
         usage: UsageTracker? = nil,
+        isStream: Bool? = nil,
         error: String? = nil
     ) {
         let ms = Int((CFAbsoluteTimeGetCurrent() - startTime) * 1000)
@@ -1585,6 +1742,8 @@ public final class LocalProxyServer: @unchecked Sendable {
             outputTokens: usage?.outputTokens,
             cacheReadTokens: usage?.cacheReadTokens,
             cacheWriteTokens: usage?.cacheWriteTokens,
+            reasoningTokens: usage?.reasoningTokens,
+            isStream: isStream,
             error: error
         ))
     }

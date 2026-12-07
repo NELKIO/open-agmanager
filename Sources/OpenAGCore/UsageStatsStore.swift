@@ -17,6 +17,9 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
     public let outputTokens: Int
     public let cacheReadTokens: Int
     public let cacheWriteTokens: Int
+    public let reasoningTokens: Int
+    public let endpoint: String?
+    public let isStream: Bool?
     public let error: String?
 
     public init(
@@ -34,6 +37,9 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
         outputTokens: Int = 0,
         cacheReadTokens: Int = 0,
         cacheWriteTokens: Int = 0,
+        reasoningTokens: Int = 0,
+        endpoint: String? = nil,
+        isStream: Bool? = nil,
         error: String? = nil
     ) {
         self.id = id
@@ -56,14 +62,57 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
         self.outputTokens = max(0, outputTokens)
         self.cacheReadTokens = max(0, cacheReadTokens)
         self.cacheWriteTokens = max(0, cacheWriteTokens)
+        self.reasoningTokens = max(0, reasoningTokens)
+        self.endpoint = endpoint
+        self.isStream = isStream
         self.error = error
     }
 
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        self.id = try c.decodeIfPresent(UUID.self, forKey: .id) ?? UUID()
+        self.timestamp = try c.decode(Int64.self, forKey: .timestamp)
+        self.model = try c.decode(String.self, forKey: .model)
+        self.baseModel = try c.decodeIfPresent(String.self, forKey: .baseModel) ?? Self.parseModelAndEffort(self.model).baseModel
+        self.effort = try c.decodeIfPresent(String.self, forKey: .effort)
+        self.provider = try c.decode(String.self, forKey: .provider)
+        self.account = try c.decodeIfPresent(String.self, forKey: .account)
+        self.statusCode = try c.decode(Int.self, forKey: .statusCode)
+        self.durationMs = max(0, try c.decode(Int.self, forKey: .durationMs))
+        self.ttftMs = try c.decodeIfPresent(Int.self, forKey: .ttftMs).map { max(0, $0) }
+        self.inputTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0)
+        self.outputTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0)
+        self.cacheReadTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0)
+        self.cacheWriteTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0)
+        self.reasoningTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .reasoningTokens) ?? 0)
+        self.endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint)
+        self.isStream = try c.decodeIfPresent(Bool.self, forKey: .isStream)
+        self.error = try c.decodeIfPresent(String.self, forKey: .error)
+    }
+
     public var totalTokens: Int { inputTokens + outputTokens }
+    public var uncachedInputTokens: Int { max(0, inputTokens - cacheReadTokens - cacheWriteTokens) }
+    public var visibleOutputTokens: Int { max(0, outputTokens - reasoningTokens) }
     public var date: Date { Date(timeIntervalSince1970: TimeInterval(timestamp)) }
     public var isSuccess: Bool { (200..<300).contains(statusCode) }
     public var isCancelled: Bool { statusCode == 499 }
     public var isError: Bool { !isSuccess && !isCancelled }
+
+    /// Effective generation window in milliseconds for output throughput (`tok/s`) calculation.
+    /// Requires at least 20 output tokens and 150ms of active generation to avoid distorted spikes on tiny bursts.
+    public var generationWindowMs: Int? {
+        guard isSuccess, outputTokens >= 20, durationMs >= 150 else { return nil }
+        if let ttft = ttftMs {
+            let gen = durationMs - ttft
+            return gen >= 150 ? gen : nil
+        }
+        return durationMs
+    }
+
+    public var tokensPerSecond: Double? {
+        guard let genMs = generationWindowMs, genMs > 0 else { return nil }
+        return Double(outputTokens) / (Double(genMs) / 1000.0)
+    }
 
     public var displayModelName: String {
         UsageAnalytics.humanModelName(for: baseModel)
@@ -75,6 +124,15 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
             : log.resolvedModel
         let parsedModel = parseModelAndEffort(modelSource)
         let parsedRoute = parseRoute(log.routeLabel)
+        let ep: String?
+        let lowerPath = log.path.lowercased()
+        if lowerPath.contains("messages") {
+            ep = "anthropic"
+        } else if lowerPath.contains("completions") {
+            ep = "openai"
+        } else {
+            ep = nil
+        }
 
         return UsageEvent(
             id: log.id,
@@ -91,6 +149,9 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
             outputTokens: log.outputTokens ?? 0,
             cacheReadTokens: log.cacheReadTokens ?? 0,
             cacheWriteTokens: log.cacheWriteTokens ?? 0,
+            reasoningTokens: log.reasoningTokens ?? 0,
+            endpoint: ep,
+            isStream: log.isStream,
             error: log.error
         )
     }
@@ -103,7 +164,6 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
         var detectedEffort: String? = nil
         let validEfforts = Set(["low", "medium", "high", "xhigh", "max"])
 
-        // 1. Check trailing " (effort)" added by Codex / custom providers
         if s.hasSuffix(")"), let openIdx = s.lastIndex(of: "(") {
             let inside = s[s.index(after: openIdx)..<s.index(before: s.endIndex)]
                 .trimmingCharacters(in: .whitespacesAndNewlines)
@@ -116,7 +176,6 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
             }
         }
 
-        // 2. Strip optional Antigravity namespace prefix
         let lowerPrefix = s.lowercased()
         if lowerPrefix.hasPrefix("ag/") {
             s = String(s.dropFirst(3))
@@ -124,7 +183,6 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
             s = String(s.dropFirst("antigravity/".count))
         }
 
-        // 3. Check trailing "-xhigh" / "-high" / "-medium" / "-low" on Antigravity resolved model IDs
         let lowerNow = s.lowercased()
         for (suffix, level) in [("-xhigh", "xhigh"), ("-high", "high"), ("-medium", "medium"), ("-low", "low")] {
             if lowerNow.hasSuffix(suffix) && s.count > suffix.count {
@@ -265,11 +323,13 @@ public final class UsageStatsStore: Sendable {
         iso.formatOptions = [.withInternetDateTime]
 
         var lines: [String] = [
-            "timestamp_iso,provider,account,model,base_model,effort,status_code,duration_ms,ttft_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,error"
+            "timestamp_iso,provider,account,model,base_model,effort,endpoint,is_stream,status_code,duration_ms,ttft_ms,tokens_per_sec,input_tokens,uncached_input_tokens,cache_read_tokens,cache_write_tokens,output_tokens,reasoning_tokens,total_tokens,error"
         ]
         lines.reserveCapacity(events.count + 1)
 
         for e in events.sorted(by: { $0.timestamp < $1.timestamp }) {
+            let tpsStr = e.tokensPerSecond.map { String(format: "%.1f", $0) } ?? ""
+            let streamStr = e.isStream.map { $0 ? "true" : "false" } ?? ""
             let cols: [String] = [
                 iso.string(from: e.date),
                 e.provider,
@@ -277,13 +337,18 @@ public final class UsageStatsStore: Sendable {
                 e.model,
                 e.baseModel,
                 e.effort ?? "",
+                e.endpoint ?? "",
+                streamStr,
                 String(e.statusCode),
                 String(e.durationMs),
                 e.ttftMs.map(String.init) ?? "",
+                tpsStr,
                 String(e.inputTokens),
-                String(e.outputTokens),
+                String(e.uncachedInputTokens),
                 String(e.cacheReadTokens),
                 String(e.cacheWriteTokens),
+                String(e.outputTokens),
+                String(e.reasoningTokens),
                 String(e.totalTokens),
                 e.error ?? ""
             ]
@@ -327,6 +392,13 @@ public enum StatsTimeRange: String, CaseIterable, Identifiable, Sendable {
     }
 }
 
+public struct StatusCountStat: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let label: String
+    public let count: Int
+    public let isError: Bool
+}
+
 public struct UsageSummary: Equatable, Sendable {
     public let totalRequests: Int
     public let successfulRequests: Int
@@ -334,17 +406,26 @@ public struct UsageSummary: Equatable, Sendable {
     public let cancelledRequests: Int
     public let successRate: Double
     public let totalInputTokens: Int
+    public let totalUncachedInputTokens: Int
     public let totalOutputTokens: Int
+    public let totalVisibleOutputTokens: Int
+    public let totalReasoningTokens: Int
     public let totalCacheReadTokens: Int
     public let totalCacheWriteTokens: Int
     public let totalTokens: Int
     public let cacheHitRate: Double
     public let avgTTFTMs: Int?
+    public let p50TTFTMs: Int?
+    public let p95TTFTMs: Int?
     public let p50DurationMs: Int?
     public let p95DurationMs: Int?
+    public let avgTokensPerSec: Double?
     public let uniqueModels: Int
     public let uniqueProviders: Int
     public let topModelName: String?
+    public let anthropicRequests: Int
+    public let openAIRequests: Int
+    public let statusBreakdown: [StatusCountStat]
 
     public static let empty = UsageSummary(
         totalRequests: 0,
@@ -353,17 +434,26 @@ public struct UsageSummary: Equatable, Sendable {
         cancelledRequests: 0,
         successRate: 0,
         totalInputTokens: 0,
+        totalUncachedInputTokens: 0,
         totalOutputTokens: 0,
+        totalVisibleOutputTokens: 0,
+        totalReasoningTokens: 0,
         totalCacheReadTokens: 0,
         totalCacheWriteTokens: 0,
         totalTokens: 0,
         cacheHitRate: 0,
         avgTTFTMs: nil,
+        p50TTFTMs: nil,
+        p95TTFTMs: nil,
         p50DurationMs: nil,
         p95DurationMs: nil,
+        avgTokensPerSec: nil,
         uniqueModels: 0,
         uniqueProviders: 0,
-        topModelName: nil
+        topModelName: nil,
+        anthropicRequests: 0,
+        openAIRequests: 0,
+        statusBreakdown: []
     )
 }
 
@@ -378,8 +468,11 @@ public struct UsageTimeBucket: Identifiable, Equatable, Sendable {
     public let inputTokens: Int
     public let outputTokens: Int
     public let cacheReadTokens: Int
+    public let cacheWriteTokens: Int
+    public let reasoningTokens: Int
     public let avgTTFTMs: Int?
     public let avgDurationMs: Int?
+    public let avgTokensPerSec: Double?
 
     public var totalTokens: Int { inputTokens + outputTokens }
 }
@@ -394,12 +487,18 @@ public struct UsageCategoryStat: Identifiable, Equatable, Sendable {
     public let inputTokens: Int
     public let outputTokens: Int
     public let cacheReadTokens: Int
+    public let cacheWriteTokens: Int
+    public let reasoningTokens: Int
     public let avgTTFTMs: Int?
     public let avgDurationMs: Int?
+    public let avgTokensPerSec: Double?
     public let tokenShare: Double
     public let requestShare: Double
 
     public var totalTokens: Int { inputTokens + outputTokens }
+    public var cacheHitRate: Double {
+        inputTokens > 0 ? min(1.0, max(0.0, Double(cacheReadTokens) / Double(inputTokens))) : 0
+    }
 }
 
 public struct UsageEffortStat: Identifiable, Equatable, Sendable {
@@ -420,6 +519,8 @@ public struct HourlyActivityPoint: Identifiable, Equatable, Sendable {
 
 public struct StatsSnapshot: Equatable, Sendable {
     public let range: StatsTimeRange
+    public let providerFilter: String?
+    public let availableProviders: [String]
     public let generatedAt: Date
     public let filteredEventsCount: Int
     public let summary: UsageSummary
@@ -430,9 +531,11 @@ public struct StatsSnapshot: Equatable, Sendable {
     public let accounts: [UsageCategoryStat]
     public let hourlyProfile: [HourlyActivityPoint]
 
-    public static func empty(range: StatsTimeRange = .week7d, now: Date = Date()) -> StatsSnapshot {
+    public static func empty(range: StatsTimeRange = .week7d, providerFilter: String? = nil, now: Date = Date()) -> StatsSnapshot {
         StatsSnapshot(
             range: range,
+            providerFilter: providerFilter,
+            availableProviders: [],
             generatedAt: now,
             filteredEventsCount: 0,
             summary: .empty,
@@ -453,13 +556,23 @@ public enum UsageAnalytics {
     public static func compute(
         events: [UsageEvent],
         range: StatsTimeRange,
+        providerFilter: String? = nil,
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> StatsSnapshot {
-        let filtered = filter(events: events, range: range, now: now)
+        let rangeEvents = filter(events: events, range: range, now: now)
+        let availableProviders = Array(Set(rangeEvents.map(\.provider))).sorted()
+        let activeFilter: String? = {
+            guard let f = providerFilter, !f.isEmpty, availableProviders.contains(f) else { return nil }
+            return f
+        }()
+        let filtered = activeFilter.map { pf in rangeEvents.filter { $0.provider == pf } } ?? rangeEvents
+
         guard !filtered.isEmpty else {
             return StatsSnapshot(
                 range: range,
+                providerFilter: activeFilter,
+                availableProviders: availableProviders,
                 generatedAt: now,
                 filteredEventsCount: 0,
                 summary: .empty,
@@ -476,13 +589,21 @@ public enum UsageAnalytics {
         var errorCount = 0
         var cancelCount = 0
         var sumIn = 0
+        var sumUncachedIn = 0
         var sumOut = 0
+        var sumVisibleOut = 0
+        var sumReasoning = 0
         var sumCacheRead = 0
         var sumCacheWrite = 0
+        var tpsOutSum = 0
+        var tpsGenMsSum = 0
         var ttfts: [Int] = []
         var durations: [Int] = []
         var modelKeys = Set<String>()
         var providerKeys = Set<String>()
+        var anthReqs = 0
+        var openaiReqs = 0
+        var statusBuckets: [String: (label: String, count: Int, isError: Bool)] = [:]
 
         ttfts.reserveCapacity(filtered.count)
         durations.reserveCapacity(filtered.count)
@@ -490,19 +611,46 @@ public enum UsageAnalytics {
         for e in filtered {
             if e.isSuccess {
                 successCount += 1
+                var cur = statusBuckets["2xx"] ?? ("2xx OK", 0, false)
+                cur.count += 1
+                statusBuckets["2xx"] = cur
             } else if e.isCancelled {
                 cancelCount += 1
+                var cur = statusBuckets["499"] ?? ("499 Stop", 0, false)
+                cur.count += 1
+                statusBuckets["499"] = cur
             } else {
                 errorCount += 1
+                let (key, label): (String, String)
+                switch e.statusCode {
+                case 429: (key, label) = ("429", "429 Limit")
+                case 401, 403: (key, label) = ("401", "401/403 Auth")
+                case 500..<600: (key, label) = ("5xx", "5xx Upstream")
+                default: (key, label) = ("4xx", "\(e.statusCode) Err")
+                }
+                var cur = statusBuckets[key] ?? (label, 0, true)
+                cur.count += 1
+                statusBuckets[key] = cur
             }
+
             sumIn += e.inputTokens
+            sumUncachedIn += e.uncachedInputTokens
             sumOut += e.outputTokens
+            sumVisibleOut += e.visibleOutputTokens
+            sumReasoning += e.reasoningTokens
             sumCacheRead += e.cacheReadTokens
             sumCacheWrite += e.cacheWriteTokens
+
+            if let genMs = e.generationWindowMs {
+                tpsOutSum += e.outputTokens
+                tpsGenMsSum += genMs
+            }
             if let t = e.ttftMs, t > 0 { ttfts.append(t) }
             if e.durationMs > 0 { durations.append(e.durationMs) }
             modelKeys.insert(e.baseModel.lowercased())
             providerKeys.insert(e.provider.lowercased())
+            if e.endpoint == "anthropic" { anthReqs += 1 }
+            else if e.endpoint == "openai" { openaiReqs += 1 }
         }
 
         let totalTokens = sumIn + sumOut
@@ -513,15 +661,26 @@ public enum UsageAnalytics {
         let cacheHitRate = sumIn > 0
             ? min(1.0, max(0.0, Double(sumCacheRead) / Double(sumIn)))
             : 0.0
+        let sortedTTFTs = ttfts.sorted()
         let avgTTFT = ttfts.isEmpty ? nil : ttfts.reduce(0, +) / ttfts.count
+        let p50TTFT = percentile(sortedTTFTs, p: 0.50)
+        let p95TTFT = percentile(sortedTTFTs, p: 0.95)
         let sortedDurations = durations.sorted()
         let p50 = percentile(sortedDurations, p: 0.50)
         let p95 = percentile(sortedDurations, p: 0.95)
+        let avgTPS = tpsGenMsSum > 0 ? Double(tpsOutSum) / (Double(tpsGenMsSum) / 1000.0) : nil
 
+        let statusOrder = ["2xx", "429", "401", "5xx", "4xx", "499"]
+        let statusList: [StatusCountStat] = statusOrder.compactMap { key in
+            guard let item = statusBuckets[key], item.count > 0 else { return nil }
+            return StatusCountStat(id: key, label: item.label, count: item.count, isError: item.isError)
+        }
+
+        // Provider breakdown shows all providers in range when unfiltered, or the selected provider when filtered
         let providers = buildCategoryBreakdown(
-            events: filtered,
-            totalTokens: totalTokens,
-            totalRequests: filtered.count,
+            events: rangeEvents,
+            totalTokens: rangeEvents.reduce(0) { $0 + $1.totalTokens },
+            totalRequests: rangeEvents.count,
             keyFn: { $0.provider },
             nameFn: { $0.provider },
             subtitleFn: { _ in nil }
@@ -557,21 +716,32 @@ public enum UsageAnalytics {
             cancelledRequests: cancelCount,
             successRate: successRate,
             totalInputTokens: sumIn,
+            totalUncachedInputTokens: sumUncachedIn,
             totalOutputTokens: sumOut,
+            totalVisibleOutputTokens: sumVisibleOut,
+            totalReasoningTokens: sumReasoning,
             totalCacheReadTokens: sumCacheRead,
             totalCacheWriteTokens: sumCacheWrite,
             totalTokens: totalTokens,
             cacheHitRate: cacheHitRate,
             avgTTFTMs: avgTTFT,
+            p50TTFTMs: p50TTFT,
+            p95TTFTMs: p95TTFT,
             p50DurationMs: p50,
             p95DurationMs: p95,
+            avgTokensPerSec: avgTPS,
             uniqueModels: modelKeys.count,
             uniqueProviders: providerKeys.count,
-            topModelName: models.first?.name
+            topModelName: models.first?.name,
+            anthropicRequests: anthReqs,
+            openAIRequests: openaiReqs,
+            statusBreakdown: statusList
         )
 
         return StatsSnapshot(
             range: range,
+            providerFilter: activeFilter,
+            availableProviders: availableProviders,
             generatedAt: now,
             filteredEventsCount: filtered.count,
             summary: summary,
@@ -640,7 +810,6 @@ public enum UsageAnalytics {
                     startDate = calendar.date(byAdding: .day, value: -(days - 1), to: todayStart) ?? earliestDay
                     bucketCount = days
                 } else {
-                    // Weekly buckets for multi-month ranges
                     stepSeconds = 7 * 86_400
                     let weeks = min(14, max(7, (spanDays + 6) / 7))
                     startDate = calendar.date(byAdding: .day, value: -((weeks - 1) * 7), to: todayStart) ?? earliestDay
@@ -661,10 +830,14 @@ public enum UsageAnalytics {
             var inputTokens = 0
             var outputTokens = 0
             var cacheReadTokens = 0
+            var cacheWriteTokens = 0
+            var reasoningTokens = 0
             var ttftSum = 0
             var ttftCount = 0
             var durSum = 0
             var durCount = 0
+            var tpsOutSum = 0
+            var tpsGenMsSum = 0
         }
         var accs = Array(repeating: Acc(), count: bucketCount)
 
@@ -682,6 +855,8 @@ public enum UsageAnalytics {
             accs[idx].inputTokens += e.inputTokens
             accs[idx].outputTokens += e.outputTokens
             accs[idx].cacheReadTokens += e.cacheReadTokens
+            accs[idx].cacheWriteTokens += e.cacheWriteTokens
+            accs[idx].reasoningTokens += e.reasoningTokens
             if let t = e.ttftMs, t > 0 {
                 accs[idx].ttftSum += t
                 accs[idx].ttftCount += 1
@@ -689,6 +864,10 @@ public enum UsageAnalytics {
             if e.durationMs > 0 {
                 accs[idx].durSum += e.durationMs
                 accs[idx].durCount += 1
+            }
+            if let genMs = e.generationWindowMs {
+                accs[idx].tpsOutSum += e.outputTokens
+                accs[idx].tpsGenMsSum += genMs
             }
         }
 
@@ -708,6 +887,7 @@ public enum UsageAnalytics {
             let bStart = Date(timeIntervalSince1970: TimeInterval(bStartTs))
             let bEnd = Date(timeIntervalSince1970: TimeInterval(bStartTs + stepSeconds))
             let a = accs[i]
+            let tps = a.tpsGenMsSum > 0 ? Double(a.tpsOutSum) / (Double(a.tpsGenMsSum) / 1000.0) : nil
             return UsageTimeBucket(
                 id: bStartTs,
                 bucketStart: bStart,
@@ -719,8 +899,11 @@ public enum UsageAnalytics {
                 inputTokens: a.inputTokens,
                 outputTokens: a.outputTokens,
                 cacheReadTokens: a.cacheReadTokens,
+                cacheWriteTokens: a.cacheWriteTokens,
+                reasoningTokens: a.reasoningTokens,
                 avgTTFTMs: a.ttftCount > 0 ? a.ttftSum / a.ttftCount : nil,
-                avgDurationMs: a.durCount > 0 ? a.durSum / a.durCount : nil
+                avgDurationMs: a.durCount > 0 ? a.durSum / a.durCount : nil,
+                avgTokensPerSec: tps
             )
         }
     }
@@ -745,10 +928,14 @@ public enum UsageAnalytics {
             var inputTokens = 0
             var outputTokens = 0
             var cacheReadTokens = 0
+            var cacheWriteTokens = 0
+            var reasoningTokens = 0
             var ttftSum = 0
             var ttftCount = 0
             var durSum = 0
             var durCount = 0
+            var tpsOutSum = 0
+            var tpsGenMsSum = 0
         }
 
         var map: [String: Acc] = [:]
@@ -761,6 +948,8 @@ public enum UsageAnalytics {
             a.inputTokens += e.inputTokens
             a.outputTokens += e.outputTokens
             a.cacheReadTokens += e.cacheReadTokens
+            a.cacheWriteTokens += e.cacheWriteTokens
+            a.reasoningTokens += e.reasoningTokens
             if let t = e.ttftMs, t > 0 {
                 a.ttftSum += t
                 a.ttftCount += 1
@@ -768,6 +957,10 @@ public enum UsageAnalytics {
             if e.durationMs > 0 {
                 a.durSum += e.durationMs
                 a.durCount += 1
+            }
+            if let genMs = e.generationWindowMs {
+                a.tpsOutSum += e.outputTokens
+                a.tpsGenMsSum += genMs
             }
             map[key] = a
         }
@@ -779,6 +972,7 @@ public enum UsageAnalytics {
                     ? Double(tok) / Double(totalTokens)
                     : (totalRequests > 0 ? Double(a.requests) / Double(totalRequests) : 0)
                 let reqShare = totalRequests > 0 ? Double(a.requests) / Double(totalRequests) : 0
+                let tps = a.tpsGenMsSum > 0 ? Double(a.tpsOutSum) / (Double(a.tpsGenMsSum) / 1000.0) : nil
                 return UsageCategoryStat(
                     id: a.id,
                     name: a.name,
@@ -789,8 +983,11 @@ public enum UsageAnalytics {
                     inputTokens: a.inputTokens,
                     outputTokens: a.outputTokens,
                     cacheReadTokens: a.cacheReadTokens,
+                    cacheWriteTokens: a.cacheWriteTokens,
+                    reasoningTokens: a.reasoningTokens,
                     avgTTFTMs: a.ttftCount > 0 ? a.ttftSum / a.ttftCount : nil,
                     avgDurationMs: a.durCount > 0 ? a.durSum / a.durCount : nil,
+                    avgTokensPerSec: tps,
                     tokenShare: tokShare,
                     requestShare: reqShare
                 )
@@ -923,22 +1120,35 @@ public enum UsageAnalytics {
         return String(format: "%.1f%%", pct)
     }
 
+    public static func formatTokensPerSec(_ tps: Double) -> String {
+        if tps >= 100 {
+            return "\(Int(tps.rounded())) t/s"
+        }
+        return String(format: "%.1f t/s", tps)
+    }
+
     public static func markdownSummary(for snapshot: StatsSnapshot) -> String {
         let s = snapshot.summary
+        let scope = snapshot.providerFilter.map { "\(snapshot.range.displayTitle) · \($0)" } ?? snapshot.range.displayTitle
         var lines: [String] = [
-            "Open AGManager Usage Summary (\(snapshot.range.displayTitle))",
+            "Open AGManager Usage Summary (\(scope))",
             "Requests: \(s.totalRequests) (\(formatPercent(s.successRate)) OK, \(s.errorRequests) err)",
             "Tokens: \(formatCompactNumber(s.totalTokens)) total (\(formatCompactNumber(s.totalInputTokens)) in · \(formatCompactNumber(s.totalOutputTokens)) out)"
         ]
-        if s.totalCacheReadTokens > 0 {
-            lines.append("Prompt Cache: \(formatCompactNumber(s.totalCacheReadTokens)) cached (\(formatPercent(s.cacheHitRate)) hit rate)")
+        if s.totalCacheReadTokens > 0 || s.totalCacheWriteTokens > 0 {
+            lines.append("Prompt Cache: \(formatCompactNumber(s.totalCacheReadTokens)) read (\(formatPercent(s.cacheHitRate)) hit) · \(formatCompactNumber(s.totalCacheWriteTokens)) write · \(formatCompactNumber(s.totalUncachedInputTokens)) fresh")
         }
-        if let ttft = s.avgTTFTMs {
-            var lat = "Latency: avg TTFT \(formatDurationMs(ttft))"
-            if let p50 = s.p50DurationMs, let p95 = s.p95DurationMs {
-                lat += " · p50 \(formatDurationMs(p50)) · p95 \(formatDurationMs(p95))"
-            }
-            lines.append(lat)
+        if s.totalReasoningTokens > 0 {
+            lines.append("Reasoning Tokens: \(formatCompactNumber(s.totalReasoningTokens))")
+        }
+        var perfParts: [String] = []
+        if let tps = s.avgTokensPerSec { perfParts.append("speed \(formatTokensPerSec(tps))") }
+        if let ttft = s.avgTTFTMs { perfParts.append("avg TTFT \(formatDurationMs(ttft))") }
+        if let p50 = s.p50DurationMs, let p95 = s.p95DurationMs {
+            perfParts.append("p50 \(formatDurationMs(p50)) · p95 \(formatDurationMs(p95))")
+        }
+        if !perfParts.isEmpty {
+            lines.append("Performance: \(perfParts.joined(separator: " · "))")
         }
         if !snapshot.providers.isEmpty {
             let provs = snapshot.providers.prefix(5).map {
@@ -947,8 +1157,9 @@ public enum UsageAnalytics {
             lines.append("Providers: \(provs)")
         }
         if !snapshot.models.isEmpty {
-            let mods = snapshot.models.prefix(5).map {
-                "\($0.name): \(formatCompactNumber($0.totalTokens)) tok (\($0.requests) req)"
+            let mods = snapshot.models.prefix(5).map { m in
+                let spd = m.avgTokensPerSec.map { " · \(formatTokensPerSec($0))" } ?? ""
+                return "\(m.name): \(formatCompactNumber(m.totalTokens)) tok (\(m.requests) req\(spd))"
             }.joined(separator: " | ")
             lines.append("Top Models: \(mods)")
         }

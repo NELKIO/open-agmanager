@@ -885,6 +885,159 @@ struct OpenAGCoreTests {
         #expect(log.inputTokens == 1000)
         #expect(log.outputTokens == 80)
         #expect(log.cacheReadTokens == 750)
+        #expect(log.reasoningTokens == 42)
+        #expect(log.isStream == true)
+
+        // Also verify OpenAI->OpenAI passthrough auto-injects stream_options.include_usage
+        var oaiReq = URLRequest(url: URL(string: "http://127.0.0.1:\(proxy.activePort)/v1/chat/completions")!)
+        oaiReq.httpMethod = "POST"
+        oaiReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        oaiReq.httpBody = Data("{\"model\":\"mock-cached\",\"stream\":true,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}".utf8)
+        let (_, oaiResp) = try await URLSession.shared.data(for: oaiReq)
+        #expect((oaiResp as? HTTPURLResponse)?.statusCode == 200)
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let oaiLog = try #require(logBox.last)
+        #expect(oaiLog.path == "/v1/chat/completions")
+        #expect(oaiLog.inputTokens == 1000)
+        #expect(oaiLog.cacheReadTokens == 750)
+        #expect(oaiLog.reasoningTokens == 42)
+    }
+
+    @Test("UsageTracker accurately accounts Anthropic cache/message_delta, Gemini thoughtsTokenCount, DeepSeek cache, Codex reasoning, and ping-safe TTFT")
+    func usageTrackerExactAccountingAcrossAllProviders() throws {
+        // 1. Anthropic SSE: message_start with cache + trailing message_delta with input_tokens: 0 must NOT clobber inputTokens
+        var anth = LocalProxyServer.UsageTracker()
+        anth.absorbDict(["type": "ping"], detectFirstToken: true)
+        #expect(anth.firstTokenAt == nil && anth.firstResponseAt == nil)
+        anth.absorbDict([
+            "type": "message_start",
+            "message": [
+                "usage": [
+                    "input_tokens": 12,
+                    "cache_read_input_tokens": 85_000,
+                    "cache_creation_input_tokens": 3_900,
+                    "output_tokens": 1
+                ]
+            ]
+        ], detectFirstToken: true)
+        #expect(anth.firstTokenAt == nil && anth.firstResponseAt != nil)
+        anth.absorbDict(["type": "content_block_delta", "delta": ["type": "text_delta", "text": "Hi"]], detectFirstToken: true)
+        #expect(anth.firstTokenAt != nil)
+        anth.absorbDict([
+            "type": "message_delta",
+            "usage": ["input_tokens": 0, "output_tokens": 2136]
+        ], detectFirstToken: true)
+        #expect(anth.inputTokens == 88_912)
+        #expect(anth.cacheReadTokens == 85_000)
+        #expect(anth.cacheWriteTokens == 3_900)
+        #expect(anth.outputTokens == 2136)
+
+        // 2. Gemini / Antigravity: separate thoughtsTokenCount (candidates + thoughts + prompt == total)
+        var gemSeparate = LocalProxyServer.UsageTracker()
+        gemSeparate.absorbDict([
+            "response": [
+                "usageMetadata": [
+                    "promptTokenCount": 1200,
+                    "candidatesTokenCount": 80,
+                    "thoughtsTokenCount": 1500,
+                    "cachedContentTokenCount": 900,
+                    "totalTokenCount": 2780
+                ]
+            ]
+        ])
+        #expect(gemSeparate.inputTokens == 1200)
+        #expect(gemSeparate.outputTokens == 1580)
+        #expect(gemSeparate.reasoningTokens == 1500)
+        #expect(gemSeparate.cacheReadTokens == 900)
+
+        // 3. Gemini variant where candidatesTokenCount already includes thoughts (prompt + candidates == total)
+        var gemMerged = LocalProxyServer.UsageTracker()
+        gemMerged.absorbDict([
+            "response": [
+                "usageMetadata": [
+                    "promptTokenCount": 1200,
+                    "candidatesTokenCount": 1580,
+                    "thoughtsTokenCount": 1500,
+                    "totalTokenCount": 2780
+                ]
+            ]
+        ])
+        #expect(gemMerged.outputTokens == 1580)
+        #expect(gemMerged.reasoningTokens == 1500)
+
+        // 4. DeepSeek native cache hit + reasoning_tokens
+        var ds = LocalProxyServer.UsageTracker()
+        ds.absorbDict([
+            "usage": [
+                "prompt_tokens": 12_000,
+                "completion_tokens": 800,
+                "prompt_cache_hit_tokens": 10_000,
+                "prompt_cache_miss_tokens": 2_000,
+                "completion_tokens_details": ["reasoning_tokens": 550]
+            ]
+        ])
+        #expect(ds.inputTokens == 12_000)
+        #expect(ds.cacheReadTokens == 10_000)
+        #expect(ds.outputTokens == 800)
+        #expect(ds.reasoningTokens == 550)
+
+        // 5. Codex Responses API cached_tokens + reasoning_tokens + response.created does NOT trigger TTFT
+        var codex = LocalProxyServer.UsageTracker()
+        codex.absorbDict(["type": "response.created", "response": ["id": "r1"]], detectFirstToken: true)
+        #expect(codex.firstTokenAt == nil && codex.firstResponseAt != nil)
+        codex.absorbDict(["type": "response.output_text.delta", "delta": "ok"], detectFirstToken: true)
+        #expect(codex.firstTokenAt != nil)
+        codex.absorbDict([
+            "type": "response.completed",
+            "response": [
+                "usage": [
+                    "input_tokens": 5000,
+                    "output_tokens": 1200,
+                    "input_tokens_details": ["cached_tokens": 3200],
+                    "output_tokens_details": ["reasoning_tokens": 900]
+                ]
+            ]
+        ])
+        #expect(codex.inputTokens == 5000)
+        #expect(codex.cacheReadTokens == 3200)
+        #expect(codex.outputTokens == 1200)
+        #expect(codex.reasoningTokens == 900)
+
+        // 6. Legacy UsageEvent JSON decoding (without reasoningTokens/endpoint/isStream) + Token conservation + Weighted TPS + Provider filter
+        let legacyJSON = Data("""
+        {"id":"11111111-1111-1111-1111-111111111111","timestamp":1800000000,"model":"claude-opus-5-5 (xhigh)","baseModel":"claude-opus-5-5","effort":"xhigh","provider":"SKD API #1","statusCode":200,"durationMs":12000,"ttftMs":2000,"inputTokens":100000,"outputTokens":1000,"cacheReadTokens":95000,"cacheWriteTokens":4000}
+        """.utf8)
+        let decoded = try JSONDecoder().decode(UsageEvent.self, from: legacyJSON)
+        #expect(decoded.reasoningTokens == 0)
+        #expect(decoded.uncachedInputTokens == 1000)
+        #expect(decoded.uncachedInputTokens + decoded.cacheReadTokens + decoded.cacheWriteTokens + decoded.visibleOutputTokens + decoded.reasoningTokens == decoded.totalTokens)
+        #expect(abs((decoded.tokensPerSecond ?? 0) - 100.0) < 0.01)
+
+        let second = UsageEvent(
+            timestamp: 1_800_000_010,
+            model: "gemini-4-neon-high",
+            provider: "Antigravity",
+            statusCode: 200,
+            durationMs: 6000,
+            ttftMs: 1000,
+            inputTokens: 10_000,
+            outputTokens: 500,
+            cacheReadTokens: 6_000,
+            reasoningTokens: 300,
+            endpoint: "anthropic",
+            isStream: true
+        )
+        let filteredSnap = UsageAnalytics.compute(
+            events: [decoded, second],
+            range: .all,
+            providerFilter: "Antigravity",
+            now: Date(timeIntervalSince1970: 1_800_000_100)
+        )
+        #expect(filteredSnap.availableProviders == ["Antigravity", "SKD API #1"])
+        #expect(filteredSnap.filteredEventsCount == 1)
+        #expect(filteredSnap.summary.totalReasoningTokens == 300)
+        #expect(filteredSnap.summary.totalVisibleOutputTokens == 200)
+        #expect(abs((filteredSnap.summary.avgTokensPerSec ?? 0) - 100.0) < 0.01)
     }
 
     // MARK: - Socket Test Helpers
@@ -1104,12 +1257,14 @@ private final class MockOpenAIUpstreamServer: @unchecked Sendable {
         }
 
         if text.contains("\"mock-cached\"") {
+            let includeUsage = text.contains("\"include_usage\":true") || text.contains("\"include_usage\": true")
+            let usageChunk = includeUsage
+                ? "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}],\"usage\":{\"prompt_tokens\":1000,\"completion_tokens\":80,\"prompt_tokens_details\":{\"cached_tokens\":750},\"completion_tokens_details\":{\"reasoning_tokens\":42}}}\n\n"
+                : "data: {\"id\":\"c1\",\"object\":\"chat.completion.chunk\",\"choices\":[{\"index\":0,\"delta\":{},\"finish_reason\":\"stop\"}]}\n\n"
             let sse = """
             data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Cached reply"},"finish_reason":null}]}
 
-            data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":80,"prompt_tokens_details":{"cached_tokens":750}}}
-
-            data: [DONE]
+            \(usageChunk)data: [DONE]
 
             """
             let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: \(sse.utf8.count)\r\nConnection: close\r\n\r\n\(sse)"
