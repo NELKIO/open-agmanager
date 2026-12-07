@@ -22,6 +22,8 @@ final class ProxyEngine: ObservableObject {
     @Published var banner: ProxyBanner? = nil
     @Published var fetchingProviderIds: Set<String> = []
 
+    var onRequestLogged: ((ProxyRequestLog) -> Void)?
+
     private let store: ProxyConfigStore
     private let codexStore: CodexAuthStore
     private let server: LocalProxyServer
@@ -69,6 +71,7 @@ final class ProxyEngine: ObservableObject {
                 if self.recentLogs.count > 80 {
                     self.recentLogs.removeLast(self.recentLogs.count - 80)
                 }
+                self.onRequestLogged?(entry)
             }
         }
 

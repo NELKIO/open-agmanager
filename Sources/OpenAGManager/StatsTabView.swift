@@ -1,0 +1,1061 @@
+import SwiftUI
+import Charts
+import AppKit
+import UniformTypeIdentifiers
+import OpenAGCore
+
+private enum HeroChartMetric: String, CaseIterable, Identifiable {
+    case tokens = "Tokens"
+    case requests = "Requests"
+    case latency = "Latency"
+
+    var id: String { rawValue }
+}
+
+struct StatsTabView: View {
+    @ObservedObject var engine: StatsEngine
+    let isProxyRunning: Bool
+    let onOpenProxy: () -> Void
+
+    @State private var metric: HeroChartMetric = .tokens
+    @State private var hoveredBucketId: Int64? = nil
+    @State private var showClearConfirm: Bool = false
+
+    private var snapshot: StatsSnapshot { engine.snapshot }
+    private var summary: UsageSummary { snapshot.summary }
+
+    var body: some View {
+        VStack(spacing: 0) {
+            toolbar
+            Divider()
+
+            if let banner = engine.banner {
+                HStack(spacing: 8) {
+                    Image(systemName: banner.isError ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
+                        .foregroundStyle(banner.isError ? .orange : .green)
+                        .font(.system(size: 11.5))
+                    Text(banner.message)
+                        .font(.system(size: 11))
+                        .foregroundStyle(.primary)
+                    Spacer()
+                }
+                .padding(.horizontal, 16)
+                .padding(.vertical, 7)
+                .background((banner.isError ? Color.orange : Color.green).opacity(0.1))
+                Divider()
+            }
+
+            if snapshot.filteredEventsCount == 0 {
+                emptyStateView
+            } else {
+                ScrollView {
+                    VStack(spacing: 12) {
+                        kpiRow
+                        heroChartCard
+                        breakdownRow
+                        insightsRow
+                        if !snapshot.accounts.isEmpty {
+                            accountPoolCard
+                        }
+                    }
+                    .padding(16)
+                }
+            }
+        }
+        .alert("Clear Usage Statistics?", isPresented: $showClearConfirm) {
+            Button("Cancel", role: .cancel) {}
+            Button("Clear All", role: .destructive) {
+                engine.clearAll()
+            }
+        } message: {
+            Text("This permanently deletes all \(engine.events.count) saved proxy request records from usage_stats.json.")
+        }
+    }
+
+    // MARK: - Top Toolbar
+
+    private var toolbar: some View {
+        HStack(spacing: 10) {
+            Picker("", selection: $engine.selectedRange) {
+                ForEach(StatsTimeRange.allCases) { r in
+                    Text(r.rawValue).tag(r)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 190)
+
+            HStack(spacing: 5) {
+                Circle()
+                    .fill(isProxyRunning ? Color.green : Color.secondary.opacity(0.45))
+                    .frame(width: 6.5, height: 6.5)
+                Text("\(snapshot.filteredEventsCount) req")
+                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                    .foregroundStyle(.secondary)
+            }
+            .padding(.horizontal, 8)
+            .padding(.vertical, 3.5)
+            .background(Color.secondary.opacity(0.1), in: Capsule())
+
+            Spacer()
+
+            Menu {
+                Button {
+                    presentExportPanel(format: .csv)
+                } label: {
+                    Label("Export CSV…", systemImage: "tablecells")
+                }
+                Button {
+                    presentExportPanel(format: .json)
+                } label: {
+                    Label("Export JSON…", systemImage: "curlybraces")
+                }
+                Divider()
+                Button {
+                    engine.copySummaryToClipboard()
+                } label: {
+                    Label("Copy Summary", systemImage: "doc.on.doc")
+                }
+            } label: {
+                Label("Export", systemImage: "square.and.arrow.up")
+            }
+            .menuStyle(.borderedButton)
+            .controlSize(.small)
+            .fixedSize()
+            .disabled(engine.events.isEmpty)
+
+            Button {
+                showClearConfirm = true
+            } label: {
+                Label("Clear", systemImage: "trash")
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .disabled(engine.events.isEmpty)
+        }
+        .padding(.horizontal, 16)
+        .padding(.vertical, 9)
+        .background(Color(nsColor: .controlBackgroundColor).opacity(0.5))
+    }
+
+    // MARK: - Empty State
+
+    private var emptyStateView: some View {
+        VStack(spacing: 14) {
+            Spacer()
+            ZStack {
+                RoundedRectangle(cornerRadius: 16, style: .continuous)
+                    .fill(
+                        LinearGradient(
+                            colors: [Color.indigo.opacity(0.22), Color.cyan.opacity(0.14)],
+                            startPoint: .topLeading,
+                            endPoint: .bottomTrailing
+                        )
+                    )
+                    .frame(width: 58, height: 58)
+                Image(systemName: "chart.bar.xaxis")
+                    .font(.system(size: 26, weight: .semibold))
+                    .foregroundStyle(.indigo)
+            }
+
+            if engine.events.isEmpty {
+                Text("No Usage Statistics Yet")
+                    .font(.system(size: 15, weight: .semibold))
+                Text("Every request routed through the local proxy is automatically tracked here — tokens, latency, cache hits, providers, and effort levels.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+                    .multilineTextAlignment(.center)
+                    .frame(maxWidth: 420)
+
+                Button {
+                    onOpenProxy()
+                } label: {
+                    Label(isProxyRunning ? "View Local Proxy" : "Open Proxy & Start", systemImage: "network")
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .padding(.top, 4)
+            } else {
+                Text("No Requests in \(engine.selectedRange.displayTitle)")
+                    .font(.system(size: 15, weight: .semibold))
+                Text("You have \(engine.events.count) recorded request(s) in older periods.")
+                    .font(.system(size: 12))
+                    .foregroundStyle(.secondary)
+
+                Button("Show All Time") {
+                    engine.selectedRange = .all
+                }
+                .buttonStyle(.borderedProminent)
+                .controlSize(.regular)
+                .padding(.top, 4)
+            }
+            Spacer()
+        }
+        .frame(maxWidth: .infinity, maxHeight: .infinity)
+        .padding(24)
+    }
+
+    // MARK: - KPI Cards Row
+
+    private var kpiRow: some View {
+        HStack(spacing: 10) {
+            kpiCard(
+                title: "Total Tokens",
+                value: UsageAnalytics.formatCompactNumber(summary.totalTokens),
+                badge: nil,
+                badgeColor: .indigo,
+                subtitle: "In \(UsageAnalytics.formatCompactNumber(summary.totalInputTokens)) · Out \(UsageAnalytics.formatCompactNumber(summary.totalOutputTokens))",
+                icon: "sparkles",
+                tint: .indigo
+            )
+
+            kpiCard(
+                title: "Requests",
+                value: UsageAnalytics.formatCompactNumber(summary.totalRequests),
+                badge: "\(UsageAnalytics.formatPercent(summary.successRate)) OK",
+                badgeColor: summary.successRate >= 0.95 ? .green : (summary.successRate >= 0.8 ? .orange : .red),
+                subtitle: requestsSubtitle,
+                icon: "arrow.left.arrow.right",
+                tint: .blue
+            )
+
+            kpiCard(
+                title: "Avg TTFT",
+                value: summary.avgTTFTMs.map(UsageAnalytics.formatDurationMs) ?? "—",
+                badge: nil,
+                badgeColor: .cyan,
+                subtitle: latencySubtitle,
+                icon: "bolt.fill",
+                tint: .cyan
+            )
+
+            if summary.totalCacheReadTokens > 0 {
+                kpiCard(
+                    title: "Cache Hit",
+                    value: UsageAnalytics.formatPercent(summary.cacheHitRate),
+                    badge: nil,
+                    badgeColor: .mint,
+                    subtitle: "\(UsageAnalytics.formatCompactNumber(summary.totalCacheReadTokens)) cached tok",
+                    icon: "memorychip.fill",
+                    tint: .mint
+                )
+            } else {
+                kpiCard(
+                    title: "Active Models",
+                    value: "\(summary.uniqueModels)",
+                    badge: "\(summary.uniqueProviders) src",
+                    badgeColor: .purple,
+                    subtitle: summary.topModelName.map { "Top: \($0)" } ?? "Multi-provider",
+                    icon: "cpu.fill",
+                    tint: .purple
+                )
+            }
+        }
+    }
+
+    private var requestsSubtitle: String {
+        if summary.errorRequests == 0 && summary.cancelledRequests == 0 {
+            return "0 errors · \(summary.uniqueProviders) provider\(summary.uniqueProviders == 1 ? "" : "s")"
+        }
+        var parts: [String] = []
+        if summary.errorRequests > 0 { parts.append("\(summary.errorRequests) err") }
+        if summary.cancelledRequests > 0 { parts.append("\(summary.cancelledRequests) stop") }
+        return parts.joined(separator: " · ")
+    }
+
+    private var latencySubtitle: String {
+        if let p50 = summary.p50DurationMs, let p95 = summary.p95DurationMs {
+            return "p50 \(UsageAnalytics.formatDurationMs(p50)) · p95 \(UsageAnalytics.formatDurationMs(p95))"
+        }
+        if let p50 = summary.p50DurationMs {
+            return "Median \(UsageAnalytics.formatDurationMs(p50))"
+        }
+        return "Streaming & sync"
+    }
+
+    private func kpiCard(
+        title: String,
+        value: String,
+        badge: String?,
+        badgeColor: Color,
+        subtitle: String,
+        icon: String,
+        tint: Color
+    ) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            HStack(spacing: 6) {
+                Image(systemName: icon)
+                    .font(.system(size: 11, weight: .semibold))
+                    .foregroundStyle(tint)
+                Text(title)
+                    .font(.system(size: 11, weight: .medium))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+                Spacer(minLength: 2)
+                if let badge {
+                    Text(badge)
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(badgeColor)
+                        .padding(.horizontal, 5.5)
+                        .padding(.vertical, 2)
+                        .background(badgeColor.opacity(0.14), in: Capsule())
+                }
+            }
+
+            Text(value)
+                .font(.system(size: 22, weight: .bold, design: .rounded))
+                .monospacedDigit()
+                .foregroundStyle(.primary)
+                .lineLimit(1)
+                .minimumScaleFactor(0.75)
+
+            Text(subtitle)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+                .lineLimit(1)
+                .truncationMode(.tail)
+        }
+        .padding(.horizontal, 12)
+        .padding(.vertical, 11)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(tint.opacity(0.18), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Hero Time-Series Chart Card
+
+    private var hoveredBucket: UsageTimeBucket? {
+        guard let id = hoveredBucketId else { return nil }
+        return snapshot.timeBuckets.first { $0.id == id }
+    }
+
+    private var heroChartCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    Text(heroTitle)
+                        .font(.system(size: 13, weight: .semibold))
+                    if let hovered = hoveredBucket {
+                        Text(hoverReadout(for: hovered))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .foregroundStyle(.indigo)
+                            .lineLimit(1)
+                    } else {
+                        Text(snapshot.range.displayTitle)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+
+                Spacer()
+
+                heroLegend
+
+                Picker("", selection: $metric) {
+                    ForEach(HeroChartMetric.allCases) { m in
+                        Text(m.rawValue).tag(m)
+                    }
+                }
+                .pickerStyle(.segmented)
+                .labelsHidden()
+                .frame(width: 215)
+            }
+
+            heroChart
+                .frame(height: 186)
+        }
+        .padding(14)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var heroTitle: String {
+        switch metric {
+        case .tokens: return "Token Throughput"
+        case .requests: return "Request Volume"
+        case .latency: return "Time to First Token (TTFT)"
+        }
+    }
+
+    @ViewBuilder
+    private var heroLegend: some View {
+        HStack(spacing: 10) {
+            switch metric {
+            case .tokens:
+                legendDot(color: .indigo, label: "Input")
+                legendDot(color: .mint, label: "Output")
+            case .requests:
+                legendDot(color: .indigo, label: "OK")
+                legendDot(color: .orange, label: "Err")
+            case .latency:
+                legendDot(color: .cyan, label: "Avg TTFT")
+            }
+        }
+    }
+
+    private func legendDot(color: Color, label: String) -> some View {
+        HStack(spacing: 4) {
+            Circle()
+                .fill(color)
+                .frame(width: 6.5, height: 6.5)
+            Text(label)
+                .font(.system(size: 10.5))
+                .foregroundStyle(.secondary)
+        }
+    }
+
+    private func hoverReadout(for b: UsageTimeBucket) -> String {
+        switch metric {
+        case .tokens:
+            return "\(b.label) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok (In \(UsageAnalytics.formatCompactNumber(b.inputTokens)) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens)))"
+        case .requests:
+            return "\(b.label) · \(b.requests) req (\(b.successCount) OK, \(b.errorCount) err)"
+        case .latency:
+            let ttftStr = b.avgTTFTMs.map(UsageAnalytics.formatDurationMs) ?? "—"
+            let durStr = b.avgDurationMs.map(UsageAnalytics.formatDurationMs) ?? "—"
+            return "\(b.label) · TTFT \(ttftStr) · Total \(durStr)"
+        }
+    }
+
+    private var heroChart: some View {
+        let buckets = snapshot.timeBuckets
+        let interpolation: InterpolationMethod = buckets.count >= 3 ? .catmullRom : .linear
+
+        return Chart {
+            switch metric {
+            case .tokens:
+                ForEach(buckets) { b in
+                    AreaMark(
+                        x: .value("Time", b.bucketStart),
+                        yStart: .value("Zero", 0),
+                        yEnd: .value("Input", b.inputTokens),
+                        series: .value("Series", "Input")
+                    )
+                    .interpolationMethod(interpolation)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [Color.indigo.opacity(0.36), Color.indigo.opacity(0.02)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    LineMark(
+                        x: .value("Time", b.bucketStart),
+                        y: .value("Input", b.inputTokens),
+                        series: .value("Series", "Input")
+                    )
+                    .interpolationMethod(interpolation)
+                    .foregroundStyle(Color.indigo)
+                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                }
+
+                ForEach(buckets) { b in
+                    AreaMark(
+                        x: .value("Time", b.bucketStart),
+                        yStart: .value("Zero", 0),
+                        yEnd: .value("Output", b.outputTokens),
+                        series: .value("Series", "Output")
+                    )
+                    .interpolationMethod(interpolation)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [Color.mint.opacity(0.32), Color.mint.opacity(0.02)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    LineMark(
+                        x: .value("Time", b.bucketStart),
+                        y: .value("Output", b.outputTokens),
+                        series: .value("Series", "Output")
+                    )
+                    .interpolationMethod(interpolation)
+                    .foregroundStyle(Color.mint)
+                    .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                }
+
+            case .requests:
+                ForEach(buckets) { b in
+                    BarMark(
+                        x: .value("Time", b.bucketStart),
+                        y: .value("OK", b.successCount)
+                    )
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [Color.indigo, Color.blue.opacity(0.85)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+                    .cornerRadius(4)
+
+                    if b.errorCount > 0 {
+                        BarMark(
+                            x: .value("Time", b.bucketStart),
+                            y: .value("Errors", b.errorCount)
+                        )
+                        .foregroundStyle(Color.orange)
+                        .cornerRadius(4)
+                    }
+                }
+
+            case .latency:
+                let valid = buckets.filter { $0.avgTTFTMs != nil }
+                ForEach(valid) { b in
+                    let ms = b.avgTTFTMs ?? 0
+                    AreaMark(
+                        x: .value("Time", b.bucketStart),
+                        yStart: .value("Zero", 0),
+                        yEnd: .value("TTFT", ms)
+                    )
+                    .interpolationMethod(valid.count >= 3 ? .catmullRom : .linear)
+                    .foregroundStyle(
+                        LinearGradient(
+                            colors: [Color.cyan.opacity(0.32), Color.cyan.opacity(0.02)],
+                            startPoint: .top,
+                            endPoint: .bottom
+                        )
+                    )
+
+                    LineMark(
+                        x: .value("Time", b.bucketStart),
+                        y: .value("TTFT", ms)
+                    )
+                    .interpolationMethod(valid.count >= 3 ? .catmullRom : .linear)
+                    .foregroundStyle(Color.cyan)
+                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
+
+                    PointMark(
+                        x: .value("Time", b.bucketStart),
+                        y: .value("TTFT", ms)
+                    )
+                    .foregroundStyle(Color.cyan)
+                    .symbolSize(24)
+                }
+            }
+
+            if let hovered = hoveredBucket {
+                RuleMark(x: .value("Hover", hovered.bucketStart))
+                    .foregroundStyle(Color.primary.opacity(0.28))
+                    .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
+            }
+        }
+        .chartLegend(.hidden)
+        .chartXAxis {
+            AxisMarks(values: .automatic(desiredCount: 6)) { value in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                    .foregroundStyle(Color.primary.opacity(0.08))
+                AxisValueLabel {
+                    if let dt = value.as(Date.self) {
+                        Text(formatAxisDate(dt))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .chartYAxis {
+            AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
+                    .foregroundStyle(Color.primary.opacity(0.08))
+                AxisValueLabel {
+                    if let num = value.as(Int.self) {
+                        Text(formatYAxis(num))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    }
+                }
+            }
+        }
+        .chartOverlay { proxy in
+            GeometryReader { geo in
+                Rectangle()
+                    .fill(Color.clear)
+                    .contentShape(Rectangle())
+                    .onContinuousHover { phase in
+                        switch phase {
+                        case .active(let location):
+                            let origin = geo[proxy.plotAreaFrame].origin
+                            let relX = location.x - origin.x
+                            guard relX >= 0,
+                                  relX <= proxy.plotAreaSize.width,
+                                  let date: Date = proxy.value(atX: relX) else {
+                                hoveredBucketId = nil
+                                return
+                            }
+                            if let nearest = buckets.min(by: {
+                                abs($0.bucketStart.timeIntervalSince(date)) < abs($1.bucketStart.timeIntervalSince(date))
+                            }) {
+                                hoveredBucketId = nearest.id
+                            }
+                        case .ended:
+                            hoveredBucketId = nil
+                        }
+                    }
+            }
+        }
+    }
+
+    private func formatAxisDate(_ date: Date) -> String {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        switch engine.selectedRange {
+        case .day24h: f.dateFormat = "HH:00"
+        case .week7d: f.dateFormat = "EEE"
+        case .month30d, .all: f.dateFormat = "MMM d"
+        }
+        return f.string(from: date)
+    }
+
+    private func formatYAxis(_ value: Int) -> String {
+        switch metric {
+        case .tokens, .requests:
+            return UsageAnalytics.formatCompactNumber(value)
+        case .latency:
+            return UsageAnalytics.formatDurationMs(value)
+        }
+    }
+
+    // MARK: - Provider Mix & Top Models Row
+
+    private var breakdownRow: some View {
+        HStack(alignment: .top, spacing: 12) {
+            providerMixCard
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+            topModelsCard
+                .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        }
+        .fixedSize(horizontal: false, vertical: true)
+    }
+
+    private var providerMixCard: some View {
+        let items = Array(snapshot.providers.prefix(6))
+        return VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Provider Share", systemImage: "square.stack.3d.up.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Text("\(snapshot.providers.count) active")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            if #available(macOS 14.0, *) {
+                HStack(spacing: 14) {
+                    ZStack {
+                        Chart(items) { item in
+                            SectorMark(
+                                angle: .value("Tokens", max(1, item.totalTokens > 0 ? item.totalTokens : item.requests)),
+                                innerRadius: .ratio(0.64),
+                                angularInset: 2.0
+                            )
+                            .cornerRadius(4)
+                            .foregroundStyle(colorForProvider(item.name))
+                        }
+                        .chartLegend(.hidden)
+                        .frame(width: 124, height: 124)
+
+                        VStack(spacing: 1) {
+                            Text(UsageAnalytics.formatCompactNumber(summary.totalTokens))
+                                .font(.system(size: 14, weight: .bold, design: .rounded))
+                                .monospacedDigit()
+                            Text("tokens")
+                                .font(.system(size: 9.5))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+
+                    providerLegendList(items)
+                }
+                .frame(maxHeight: .infinity, alignment: .center)
+            } else {
+                // macOS 13 clean segmented proportional bar fallback
+                VStack(spacing: 10) {
+                    GeometryReader { geo in
+                        HStack(spacing: 2) {
+                            ForEach(items) { item in
+                                RoundedRectangle(cornerRadius: 4, style: .continuous)
+                                    .fill(colorForProvider(item.name))
+                                    .frame(width: max(6, geo.size.width * item.tokenShare - 2))
+                            }
+                        }
+                    }
+                    .frame(height: 12)
+
+                    providerLegendList(items)
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private func providerLegendList(_ items: [UsageCategoryStat]) -> some View {
+        VStack(alignment: .leading, spacing: 7) {
+            ForEach(items) { item in
+                HStack(spacing: 6) {
+                    Circle()
+                        .fill(colorForProvider(item.name))
+                        .frame(width: 7.5, height: 7.5)
+                    Text(item.name)
+                        .font(.system(size: 11.5, weight: .medium))
+                        .lineLimit(1)
+                        .truncationMode(.tail)
+                    Spacer(minLength: 4)
+                    Text(UsageAnalytics.formatCompactNumber(item.totalTokens))
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                    Text(UsageAnalytics.formatPercent(item.tokenShare))
+                        .font(.system(size: 10.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.primary)
+                        .frame(width: 38, alignment: .trailing)
+                }
+            }
+        }
+        .frame(maxWidth: .infinity, alignment: .leading)
+    }
+
+    private var topModelsCard: some View {
+        let items = Array(snapshot.models.prefix(5))
+        let maxTokens = max(1, items.map(\.totalTokens).max() ?? 1)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Top Models", systemImage: "cpu.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Text("\(snapshot.models.count) total")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 9) {
+                ForEach(items) { item in
+                    let prov = item.subtitle ?? ""
+                    let tint = colorForProvider(prov)
+                    let ratio = item.totalTokens > 0
+                        ? Double(item.totalTokens) / Double(maxTokens)
+                        : Double(item.requests) / Double(max(1, items.map(\.requests).max() ?? 1))
+
+                    VStack(alignment: .leading, spacing: 4) {
+                        HStack(spacing: 6) {
+                            Text(item.name)
+                                .font(.system(size: 11.5, weight: .semibold))
+                                .lineLimit(1)
+                                .truncationMode(.tail)
+
+                            if !prov.isEmpty {
+                                Text(prov)
+                                    .font(.system(size: 9.5, weight: .medium))
+                                    .foregroundStyle(tint)
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1)
+                                    .background(tint.opacity(0.14), in: Capsule())
+                                    .lineLimit(1)
+                            }
+
+                            Spacer(minLength: 4)
+
+                            Text("\(UsageAnalytics.formatCompactNumber(item.totalTokens)) · \(item.requests)r")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.08))
+                                Capsule()
+                                    .fill(
+                                        LinearGradient(
+                                            colors: [tint, tint.opacity(0.65)],
+                                            startPoint: .leading,
+                                            endPoint: .trailing
+                                        )
+                                    )
+                                    .frame(width: max(6, geo.size.width * ratio))
+                            }
+                        }
+                        .frame(height: 5.5)
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, maxHeight: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Bottom Insights Row (Reasoning Effort + 24h Rhythm)
+
+    private var insightsRow: some View {
+        HStack(alignment: .top, spacing: 12) {
+            if !snapshot.efforts.isEmpty {
+                effortDistributionCard
+                    .frame(maxWidth: .infinity)
+            }
+            hourlyActivityCard
+                .frame(maxWidth: .infinity)
+        }
+    }
+
+    private var effortDistributionCard: some View {
+        VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Reasoning Effort", systemImage: "brain.head.profile")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Text("\(snapshot.efforts.reduce(0) { $0 + $1.requests }) tagged")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            Chart(snapshot.efforts) { item in
+                BarMark(
+                    x: .value("Effort", item.label),
+                    y: .value("Requests", item.requests)
+                )
+                .foregroundStyle(colorForEffort(item.level))
+                .cornerRadius(5)
+                .annotation(position: .top, alignment: .center) {
+                    Text("\(item.requests)")
+                        .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+            .chartLegend(.hidden)
+            .chartYAxis(.hidden)
+            .chartXAxis {
+                AxisMarks { value in
+                    AxisValueLabel {
+                        if let label = value.as(String.self) {
+                            Text(label)
+                                .font(.system(size: 10.5, weight: .medium))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .frame(height: 118)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    private var hourlyActivityCard: some View {
+        let peakHour = snapshot.hourlyProfile.max(by: { $0.requests < $1.requests })
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Activity by Hour", systemImage: "clock.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                if let peak = peakHour, peak.requests > 0 {
+                    Text("Peak \(String(format: "%02d:00", peak.hour))")
+                        .font(.system(size: 10.5, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
+            }
+
+            Chart(snapshot.hourlyProfile) { point in
+                BarMark(
+                    x: .value("Hour", point.hour),
+                    y: .value("Requests", point.requests)
+                )
+                .foregroundStyle(
+                    point.hour == peakHour?.hour && point.requests > 0
+                        ? Color.cyan
+                        : Color.indigo.opacity(0.75)
+                )
+                .cornerRadius(2.5)
+            }
+            .chartLegend(.hidden)
+            .chartYAxis(.hidden)
+            .chartXScale(domain: 0...23)
+            .chartXAxis {
+                AxisMarks(values: [0, 6, 12, 18, 23]) { value in
+                    AxisValueLabel {
+                        if let h = value.as(Int.self) {
+                            Text("\(String(format: "%02d", h))h")
+                                .font(.system(size: 9.5, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            }
+            .frame(height: 118)
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .topLeading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Account Pool Load Card
+
+    private var accountPoolCard: some View {
+        let items = Array(snapshot.accounts.prefix(6))
+        let maxReqs = max(1, items.map(\.requests).max() ?? 1)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack {
+                Label("Account Pool Load", systemImage: "person.2.fill")
+                    .font(.system(size: 12.5, weight: .semibold))
+                Spacer()
+                Text("\(snapshot.accounts.count) account\(snapshot.accounts.count == 1 ? "" : "s")")
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+            }
+
+            VStack(spacing: 8) {
+                ForEach(items) { item in
+                    let prov = item.subtitle ?? "Antigravity"
+                    let tint = colorForProvider(prov)
+                    let ratio = Double(item.requests) / Double(maxReqs)
+
+                    HStack(spacing: 10) {
+                        Text(item.name)
+                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
+                            .lineLimit(1)
+                            .truncationMode(.middle)
+                            .frame(width: 210, alignment: .leading)
+
+                        Text(prov)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(tint)
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 1.5)
+                            .frame(width: 72)
+                            .background(tint.opacity(0.14), in: Capsule())
+
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule()
+                                    .fill(Color.primary.opacity(0.08))
+                                Capsule()
+                                    .fill(tint.opacity(0.85))
+                                    .frame(width: max(6, geo.size.width * ratio))
+                            }
+                        }
+                        .frame(height: 6)
+
+                        Text("\(item.requests) req · \(UsageAnalytics.formatCompactNumber(item.totalTokens))")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                            .frame(width: 124, alignment: .trailing)
+
+                        if let ttft = item.avgTTFTMs {
+                            Text(UsageAnalytics.formatDurationMs(ttft))
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(.tertiary)
+                                .frame(width: 48, alignment: .trailing)
+                        }
+                    }
+                }
+            }
+        }
+        .padding(14)
+        .frame(maxWidth: .infinity, alignment: .leading)
+        .background(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .fill(Color(nsColor: .controlBackgroundColor))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 12, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Color Palette
+
+    private func colorForProvider(_ name: String) -> Color {
+        let lower = name.lowercased()
+        if lower.contains("antigravity") { return .indigo }
+        if lower.contains("codex") || lower.contains("openai") { return .mint }
+        if lower.contains("skd") || lower.contains("claude") || lower.contains("anthropic") { return .orange }
+        if lower.contains("deepseek") { return .cyan }
+        if lower.contains("openrouter") { return .purple }
+        let palette: [Color] = [.blue, .pink, .teal, .yellow, .indigo]
+        let hash = lower.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+        return palette[abs(hash) % palette.count]
+    }
+
+    private func colorForEffort(_ level: String) -> Color {
+        switch level.lowercased() {
+        case "low": return .teal
+        case "medium": return .blue
+        case "high": return .indigo
+        case "xhigh": return .purple
+        case "max": return .orange
+        default: return .secondary
+        }
+    }
+
+    // MARK: - Export Save Panel
+
+    private func presentExportPanel(format: StatsExportFormat) {
+        let panel = NSSavePanel()
+        panel.canCreateDirectories = true
+        let stamp: String = {
+            let f = DateFormatter()
+            f.dateFormat = "yyyy-MM-dd"
+            return f.string(from: Date())
+        }()
+        switch format {
+        case .csv:
+            panel.title = "Export Usage Statistics (CSV)"
+            panel.nameFieldStringValue = "open-agmanager-stats-\(stamp).csv"
+            panel.allowedContentTypes = [.commaSeparatedText]
+        case .json:
+            panel.title = "Export Usage Statistics (JSON)"
+            panel.nameFieldStringValue = "open-agmanager-stats-\(stamp).json"
+            panel.allowedContentTypes = [.json]
+        }
+        if panel.runModal() == .OK, let url = panel.url {
+            engine.export(to: url, format: format)
+        }
+    }
+}

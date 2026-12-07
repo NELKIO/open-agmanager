@@ -18,10 +18,14 @@ final class AppCoordinator: ObservableObject {
     let patcher: PatcherEngine
     let accounts: AccountsEngine
     let proxy: ProxyEngine
+    let stats: StatsEngine
 
     init() {
         let p = PatcherEngine()
         let a = AccountsEngine(logSink: { [weak p] level, msg in
+            p?.log(level, msg)
+        })
+        let st = StatsEngine(logSink: { [weak p] level, msg in
             p?.log(level, msg)
         })
         let px = ProxyEngine(
@@ -34,6 +38,9 @@ final class AppCoordinator: ObservableObject {
                 }
             }
         )
+        px.onRequestLogged = { [weak st] entry in
+            st?.record(log: entry)
+        }
         px.syncAccounts(a.accounts)
         a.onAccountsChanged = { [weak px] list in
             px?.syncAccounts(list)
@@ -45,6 +52,7 @@ final class AppCoordinator: ObservableObject {
         self.patcher = p
         self.accounts = a
         self.proxy = px
+        self.stats = st
     }
 }
 
@@ -88,7 +96,8 @@ struct OpenAGManagerApp: App {
             ContentView(
                 patcher: coordinator.patcher,
                 accounts: coordinator.accounts,
-                proxy: coordinator.proxy
+                proxy: coordinator.proxy,
+                stats: coordinator.stats
             )
         }
         .windowResizability(.contentMinSize)

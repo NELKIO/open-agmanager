@@ -649,7 +649,10 @@ public final class LocalProxyServer: @unchecked Sendable {
     private struct UsageTracker {
         var inputTokens: Int?
         var outputTokens: Int?
+        var cacheReadTokens: Int?
+        var cacheWriteTokens: Int?
         var firstTokenAt: CFAbsoluteTime?
+        private var isAnthropicCacheAccounting: Bool = false
 
         mutating func markFirstTokenIfNeeded() {
             if firstTokenAt == nil {
@@ -668,27 +671,67 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         mutating func absorbDict(_ obj: [String: Any]) {
-            // Antigravity: response.usageMetadata.{promptTokenCount, candidatesTokenCount}
+            // Antigravity: response.usageMetadata.{promptTokenCount, candidatesTokenCount, cachedContentTokenCount}
             if let resp = obj["response"] as? [String: Any] {
                 if let um = resp["usageMetadata"] as? [String: Any] {
                     if let p = (um["promptTokenCount"] as? NSNumber)?.intValue { inputTokens = p }
                     if let c = (um["candidatesTokenCount"] as? NSNumber)?.intValue { outputTokens = c }
+                    if let cr = (um["cachedContentTokenCount"] as? NSNumber)?.intValue, cr > 0 {
+                        cacheReadTokens = cr
+                    }
                 }
-                // Codex Responses: response.usage.{input_tokens, output_tokens}
+                // Codex Responses: response.usage.{input_tokens, output_tokens, input_tokens_details.cached_tokens}
                 if let u = resp["usage"] as? [String: Any] {
                     if let i = (u["input_tokens"] as? NSNumber)?.intValue { inputTokens = i }
                     if let o = (u["output_tokens"] as? NSNumber)?.intValue { outputTokens = o }
+                    if let details = u["input_tokens_details"] as? [String: Any],
+                       let cr = (details["cached_tokens"] as? NSNumber)?.intValue, cr > 0 {
+                        cacheReadTokens = cr
+                    }
                 }
             }
-            // Anthropic message_start: message.usage.{input_tokens, output_tokens}
+            // Anthropic message_start: message.usage.{input_tokens, cache_read_input_tokens, cache_creation_input_tokens, output_tokens}
             if let msg = obj["message"] as? [String: Any], let u = msg["usage"] as? [String: Any] {
-                if let i = (u["input_tokens"] as? NSNumber)?.intValue { inputTokens = i }
+                let baseIn = (u["input_tokens"] as? NSNumber)?.intValue
+                let cr = (u["cache_read_input_tokens"] as? NSNumber)?.intValue
+                let cw = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue
+                if cr != nil || cw != nil {
+                    isAnthropicCacheAccounting = true
+                }
+                if let cr, cr > 0 { cacheReadTokens = cr }
+                if let cw, cw > 0 { cacheWriteTokens = cw }
+                if let baseIn {
+                    inputTokens = baseIn + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+                } else if cr != nil || cw != nil {
+                    inputTokens = (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+                }
                 if let o = (u["output_tokens"] as? NSNumber)?.intValue, o > 0 { outputTokens = o }
             }
             // Direct usage (OpenAI or Anthropic non-stream / message_delta)
             if let u = obj["usage"] as? [String: Any] {
-                if let i = ((u["input_tokens"] ?? u["prompt_tokens"]) as? NSNumber)?.intValue { inputTokens = i }
-                if let o = ((u["output_tokens"] ?? u["completion_tokens"]) as? NSNumber)?.intValue { outputTokens = o }
+                let crAnthropic = (u["cache_read_input_tokens"] as? NSNumber)?.intValue
+                let cwAnthropic = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue
+                if crAnthropic != nil || cwAnthropic != nil {
+                    isAnthropicCacheAccounting = true
+                }
+                if let crAnthropic, crAnthropic > 0 { cacheReadTokens = crAnthropic }
+                if let cwAnthropic, cwAnthropic > 0 { cacheWriteTokens = cwAnthropic }
+
+                if let details = (u["prompt_tokens_details"] as? [String: Any]) ?? (u["input_tokens_details"] as? [String: Any]),
+                   let crOpenAI = (details["cached_tokens"] as? NSNumber)?.intValue, crOpenAI > 0 {
+                    cacheReadTokens = crOpenAI
+                }
+
+                if let i = ((u["input_tokens"] ?? u["prompt_tokens"]) as? NSNumber)?.intValue {
+                    if isAnthropicCacheAccounting && u["prompt_tokens"] == nil {
+                        inputTokens = i + (cacheReadTokens ?? 0) + (cacheWriteTokens ?? 0)
+                    } else {
+                        inputTokens = i
+                    }
+                }
+                if let o = ((u["output_tokens"] ?? u["completion_tokens"]) as? NSNumber)?.intValue {
+                    outputTokens = o
+                }
             }
         }
     }
@@ -1540,6 +1583,8 @@ public final class LocalProxyServer: @unchecked Sendable {
             ttftMs: usage?.ttftMs(from: startTime),
             inputTokens: usage?.inputTokens,
             outputTokens: usage?.outputTokens,
+            cacheReadTokens: usage?.cacheReadTokens,
+            cacheWriteTokens: usage?.cacheWriteTokens,
             error: error
         ))
     }

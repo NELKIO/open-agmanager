@@ -35,6 +35,11 @@
   <img src="docs/screenshots/proxy.png" alt="Open AGManager — Local Proxy Tab" width="820">
 </p>
 
+### Usage Statistics & Charts
+<p align="center">
+  <img src="docs/screenshots/stats.png" alt="Open AGManager — Usage Statistics Tab" width="820">
+</p>
+
 ### Binary & IDE Patcher
 <p align="center">
   <img src="docs/screenshots/patcher.png" alt="Open AGManager — Patcher Tab" width="820">
@@ -65,7 +70,13 @@
   - **OpenCode:** configures `~/.config/opencode/opencode.json` with `enabled_providers: ["openag"]` so only clean proxy models show up in `/models`.
   - **Pi:** configures `~/.pi/agent/models.json` and `~/.pi/agent/settings.json` (`enabledModels: ["openag/*"]`).
 
-### 3. Binary & IDE Patcher
+### 3. Usage Statistics & Charts
+- **Persistent local telemetry** stored strictly on your Mac (`usage_stats.json`, `0600` permissions, 90-day retention) for every completed proxy request.
+- **Interactive native Swift Charts:** switch between `24H`, `7D`, `30D`, and `All` ranges with hover readouts across **Token Throughput** (Input & Output area/line chart), **Request Volume** (OK vs Errors), and **Latency (TTFT)**.
+- **Breakdowns at a glance:** **Provider Share** donut chart (`SectorMark` on macOS 14+, proportional bar on macOS 13), **Top Models**, **Prompt Cache Hit Rate**, **Reasoning Effort** distribution (`Low` → `Max`), **24h Activity Rhythm**, and **Account Pool Load**.
+- **One-click Export & Reset:** export filtered statistics to CSV or JSON, or copy a concise Markdown summary to your clipboard.
+
+### 4. Binary & IDE Patcher
 - Fast `memmem`-based signature scanner for `agy` CLI, Antigravity IDE (`main.js`), and Antigravity Manager (`language_server`).
 - One-click **Patch**, **Restore** (automatic backups), and **Lock/Unlock write** (`chflags uchg/nouchg`).
 
@@ -96,7 +107,7 @@ Requires macOS 13+ and Swift 6 (`xcode-select --install`).
 git clone https://github.com/NELKIO/open-agmanager.git
 cd open-agmanager
 
-# Run the independent test suite (21 tests)
+# Run the independent test suite (22 tests)
 swift run OpenAGSelfTest
 
 # Build and install to /Applications/Open AGManager.app
@@ -114,6 +125,7 @@ To build release archives (`arm64`, `x86_64`, and `universal`):
 All credentials and settings stay strictly local on your Mac with `0600` file permissions under `~/Library/Application Support/OpenAGManager/` (automatically migrated from `OpenAGPatcher/` on first launch):
 - `accounts.json` — Google OAuth tokens & cached quotas
 - `proxy_config.json` — local proxy port, custom providers, and routing rules
+- `usage_stats.json` — local proxy usage telemetry (tokens, latency, cache hits, providers, effort levels)
 - `codex_auth.json` — Codex OAuth token cache
 - `oauth_client.json` — Google desktop OAuth client auto-discovered from your locally installed `agy` CLI (no OAuth secrets are bundled in this repository; you can also override via `OPENAG_OAUTH_CLIENT_ID` / `OPENAG_OAUTH_CLIENT_SECRET`)
 

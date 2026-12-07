@@ -1,0 +1,957 @@
+import Foundation
+
+// MARK: - Usage Telemetry Event
+
+public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
+    public let id: UUID
+    public let timestamp: Int64
+    public let model: String
+    public let baseModel: String
+    public let effort: String?
+    public let provider: String
+    public let account: String?
+    public let statusCode: Int
+    public let durationMs: Int
+    public let ttftMs: Int?
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let cacheReadTokens: Int
+    public let cacheWriteTokens: Int
+    public let error: String?
+
+    public init(
+        id: UUID = UUID(),
+        timestamp: Int64 = Int64(Date().timeIntervalSince1970),
+        model: String,
+        baseModel: String? = nil,
+        effort: String? = nil,
+        provider: String,
+        account: String? = nil,
+        statusCode: Int,
+        durationMs: Int,
+        ttftMs: Int? = nil,
+        inputTokens: Int = 0,
+        outputTokens: Int = 0,
+        cacheReadTokens: Int = 0,
+        cacheWriteTokens: Int = 0,
+        error: String? = nil
+    ) {
+        self.id = id
+        self.timestamp = timestamp
+        self.model = model
+        if let baseModel {
+            self.baseModel = baseModel
+            self.effort = effort
+        } else {
+            let parsed = Self.parseModelAndEffort(model)
+            self.baseModel = parsed.baseModel
+            self.effort = effort ?? parsed.effort
+        }
+        self.provider = provider
+        self.account = account
+        self.statusCode = statusCode
+        self.durationMs = max(0, durationMs)
+        self.ttftMs = ttftMs.map { max(0, $0) }
+        self.inputTokens = max(0, inputTokens)
+        self.outputTokens = max(0, outputTokens)
+        self.cacheReadTokens = max(0, cacheReadTokens)
+        self.cacheWriteTokens = max(0, cacheWriteTokens)
+        self.error = error
+    }
+
+    public var totalTokens: Int { inputTokens + outputTokens }
+    public var date: Date { Date(timeIntervalSince1970: TimeInterval(timestamp)) }
+    public var isSuccess: Bool { (200..<300).contains(statusCode) }
+    public var isCancelled: Bool { statusCode == 499 }
+    public var isError: Bool { !isSuccess && !isCancelled }
+
+    public var displayModelName: String {
+        UsageAnalytics.humanModelName(for: baseModel)
+    }
+
+    public static func from(log: ProxyRequestLog) -> UsageEvent {
+        let modelSource = log.resolvedModel.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+            ? log.requestedModel
+            : log.resolvedModel
+        let parsedModel = parseModelAndEffort(modelSource)
+        let parsedRoute = parseRoute(log.routeLabel)
+
+        return UsageEvent(
+            id: log.id,
+            timestamp: Int64(log.timestamp.timeIntervalSince1970),
+            model: modelSource,
+            baseModel: parsedModel.baseModel,
+            effort: parsedModel.effort,
+            provider: parsedRoute.provider,
+            account: parsedRoute.account,
+            statusCode: log.statusCode,
+            durationMs: log.durationMs,
+            ttftMs: log.ttftMs,
+            inputTokens: log.inputTokens ?? 0,
+            outputTokens: log.outputTokens ?? 0,
+            cacheReadTokens: log.cacheReadTokens ?? 0,
+            cacheWriteTokens: log.cacheWriteTokens ?? 0,
+            error: log.error
+        )
+    }
+
+    /// Splits `"gpt-6.2-sol (xhigh)"`, `"gemini-4-neon-high"`, or `"ag/claude-opus-5-5-medium"` into `(baseModel, effort)`.
+    public static func parseModelAndEffort(_ raw: String) -> (baseModel: String, effort: String?) {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !s.isEmpty else { return ("unknown", nil) }
+
+        var detectedEffort: String? = nil
+        let validEfforts = Set(["low", "medium", "high", "xhigh", "max"])
+
+        // 1. Check trailing " (effort)" added by Codex / custom providers
+        if s.hasSuffix(")"), let openIdx = s.lastIndex(of: "(") {
+            let inside = s[s.index(after: openIdx)..<s.index(before: s.endIndex)]
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+                .lowercased()
+            if validEfforts.contains(inside) {
+                detectedEffort = inside
+                s = String(s[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if inside == "none" {
+                s = String(s[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            }
+        }
+
+        // 2. Strip optional Antigravity namespace prefix
+        let lowerPrefix = s.lowercased()
+        if lowerPrefix.hasPrefix("ag/") {
+            s = String(s.dropFirst(3))
+        } else if lowerPrefix.hasPrefix("antigravity/") {
+            s = String(s.dropFirst("antigravity/".count))
+        }
+
+        // 3. Check trailing "-xhigh" / "-high" / "-medium" / "-low" on Antigravity resolved model IDs
+        let lowerNow = s.lowercased()
+        for (suffix, level) in [("-xhigh", "xhigh"), ("-high", "high"), ("-medium", "medium"), ("-low", "low")] {
+            if lowerNow.hasSuffix(suffix) && s.count > suffix.count {
+                if detectedEffort == nil {
+                    detectedEffort = level
+                }
+                s = String(s.dropLast(suffix.count))
+                break
+            }
+        }
+
+        let cleaned = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        return (cleaned.isEmpty ? raw : cleaned, detectedEffort)
+    }
+
+    /// Normalizes proxy `routeLabel` values into `(provider, account)`.
+    public static func parseRoute(_ routeLabel: String) -> (provider: String, account: String?) {
+        let trimmed = routeLabel.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return ("Unknown", nil) }
+
+        let lower = trimmed.lowercased()
+        if lower == "antigravity pool" || lower == "antigravity" {
+            return ("Antigravity", nil)
+        }
+        if lower.hasPrefix("antigravity pool · ") {
+            let acct = String(trimmed.dropFirst("Antigravity Pool · ".count)).trimmingCharacters(in: .whitespaces)
+            return ("Antigravity", acct.isEmpty ? nil : acct)
+        }
+        if lower == "native codex" || lower == "codex" {
+            return ("Codex", nil)
+        }
+        if (lower.hasPrefix("codex (") || lower.hasPrefix("native codex (")) && trimmed.hasSuffix(")"),
+           let openIdx = trimmed.firstIndex(of: "(") {
+            let inner = String(trimmed[trimmed.index(after: openIdx)..<trimmed.index(before: trimmed.endIndex)])
+                .trimmingCharacters(in: .whitespacesAndNewlines)
+            if inner.contains("@") {
+                return ("Codex", inner)
+            }
+            return ("Codex", nil)
+        }
+        if trimmed.contains("@") && !trimmed.contains(" ") {
+            return ("Antigravity", trimmed)
+        }
+        return (trimmed, nil)
+    }
+}
+
+// MARK: - Persistent Store
+
+public struct UsageStatsDatabase: Codable, Equatable, Sendable {
+    public var version: Int
+    public var events: [UsageEvent]
+
+    public init(version: Int = 1, events: [UsageEvent] = []) {
+        self.version = version
+        self.events = events
+    }
+}
+
+public final class UsageStatsStore: Sendable {
+    private static let ioLock = NSLock()
+    public static let maxRetainedEvents = 25_000
+    public static let maxRetentionDays = 90
+
+    public let fileURL: URL
+
+    public static var defaultFileURL: URL {
+        SystemOps.appSupportDirectory.appendingPathComponent("usage_stats.json")
+    }
+
+    public init(fileURL: URL = UsageStatsStore.defaultFileURL) {
+        self.fileURL = fileURL
+    }
+
+    public func load() -> UsageStatsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        guard let data = try? Data(contentsOf: fileURL),
+              let db = try? JSONDecoder().decode(UsageStatsDatabase.self, from: data) else {
+            return UsageStatsDatabase()
+        }
+        return db
+    }
+
+    @discardableResult
+    public func save(_ db: UsageStatsDatabase, now: Date = Date()) throws -> UsageStatsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        let pruned = Self.prune(db, now: now)
+        try writeLocked(pruned)
+        return pruned
+    }
+
+    @discardableResult
+    public func append(_ event: UsageEvent, now: Date = Date()) throws -> UsageStatsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db: UsageStatsDatabase
+        if let data = try? Data(contentsOf: fileURL),
+           let decoded = try? JSONDecoder().decode(UsageStatsDatabase.self, from: data) {
+            db = decoded
+        } else {
+            db = UsageStatsDatabase()
+        }
+        db.events.append(event)
+        let pruned = Self.prune(db, now: now)
+        try writeLocked(pruned)
+        return pruned
+    }
+
+    public func clear() throws {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        try writeLocked(UsageStatsDatabase())
+    }
+
+    public static func prune(_ db: UsageStatsDatabase, now: Date = Date()) -> UsageStatsDatabase {
+        let cutoff = Int64(now.timeIntervalSince1970) - Int64(maxRetentionDays * 86_400)
+        var filtered = db.events.filter { $0.timestamp >= cutoff }
+        filtered.sort { $0.timestamp < $1.timestamp }
+        if filtered.count > maxRetainedEvents {
+            filtered.removeFirst(filtered.count - maxRetainedEvents)
+        }
+        return UsageStatsDatabase(version: db.version, events: filtered)
+    }
+
+    private func writeLocked(_ db: UsageStatsDatabase) throws {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.sortedKeys]
+        let data = try enc.encode(db)
+        try SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
+    }
+
+    // MARK: - Export Helpers
+
+    public static func exportCSV(events: [UsageEvent]) -> String {
+        let iso = ISO8601DateFormatter()
+        iso.formatOptions = [.withInternetDateTime]
+
+        var lines: [String] = [
+            "timestamp_iso,provider,account,model,base_model,effort,status_code,duration_ms,ttft_ms,input_tokens,output_tokens,cache_read_tokens,cache_write_tokens,total_tokens,error"
+        ]
+        lines.reserveCapacity(events.count + 1)
+
+        for e in events.sorted(by: { $0.timestamp < $1.timestamp }) {
+            let cols: [String] = [
+                iso.string(from: e.date),
+                e.provider,
+                e.account ?? "",
+                e.model,
+                e.baseModel,
+                e.effort ?? "",
+                String(e.statusCode),
+                String(e.durationMs),
+                e.ttftMs.map(String.init) ?? "",
+                String(e.inputTokens),
+                String(e.outputTokens),
+                String(e.cacheReadTokens),
+                String(e.cacheWriteTokens),
+                String(e.totalTokens),
+                e.error ?? ""
+            ]
+            lines.append(cols.map(csvEscape).joined(separator: ","))
+        }
+        return lines.joined(separator: "\n") + "\n"
+    }
+
+    public static func exportJSON(events: [UsageEvent]) throws -> Data {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let db = UsageStatsDatabase(version: 1, events: events.sorted(by: { $0.timestamp < $1.timestamp }))
+        return try enc.encode(db)
+    }
+
+    private static func csvEscape(_ field: String) -> String {
+        if field.contains(",") || field.contains("\"") || field.contains("\n") || field.contains("\r") {
+            return "\"" + field.replacingOccurrences(of: "\"", with: "\"\"") + "\""
+        }
+        return field
+    }
+}
+
+// MARK: - Time Range & Analytics Models
+
+public enum StatsTimeRange: String, CaseIterable, Identifiable, Sendable {
+    case day24h = "24H"
+    case week7d = "7D"
+    case month30d = "30D"
+    case all = "All"
+
+    public var id: String { rawValue }
+
+    public var displayTitle: String {
+        switch self {
+        case .day24h: return "Last 24 Hours"
+        case .week7d: return "Last 7 Days"
+        case .month30d: return "Last 30 Days"
+        case .all: return "All Time"
+        }
+    }
+}
+
+public struct UsageSummary: Equatable, Sendable {
+    public let totalRequests: Int
+    public let successfulRequests: Int
+    public let errorRequests: Int
+    public let cancelledRequests: Int
+    public let successRate: Double
+    public let totalInputTokens: Int
+    public let totalOutputTokens: Int
+    public let totalCacheReadTokens: Int
+    public let totalCacheWriteTokens: Int
+    public let totalTokens: Int
+    public let cacheHitRate: Double
+    public let avgTTFTMs: Int?
+    public let p50DurationMs: Int?
+    public let p95DurationMs: Int?
+    public let uniqueModels: Int
+    public let uniqueProviders: Int
+    public let topModelName: String?
+
+    public static let empty = UsageSummary(
+        totalRequests: 0,
+        successfulRequests: 0,
+        errorRequests: 0,
+        cancelledRequests: 0,
+        successRate: 0,
+        totalInputTokens: 0,
+        totalOutputTokens: 0,
+        totalCacheReadTokens: 0,
+        totalCacheWriteTokens: 0,
+        totalTokens: 0,
+        cacheHitRate: 0,
+        avgTTFTMs: nil,
+        p50DurationMs: nil,
+        p95DurationMs: nil,
+        uniqueModels: 0,
+        uniqueProviders: 0,
+        topModelName: nil
+    )
+}
+
+public struct UsageTimeBucket: Identifiable, Equatable, Sendable {
+    public let id: Int64
+    public let bucketStart: Date
+    public let bucketEnd: Date
+    public let label: String
+    public let requests: Int
+    public let successCount: Int
+    public let errorCount: Int
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let cacheReadTokens: Int
+    public let avgTTFTMs: Int?
+    public let avgDurationMs: Int?
+
+    public var totalTokens: Int { inputTokens + outputTokens }
+}
+
+public struct UsageCategoryStat: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let name: String
+    public let subtitle: String?
+    public let requests: Int
+    public let successCount: Int
+    public let errorCount: Int
+    public let inputTokens: Int
+    public let outputTokens: Int
+    public let cacheReadTokens: Int
+    public let avgTTFTMs: Int?
+    public let avgDurationMs: Int?
+    public let tokenShare: Double
+    public let requestShare: Double
+
+    public var totalTokens: Int { inputTokens + outputTokens }
+}
+
+public struct UsageEffortStat: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let level: String
+    public let label: String
+    public let requests: Int
+    public let totalTokens: Int
+    public let share: Double
+}
+
+public struct HourlyActivityPoint: Identifiable, Equatable, Sendable {
+    public let id: Int
+    public let hour: Int
+    public let requests: Int
+    public let totalTokens: Int
+}
+
+public struct StatsSnapshot: Equatable, Sendable {
+    public let range: StatsTimeRange
+    public let generatedAt: Date
+    public let filteredEventsCount: Int
+    public let summary: UsageSummary
+    public let timeBuckets: [UsageTimeBucket]
+    public let providers: [UsageCategoryStat]
+    public let models: [UsageCategoryStat]
+    public let efforts: [UsageEffortStat]
+    public let accounts: [UsageCategoryStat]
+    public let hourlyProfile: [HourlyActivityPoint]
+
+    public static func empty(range: StatsTimeRange = .week7d, now: Date = Date()) -> StatsSnapshot {
+        StatsSnapshot(
+            range: range,
+            generatedAt: now,
+            filteredEventsCount: 0,
+            summary: .empty,
+            timeBuckets: [],
+            providers: [],
+            models: [],
+            efforts: [],
+            accounts: [],
+            hourlyProfile: (0..<24).map { HourlyActivityPoint(id: $0, hour: $0, requests: 0, totalTokens: 0) }
+        )
+    }
+}
+
+// MARK: - Analytics Engine (Pure & Deterministic)
+
+public enum UsageAnalytics {
+
+    public static func compute(
+        events: [UsageEvent],
+        range: StatsTimeRange,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> StatsSnapshot {
+        let filtered = filter(events: events, range: range, now: now)
+        guard !filtered.isEmpty else {
+            return StatsSnapshot(
+                range: range,
+                generatedAt: now,
+                filteredEventsCount: 0,
+                summary: .empty,
+                timeBuckets: buildTimeBuckets(events: [], range: range, now: now, calendar: calendar),
+                providers: [],
+                models: [],
+                efforts: [],
+                accounts: [],
+                hourlyProfile: (0..<24).map { HourlyActivityPoint(id: $0, hour: $0, requests: 0, totalTokens: 0) }
+            )
+        }
+
+        var successCount = 0
+        var errorCount = 0
+        var cancelCount = 0
+        var sumIn = 0
+        var sumOut = 0
+        var sumCacheRead = 0
+        var sumCacheWrite = 0
+        var ttfts: [Int] = []
+        var durations: [Int] = []
+        var modelKeys = Set<String>()
+        var providerKeys = Set<String>()
+
+        ttfts.reserveCapacity(filtered.count)
+        durations.reserveCapacity(filtered.count)
+
+        for e in filtered {
+            if e.isSuccess {
+                successCount += 1
+            } else if e.isCancelled {
+                cancelCount += 1
+            } else {
+                errorCount += 1
+            }
+            sumIn += e.inputTokens
+            sumOut += e.outputTokens
+            sumCacheRead += e.cacheReadTokens
+            sumCacheWrite += e.cacheWriteTokens
+            if let t = e.ttftMs, t > 0 { ttfts.append(t) }
+            if e.durationMs > 0 { durations.append(e.durationMs) }
+            modelKeys.insert(e.baseModel.lowercased())
+            providerKeys.insert(e.provider.lowercased())
+        }
+
+        let totalTokens = sumIn + sumOut
+        let completedDenominator = max(1, filtered.count - cancelCount)
+        let successRate = (filtered.count - cancelCount) > 0
+            ? min(1.0, max(0.0, Double(successCount) / Double(completedDenominator)))
+            : 0.0
+        let cacheHitRate = sumIn > 0
+            ? min(1.0, max(0.0, Double(sumCacheRead) / Double(sumIn)))
+            : 0.0
+        let avgTTFT = ttfts.isEmpty ? nil : ttfts.reduce(0, +) / ttfts.count
+        let sortedDurations = durations.sorted()
+        let p50 = percentile(sortedDurations, p: 0.50)
+        let p95 = percentile(sortedDurations, p: 0.95)
+
+        let providers = buildCategoryBreakdown(
+            events: filtered,
+            totalTokens: totalTokens,
+            totalRequests: filtered.count,
+            keyFn: { $0.provider },
+            nameFn: { $0.provider },
+            subtitleFn: { _ in nil }
+        )
+
+        let models = buildCategoryBreakdown(
+            events: filtered,
+            totalTokens: totalTokens,
+            totalRequests: filtered.count,
+            keyFn: { "\($0.baseModel.lowercased())|\($0.provider.lowercased())" },
+            nameFn: { $0.displayModelName },
+            subtitleFn: { $0.provider }
+        )
+
+        let accountEvents = filtered.filter { ($0.account ?? "").isEmpty == false }
+        let accounts = buildCategoryBreakdown(
+            events: accountEvents,
+            totalTokens: accountEvents.reduce(0) { $0 + $1.totalTokens },
+            totalRequests: accountEvents.count,
+            keyFn: { "\($0.provider.lowercased())|\(($0.account ?? "").lowercased())" },
+            nameFn: { $0.account ?? "" },
+            subtitleFn: { $0.provider }
+        )
+
+        let efforts = buildEffortBreakdown(events: filtered)
+        let buckets = buildTimeBuckets(events: filtered, range: range, now: now, calendar: calendar)
+        let hourly = buildHourlyProfile(events: filtered, calendar: calendar)
+
+        let summary = UsageSummary(
+            totalRequests: filtered.count,
+            successfulRequests: successCount,
+            errorRequests: errorCount,
+            cancelledRequests: cancelCount,
+            successRate: successRate,
+            totalInputTokens: sumIn,
+            totalOutputTokens: sumOut,
+            totalCacheReadTokens: sumCacheRead,
+            totalCacheWriteTokens: sumCacheWrite,
+            totalTokens: totalTokens,
+            cacheHitRate: cacheHitRate,
+            avgTTFTMs: avgTTFT,
+            p50DurationMs: p50,
+            p95DurationMs: p95,
+            uniqueModels: modelKeys.count,
+            uniqueProviders: providerKeys.count,
+            topModelName: models.first?.name
+        )
+
+        return StatsSnapshot(
+            range: range,
+            generatedAt: now,
+            filteredEventsCount: filtered.count,
+            summary: summary,
+            timeBuckets: buckets,
+            providers: providers,
+            models: models,
+            efforts: efforts,
+            accounts: accounts,
+            hourlyProfile: hourly
+        )
+    }
+
+    public static func filter(events: [UsageEvent], range: StatsTimeRange, now: Date = Date()) -> [UsageEvent] {
+        let nowSec = Int64(now.timeIntervalSince1970)
+        switch range {
+        case .day24h:
+            let cutoff = nowSec - 86_400
+            return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
+        case .week7d:
+            let cutoff = nowSec - 7 * 86_400
+            return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
+        case .month30d:
+            let cutoff = nowSec - 30 * 86_400
+            return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
+        case .all:
+            return events
+        }
+    }
+
+    // MARK: - Time Bucketing
+
+    private static func buildTimeBuckets(
+        events: [UsageEvent],
+        range: StatsTimeRange,
+        now: Date,
+        calendar: Calendar
+    ) -> [UsageTimeBucket] {
+        let stepSeconds: Int64
+        let startDate: Date
+        let bucketCount: Int
+
+        switch range {
+        case .day24h:
+            stepSeconds = 3600
+            let currentHourStart = calendar.dateInterval(of: .hour, for: now)?.start ?? now
+            startDate = calendar.date(byAdding: .hour, value: -23, to: currentHourStart) ?? now.addingTimeInterval(-23 * 3600)
+            bucketCount = 24
+        case .week7d:
+            stepSeconds = 86_400
+            let todayStart = calendar.startOfDay(for: now)
+            startDate = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? now.addingTimeInterval(-6 * 86_400)
+            bucketCount = 7
+        case .month30d:
+            stepSeconds = 86_400
+            let todayStart = calendar.startOfDay(for: now)
+            startDate = calendar.date(byAdding: .day, value: -29, to: todayStart) ?? now.addingTimeInterval(-29 * 86_400)
+            bucketCount = 30
+        case .all:
+            let todayStart = calendar.startOfDay(for: now)
+            if let earliestTs = events.map(\.timestamp).min() {
+                let earliestDay = calendar.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(earliestTs)))
+                let spanDays = max(1, (calendar.dateComponents([.day], from: earliestDay, to: todayStart).day ?? 0) + 1)
+                if spanDays <= 45 {
+                    stepSeconds = 86_400
+                    let days = max(7, spanDays)
+                    startDate = calendar.date(byAdding: .day, value: -(days - 1), to: todayStart) ?? earliestDay
+                    bucketCount = days
+                } else {
+                    // Weekly buckets for multi-month ranges
+                    stepSeconds = 7 * 86_400
+                    let weeks = min(14, max(7, (spanDays + 6) / 7))
+                    startDate = calendar.date(byAdding: .day, value: -((weeks - 1) * 7), to: todayStart) ?? earliestDay
+                    bucketCount = weeks
+                }
+            } else {
+                stepSeconds = 86_400
+                startDate = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? now.addingTimeInterval(-6 * 86_400)
+                bucketCount = 7
+            }
+        }
+
+        let startTs = Int64(startDate.timeIntervalSince1970)
+        struct Acc {
+            var requests = 0
+            var successCount = 0
+            var errorCount = 0
+            var inputTokens = 0
+            var outputTokens = 0
+            var cacheReadTokens = 0
+            var ttftSum = 0
+            var ttftCount = 0
+            var durSum = 0
+            var durCount = 0
+        }
+        var accs = Array(repeating: Acc(), count: bucketCount)
+
+        for e in events {
+            let offset = e.timestamp - startTs
+            guard offset >= 0 else { continue }
+            let idx = Int(offset / stepSeconds)
+            guard idx >= 0 && idx < bucketCount else { continue }
+            accs[idx].requests += 1
+            if e.isSuccess {
+                accs[idx].successCount += 1
+            } else if e.isError {
+                accs[idx].errorCount += 1
+            }
+            accs[idx].inputTokens += e.inputTokens
+            accs[idx].outputTokens += e.outputTokens
+            accs[idx].cacheReadTokens += e.cacheReadTokens
+            if let t = e.ttftMs, t > 0 {
+                accs[idx].ttftSum += t
+                accs[idx].ttftCount += 1
+            }
+            if e.durationMs > 0 {
+                accs[idx].durSum += e.durationMs
+                accs[idx].durCount += 1
+            }
+        }
+
+        let fmt = DateFormatter()
+        fmt.calendar = calendar
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        if stepSeconds == 3600 {
+            fmt.dateFormat = "HH:00"
+        } else if bucketCount <= 7 {
+            fmt.dateFormat = "EEE"
+        } else {
+            fmt.dateFormat = "MMM d"
+        }
+
+        return (0..<bucketCount).map { i in
+            let bStartTs = startTs + Int64(i) * stepSeconds
+            let bStart = Date(timeIntervalSince1970: TimeInterval(bStartTs))
+            let bEnd = Date(timeIntervalSince1970: TimeInterval(bStartTs + stepSeconds))
+            let a = accs[i]
+            return UsageTimeBucket(
+                id: bStartTs,
+                bucketStart: bStart,
+                bucketEnd: bEnd,
+                label: fmt.string(from: bStart),
+                requests: a.requests,
+                successCount: a.successCount,
+                errorCount: a.errorCount,
+                inputTokens: a.inputTokens,
+                outputTokens: a.outputTokens,
+                cacheReadTokens: a.cacheReadTokens,
+                avgTTFTMs: a.ttftCount > 0 ? a.ttftSum / a.ttftCount : nil,
+                avgDurationMs: a.durCount > 0 ? a.durSum / a.durCount : nil
+            )
+        }
+    }
+
+    // MARK: - Breakdowns
+
+    private static func buildCategoryBreakdown(
+        events: [UsageEvent],
+        totalTokens: Int,
+        totalRequests: Int,
+        keyFn: (UsageEvent) -> String,
+        nameFn: (UsageEvent) -> String,
+        subtitleFn: (UsageEvent) -> String?
+    ) -> [UsageCategoryStat] {
+        struct Acc {
+            let id: String
+            let name: String
+            let subtitle: String?
+            var requests = 0
+            var successCount = 0
+            var errorCount = 0
+            var inputTokens = 0
+            var outputTokens = 0
+            var cacheReadTokens = 0
+            var ttftSum = 0
+            var ttftCount = 0
+            var durSum = 0
+            var durCount = 0
+        }
+
+        var map: [String: Acc] = [:]
+        for e in events {
+            let key = keyFn(e)
+            var a = map[key] ?? Acc(id: key, name: nameFn(e), subtitle: subtitleFn(e))
+            a.requests += 1
+            if e.isSuccess { a.successCount += 1 }
+            else if e.isError { a.errorCount += 1 }
+            a.inputTokens += e.inputTokens
+            a.outputTokens += e.outputTokens
+            a.cacheReadTokens += e.cacheReadTokens
+            if let t = e.ttftMs, t > 0 {
+                a.ttftSum += t
+                a.ttftCount += 1
+            }
+            if e.durationMs > 0 {
+                a.durSum += e.durationMs
+                a.durCount += 1
+            }
+            map[key] = a
+        }
+
+        return map.values
+            .map { a in
+                let tok = a.inputTokens + a.outputTokens
+                let tokShare = totalTokens > 0
+                    ? Double(tok) / Double(totalTokens)
+                    : (totalRequests > 0 ? Double(a.requests) / Double(totalRequests) : 0)
+                let reqShare = totalRequests > 0 ? Double(a.requests) / Double(totalRequests) : 0
+                return UsageCategoryStat(
+                    id: a.id,
+                    name: a.name,
+                    subtitle: a.subtitle,
+                    requests: a.requests,
+                    successCount: a.successCount,
+                    errorCount: a.errorCount,
+                    inputTokens: a.inputTokens,
+                    outputTokens: a.outputTokens,
+                    cacheReadTokens: a.cacheReadTokens,
+                    avgTTFTMs: a.ttftCount > 0 ? a.ttftSum / a.ttftCount : nil,
+                    avgDurationMs: a.durCount > 0 ? a.durSum / a.durCount : nil,
+                    tokenShare: tokShare,
+                    requestShare: reqShare
+                )
+            }
+            .sorted {
+                if $0.totalTokens != $1.totalTokens { return $0.totalTokens > $1.totalTokens }
+                if $0.requests != $1.requests { return $0.requests > $1.requests }
+                return $0.name < $1.name
+            }
+    }
+
+    private static func buildEffortBreakdown(events: [UsageEvent]) -> [UsageEffortStat] {
+        let orderedLevels: [(key: String, label: String)] = [
+            ("low", "Low"),
+            ("medium", "Medium"),
+            ("high", "High"),
+            ("xhigh", "XHigh"),
+            ("max", "Max")
+        ]
+        var counts: [String: (req: Int, tok: Int)] = [:]
+        var taggedTotal = 0
+
+        for e in events {
+            guard let eff = e.effort?.lowercased(), !eff.isEmpty else { continue }
+            var cur = counts[eff] ?? (0, 0)
+            cur.req += 1
+            cur.tok += e.totalTokens
+            counts[eff] = cur
+            taggedTotal += 1
+        }
+        guard taggedTotal > 0 else { return [] }
+
+        return orderedLevels.compactMap { item in
+            guard let stat = counts[item.key], stat.req > 0 else { return nil }
+            return UsageEffortStat(
+                id: item.key,
+                level: item.key,
+                label: item.label,
+                requests: stat.req,
+                totalTokens: stat.tok,
+                share: Double(stat.req) / Double(taggedTotal)
+            )
+        }
+    }
+
+    private static func buildHourlyProfile(events: [UsageEvent], calendar: Calendar) -> [HourlyActivityPoint] {
+        var reqs = Array(repeating: 0, count: 24)
+        var toks = Array(repeating: 0, count: 24)
+        for e in events {
+            let h = calendar.component(.hour, from: e.date)
+            if (0..<24).contains(h) {
+                reqs[h] += 1
+                toks[h] += e.totalTokens
+            }
+        }
+        return (0..<24).map { h in
+            HourlyActivityPoint(id: h, hour: h, requests: reqs[h], totalTokens: toks[h])
+        }
+    }
+
+    private static func percentile(_ sorted: [Int], p: Double) -> Int? {
+        guard !sorted.isEmpty else { return nil }
+        let idx = min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * p)))
+        return sorted[idx]
+    }
+
+    // MARK: - Formatting & Display Helpers
+
+    public static func humanModelName(for baseModel: String) -> String {
+        switch baseModel.lowercased() {
+        case "gemini-4-neon": return "Gemini 4 Neon"
+        case "gemini-4-carbon": return "Gemini 4 Carbon"
+        case "gemini-4-hydrogen": return "Gemini 4 Hydrogen"
+        case "gemini-3-flash": return "Gemini 3 Flash"
+        case "claude-opus-5-5": return "Claude Opus 5.5"
+        case "claude-sonnet-5-5": return "Claude Sonnet 5.5"
+        case "claude-haiku-5-5": return "Claude Haiku 5.5"
+        case "claude-opus-4-8": return "Claude Opus 4.8"
+        case "claude-opus-4-7": return "Claude Opus 4.7"
+        case "claude-opus-4-6": return "Claude Opus 4.6"
+        case "claude-sonnet-4-6": return "Claude Sonnet 4.6"
+        case "gpt-6.2-sol": return "GPT 6.2 Sol"
+        case "gpt-6.2-astra": return "GPT 6.2 Astra"
+        case "gpt-6.1-sol": return "GPT 6.1 Sol"
+        case "gpt-6-luna": return "GPT 6 Luna"
+        case "gpt-5.4": return "GPT 5.4"
+        case "gpt-5.3-codex": return "GPT 5.3 Codex"
+        case "deepseek-v4-pro": return "DeepSeek V4 Pro"
+        case "deepseek-flash": return "DeepSeek V4.1 Flash"
+        default: return baseModel
+        }
+    }
+
+    public static func formatCompactNumber(_ value: Int) -> String {
+        let absVal = abs(value)
+        let sign = value < 0 ? "-" : ""
+        if absVal >= 1_000_000_000 {
+            let v = Double(absVal) / 1_000_000_000.0
+            return "\(sign)\(String(format: v >= 10 ? "%.1fB" : "%.2fB", v))"
+        }
+        if absVal >= 1_000_000 {
+            let v = Double(absVal) / 1_000_000.0
+            return "\(sign)\(String(format: v >= 10 ? "%.1fM" : "%.2fM", v))"
+        }
+        if absVal >= 1_000 {
+            let v = Double(absVal) / 1_000.0
+            return "\(sign)\(String(format: v >= 100 ? "%.0fK" : "%.1fK", v))"
+        }
+        return "\(value)"
+    }
+
+    public static func formatDurationMs(_ ms: Int) -> String {
+        if ms < 1000 {
+            return "\(ms)ms"
+        }
+        let sec = Double(ms) / 1000.0
+        if sec < 60 {
+            return String(format: "%.1fs", sec)
+        }
+        let mins = Int(sec) / 60
+        let rem = Int(sec) % 60
+        return "\(mins)m \(rem)s"
+    }
+
+    public static func formatPercent(_ fraction: Double) -> String {
+        let pct = min(100.0, max(0.0, fraction * 100.0))
+        if pct >= 99.95 || pct == 0 {
+            return "\(Int(pct.rounded()))%"
+        }
+        return String(format: "%.1f%%", pct)
+    }
+
+    public static func markdownSummary(for snapshot: StatsSnapshot) -> String {
+        let s = snapshot.summary
+        var lines: [String] = [
+            "Open AGManager Usage Summary (\(snapshot.range.displayTitle))",
+            "Requests: \(s.totalRequests) (\(formatPercent(s.successRate)) OK, \(s.errorRequests) err)",
+            "Tokens: \(formatCompactNumber(s.totalTokens)) total (\(formatCompactNumber(s.totalInputTokens)) in · \(formatCompactNumber(s.totalOutputTokens)) out)"
+        ]
+        if s.totalCacheReadTokens > 0 {
+            lines.append("Prompt Cache: \(formatCompactNumber(s.totalCacheReadTokens)) cached (\(formatPercent(s.cacheHitRate)) hit rate)")
+        }
+        if let ttft = s.avgTTFTMs {
+            var lat = "Latency: avg TTFT \(formatDurationMs(ttft))"
+            if let p50 = s.p50DurationMs, let p95 = s.p95DurationMs {
+                lat += " · p50 \(formatDurationMs(p50)) · p95 \(formatDurationMs(p95))"
+            }
+            lines.append(lat)
+        }
+        if !snapshot.providers.isEmpty {
+            let provs = snapshot.providers.prefix(5).map {
+                "\($0.name): \(formatCompactNumber($0.totalTokens)) tok (\($0.requests) req)"
+            }.joined(separator: " | ")
+            lines.append("Providers: \(provs)")
+        }
+        if !snapshot.models.isEmpty {
+            let mods = snapshot.models.prefix(5).map {
+                "\($0.name): \(formatCompactNumber($0.totalTokens)) tok (\($0.requests) req)"
+            }.joined(separator: " | ")
+            lines.append("Top Models: \(mods)")
+        }
+        return lines.joined(separator: "\n")
+    }
+}

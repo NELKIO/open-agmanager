@@ -681,6 +681,212 @@ struct OpenAGCoreTests {
         #expect(cfg.resolveRoute(for: "claude-sonnet-5-5-high").targetId == ProxyConfig.antigravityTargetId)
     }
 
+    // MARK: - 12. Usage Statistics Store, Event Parsing & Analytics
+
+    @Test("UsageEvent parses Antigravity, Codex, and custom provider logs with effort and cache telemetry")
+    func usageEventParsingAndStorePersistence() throws {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+
+        let agLog = ProxyRequestLog(
+            timestamp: now,
+            method: "POST",
+            path: "/v1/messages",
+            requestedModel: "gemini-4-neon",
+            resolvedModel: "gemini-4-neon-xhigh",
+            routeLabel: "user@example.com",
+            statusCode: 200,
+            durationMs: 1450,
+            ttftMs: 320,
+            inputTokens: 4000,
+            outputTokens: 600,
+            cacheReadTokens: 2400,
+            cacheWriteTokens: 150
+        )
+        let agEv = UsageEvent.from(log: agLog)
+        #expect(agEv.provider == "Antigravity")
+        #expect(agEv.account == "user@example.com")
+        #expect(agEv.baseModel == "gemini-4-neon")
+        #expect(agEv.effort == "xhigh")
+        #expect(agEv.displayModelName == "Gemini 4 Neon")
+        #expect(agEv.cacheReadTokens == 2400)
+        #expect(agEv.totalTokens == 4600)
+
+        let codexLog = ProxyRequestLog(
+            timestamp: now,
+            method: "POST",
+            path: "/v1/messages",
+            requestedModel: "gpt-6.2-sol",
+            resolvedModel: "gpt-6.2-sol (high)",
+            routeLabel: "Codex (codex@example.com)",
+            statusCode: 200,
+            durationMs: 2100,
+            ttftMs: 410,
+            inputTokens: 2000,
+            outputTokens: 500
+        )
+        let codexEv = UsageEvent.from(log: codexLog)
+        #expect(codexEv.provider == "Codex")
+        #expect(codexEv.account == "codex@example.com")
+        #expect(codexEv.baseModel == "gpt-6.2-sol")
+        #expect(codexEv.effort == "high")
+
+        let skdLog = ProxyRequestLog(
+            timestamp: now,
+            method: "POST",
+            path: "/v1/messages",
+            requestedModel: "claude-sonnet-5-5",
+            resolvedModel: "claude-sonnet-5-5 (medium)",
+            routeLabel: "SKD API #1",
+            statusCode: 200,
+            durationMs: 980,
+            ttftMs: 240,
+            inputTokens: 12000,
+            outputTokens: 900,
+            cacheReadTokens: 10000
+        )
+        let skdEv = UsageEvent.from(log: skdLog)
+        #expect(skdEv.provider == "SKD API #1")
+        #expect(skdEv.account == nil)
+        #expect(skdEv.baseModel == "claude-sonnet-5-5")
+        #expect(skdEv.effort == "medium")
+
+        // Persistence, 0o600 permissions, 90-day retention pruning, CSV & JSON export
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-stats-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let fileURL = tmp.appendingPathComponent("usage_stats.json")
+        let store = UsageStatsStore(fileURL: fileURL)
+
+        let ancientEv = UsageEvent(
+            timestamp: Int64(now.timeIntervalSince1970) - Int64(120 * 86_400),
+            model: "gemini-3-flash",
+            provider: "Antigravity",
+            statusCode: 200,
+            durationMs: 400,
+            inputTokens: 100,
+            outputTokens: 20
+        )
+        let errEv = UsageEvent(
+            timestamp: Int64(now.timeIntervalSince1970) - 3600,
+            model: "claude-opus-5-5-high",
+            provider: "Antigravity",
+            account: "user@example.com",
+            statusCode: 429,
+            durationMs: 500,
+            error: "Rate limit, \"retry\" later"
+        )
+
+        let saved = try store.save(UsageStatsDatabase(events: [ancientEv, agEv, codexEv, skdEv, errEv]), now: now)
+        #expect(saved.events.count == 4) // ancientEv pruned (>90d)
+        let loaded = store.load()
+        #expect(loaded.events.count == 4)
+
+        let attrs = try FileManager.default.attributesOfItem(atPath: fileURL.path)
+        let posix = (attrs[.posixPermissions] as? NSNumber)?.intValue ?? 0
+        #expect((posix & 0o777) == 0o600)
+
+        let csv = UsageStatsStore.exportCSV(events: loaded.events)
+        #expect(csv.contains("timestamp_iso,provider,account"))
+        #expect(csv.contains("\"Rate limit, \"\"retry\"\" later\""))
+
+        let jsonBytes = try UsageStatsStore.exportJSON(events: loaded.events)
+        let decoded = try JSONDecoder().decode(UsageStatsDatabase.self, from: jsonBytes)
+        #expect(decoded.events.count == 4)
+
+        try store.clear()
+        #expect(store.load().events.isEmpty)
+    }
+
+    @Test("UsageAnalytics computes KPIs, cache hit rate, time buckets, breakdowns, and formatting")
+    func usageAnalyticsComputation() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let nowSec = Int64(now.timeIntervalSince1970)
+
+        let events: [UsageEvent] = [
+            UsageEvent(timestamp: nowSec - 1200, model: "gemini-4-neon-high", provider: "Antigravity", account: "a@example.com", statusCode: 200, durationMs: 1000, ttftMs: 200, inputTokens: 10_000, outputTokens: 1_000, cacheReadTokens: 6_000),
+            UsageEvent(timestamp: nowSec - 7200, model: "gpt-6.2-sol (xhigh)", provider: "Codex", account: "c@example.com", statusCode: 200, durationMs: 2000, ttftMs: 400, inputTokens: 5_000, outputTokens: 2_000, cacheReadTokens: 2_000),
+            UsageEvent(timestamp: nowSec - 90_000, model: "claude-opus-5-5-medium", provider: "Antigravity", account: "b@example.com", statusCode: 499, durationMs: 800, ttftMs: nil, inputTokens: 0, outputTokens: 0),
+            UsageEvent(timestamp: nowSec - 180_000, model: "deepseek-v4-pro", provider: "DeepSeek", account: nil, statusCode: 502, durationMs: 3000, ttftMs: nil, inputTokens: 0, outputTokens: 0, error: "Upstream 502"),
+            UsageEvent(timestamp: nowSec - 10 * 86_400, model: "gemini-3-flash", provider: "Antigravity", account: "a@example.com", statusCode: 200, durationMs: 500, ttftMs: 150, inputTokens: 1_000, outputTokens: 500)
+        ]
+
+        // 24H range includes only the first 2 events
+        let snap24 = UsageAnalytics.compute(events: events, range: .day24h, now: now, calendar: cal)
+        #expect(snap24.filteredEventsCount == 2)
+        #expect(snap24.timeBuckets.count == 24)
+        #expect(snap24.summary.totalTokens == 18_000)
+        #expect(snap24.summary.totalCacheReadTokens == 8_000)
+        #expect(abs(snap24.summary.cacheHitRate - (8_000.0 / 15_000.0)) < 0.0001)
+        #expect(snap24.summary.avgTTFTMs == 300)
+        #expect(snap24.summary.successRate == 1.0)
+
+        // 7D range includes first 4 events (2 OK, 1 cancelled 499, 1 error 502)
+        let snap7 = UsageAnalytics.compute(events: events, range: .week7d, now: now, calendar: cal)
+        #expect(snap7.filteredEventsCount == 4)
+        #expect(snap7.timeBuckets.count == 7)
+        #expect(snap7.summary.successfulRequests == 2)
+        #expect(snap7.summary.cancelledRequests == 1)
+        #expect(snap7.summary.errorRequests == 1)
+        #expect(abs(snap7.summary.successRate - (2.0 / 3.0)) < 0.0001)
+        #expect(snap7.providers.first?.name == "Antigravity")
+        #expect(snap7.efforts.map(\.level) == ["medium", "high", "xhigh"])
+        #expect(snap7.accounts.count == 3)
+        #expect(snap7.hourlyProfile.count == 24)
+
+        // All range includes all 5 events
+        let snapAll = UsageAnalytics.compute(events: events, range: .all, now: now, calendar: cal)
+        #expect(snapAll.filteredEventsCount == 5)
+        #expect(snapAll.summary.totalTokens == 19_500)
+
+        // Formatting helpers
+        #expect(UsageAnalytics.formatCompactNumber(850) == "850")
+        #expect(UsageAnalytics.formatCompactNumber(12_400) == "12.4K")
+        #expect(UsageAnalytics.formatCompactNumber(1_850_000) == "1.85M")
+        #expect(UsageAnalytics.formatDurationMs(340) == "340ms")
+        #expect(UsageAnalytics.formatDurationMs(1460) == "1.5s")
+        #expect(UsageAnalytics.formatDurationMs(72_000) == "1m 12s")
+        #expect(UsageAnalytics.formatPercent(0.984) == "98.4%")
+    }
+
+    @Test("LocalProxyServer captures cached_tokens telemetry from upstream usage payloads")
+    func localProxyCapturesCachedTokens() async throws {
+        let upstream = MockOpenAIUpstreamServer()
+        let upPort = try upstream.start()
+        defer { upstream.stop() }
+
+        let prov = CustomAPIProvider(
+            id: "mock-cache",
+            name: "MockCache",
+            protocolKind: .openai,
+            baseURL: "http://127.0.0.1:\(upPort)",
+            apiKey: "sk-mock",
+            defaultModel: "mock-cached",
+            models: ["mock-cached"],
+            enabled: true
+        )
+        let proxy = LocalProxyServer(config: ProxyConfig(port: 0, defaultTargetId: prov.id, antigravityEnabled: false, codexEnabled: false, providers: [prov]))
+        let logBox = LogRecorder()
+        proxy.onRequestLog = { logBox.append($0) }
+        try proxy.start(port: 0)
+        defer { proxy.stop() }
+
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(proxy.activePort)/v1/messages")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("{\"model\":\"mock-cached\",\"stream\":true,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}".utf8)
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        #expect((resp as? HTTPURLResponse)?.statusCode == 200)
+
+        try await Task.sleep(nanoseconds: 100_000_000)
+        let log = try #require(logBox.last)
+        #expect(log.inputTokens == 1000)
+        #expect(log.outputTokens == 80)
+        #expect(log.cacheReadTokens == 750)
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {
@@ -894,6 +1100,20 @@ private final class MockOpenAIUpstreamServer: @unchecked Sendable {
                 lock.unlock()
                 usleep(40_000)
             }
+            return
+        }
+
+        if text.contains("\"mock-cached\"") {
+            let sse = """
+            data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{"content":"Cached reply"},"finish_reason":null}]}
+
+            data: {"id":"c1","object":"chat.completion.chunk","choices":[{"index":0,"delta":{},"finish_reason":"stop"}],"usage":{"prompt_tokens":1000,"completion_tokens":80,"prompt_tokens_details":{"cached_tokens":750}}}
+
+            data: [DONE]
+
+            """
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: \(sse.utf8.count)\r\nConnection: close\r\n\r\n\(sse)"
+            _ = resp.withCString { Darwin.send(fd, $0, strlen($0), 0) }
             return
         }
 

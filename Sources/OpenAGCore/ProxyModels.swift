@@ -495,6 +495,8 @@ public struct ProxyRequestLog: Identifiable, Equatable, Sendable {
     public let ttftMs: Int?
     public let inputTokens: Int?
     public let outputTokens: Int?
+    public let cacheReadTokens: Int?
+    public let cacheWriteTokens: Int?
     public let error: String?
 
     public init(
@@ -510,6 +512,8 @@ public struct ProxyRequestLog: Identifiable, Equatable, Sendable {
         ttftMs: Int? = nil,
         inputTokens: Int? = nil,
         outputTokens: Int? = nil,
+        cacheReadTokens: Int? = nil,
+        cacheWriteTokens: Int? = nil,
         error: String? = nil
     ) {
         self.id = id
@@ -524,6 +528,8 @@ public struct ProxyRequestLog: Identifiable, Equatable, Sendable {
         self.ttftMs = ttftMs
         self.inputTokens = inputTokens
         self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
         self.error = error
     }
 }

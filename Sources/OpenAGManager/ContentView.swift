@@ -5,6 +5,7 @@ import OpenAGCore
 enum AppTab: String, CaseIterable, Identifiable {
     case accounts = "Accounts"
     case proxy = "Proxy"
+    case stats = "Stats"
     case patcher = "Patcher"
 
     var id: String { rawValue }
@@ -13,6 +14,7 @@ enum AppTab: String, CaseIterable, Identifiable {
         switch self {
         case .accounts: return "person.2.fill"
         case .proxy: return "network"
+        case .stats: return "chart.bar.xaxis"
         case .patcher: return "bolt.shield.fill"
         }
     }
@@ -22,6 +24,7 @@ struct ContentView: View {
     @ObservedObject var patcher: PatcherEngine
     @ObservedObject var accounts: AccountsEngine
     @ObservedObject var proxy: ProxyEngine
+    @ObservedObject var stats: StatsEngine
     @State private var selectedTab: AppTab
     @State private var showLog: Bool
 
@@ -29,12 +32,14 @@ struct ContentView: View {
         patcher: PatcherEngine,
         accounts: AccountsEngine,
         proxy: ProxyEngine,
+        stats: StatsEngine,
         initialTab: AppTab = .accounts,
         showLog: Bool = false
     ) {
         self.patcher = patcher
         self.accounts = accounts
         self.proxy = proxy
+        self.stats = stats
         _selectedTab = State(initialValue: initialTab)
         _showLog = State(initialValue: showLog)
     }
@@ -50,6 +55,12 @@ struct ContentView: View {
                     AccountsTabView(engine: accounts)
                 case .proxy:
                     ProxyTabView(engine: proxy, accounts: accounts)
+                case .stats:
+                    StatsTabView(
+                        engine: stats,
+                        isProxyRunning: proxy.isRunning,
+                        onOpenProxy: { selectedTab = .proxy }
+                    )
                 case .patcher:
                     patcherTabBody
                 }
@@ -59,7 +70,7 @@ struct ContentView: View {
             Divider()
             logSection
         }
-        .frame(minWidth: 720, idealWidth: 780, minHeight: 580, idealHeight: 700)
+        .frame(minWidth: 740, idealWidth: 800, minHeight: 580, idealHeight: 720)
         .background(Color(nsColor: .windowBackgroundColor))
     }
 
@@ -93,7 +104,7 @@ struct ContentView: View {
                         .padding(.vertical, 1.5)
                         .background(Color.secondary.opacity(0.12), in: Capsule())
                 }
-                Text("Accounts · Proxy · Patcher")
+                Text("Accounts · Proxy · Stats · Patcher")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             }
@@ -108,7 +119,7 @@ struct ContentView: View {
             }
             .pickerStyle(.segmented)
             .labelsHidden()
-            .frame(width: 280)
+            .frame(width: 348)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 11)

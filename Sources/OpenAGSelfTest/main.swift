@@ -687,6 +687,53 @@ struct SelfTestRunner {
                 let (ctData, ctResp) = try await URLSession.shared.data(for: ctReq)
                 try check((ctResp as? HTTPURLResponse)?.statusCode == 200, "count_tokens expected 200")
                 try check((String(data: ctData, encoding: .utf8) ?? "").contains("input_tokens"), "count_tokens body invalid")
+            }),
+
+            ("UsageStatsStore & UsageAnalytics persistence, aggregation, CSV/JSON export", {
+                let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("open-ag-stats-\(UUID().uuidString)", isDirectory: true)
+                defer { try? FileManager.default.removeItem(at: tmp) }
+                try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+                let store = UsageStatsStore(fileURL: tmp.appendingPathComponent("usage_stats.json"))
+                let now = Date()
+                let log1 = ProxyRequestLog(
+                    timestamp: now.addingTimeInterval(-300),
+                    method: "POST",
+                    path: "/v1/messages",
+                    requestedModel: "gemini-4-neon",
+                    resolvedModel: "gemini-4-neon-xhigh",
+                    routeLabel: "dev@example.com",
+                    statusCode: 200,
+                    durationMs: 1200,
+                    ttftMs: 280,
+                    inputTokens: 4000,
+                    outputTokens: 600,
+                    cacheReadTokens: 2500
+                )
+                let log2 = ProxyRequestLog(
+                    timestamp: now.addingTimeInterval(-60),
+                    method: "POST",
+                    path: "/v1/messages",
+                    requestedModel: "gpt-6.2-sol",
+                    resolvedModel: "gpt-6.2-sol (high)",
+                    routeLabel: "Codex (dev@example.com)",
+                    statusCode: 200,
+                    durationMs: 1600,
+                    ttftMs: 360,
+                    inputTokens: 2000,
+                    outputTokens: 400
+                )
+                _ = try store.append(UsageEvent.from(log: log1), now: now)
+                _ = try store.append(UsageEvent.from(log: log2), now: now)
+                let loaded = store.load().events
+                try check(loaded.count == 2, "Expected 2 persisted events")
+
+                let snap = UsageAnalytics.compute(events: loaded, range: .day24h, now: now)
+                try check(snap.summary.totalTokens == 7000 && snap.summary.totalRequests == 2, "Summary mismatch")
+                try check(snap.providers.count == 2 && snap.efforts.count == 2, "Breakdown mismatch")
+                try check(UsageStatsStore.exportCSV(events: loaded).contains("gemini-4-neon"), "CSV export invalid")
+                try store.clear()
+                try check(store.load().events.isEmpty, "Clear failed")
             })
         ]
 
