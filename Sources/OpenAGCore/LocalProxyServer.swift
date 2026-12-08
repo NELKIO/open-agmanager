@@ -1141,9 +1141,15 @@ public final class LocalProxyServer: @unchecked Sendable {
         let ranked = AccountRotation.rankedHealthyAccounts(accounts, modelHint: resolvedModel)
         guard !ranked.isEmpty else {
             let hasAnyHealthy = accounts.contains(where: \.isHealthyForUse)
-            let msg = hasAnyHealthy
-                ? "No Antigravity accounts with access to \(requestedModel) (Trial/Free accounts do not support this model)"
-                : "No healthy Antigravity accounts available"
+            let allPaused = !accounts.isEmpty && accounts.allSatisfy(\.isDisabled)
+            let msg: String
+            if hasAnyHealthy {
+                msg = "No enabled Antigravity accounts with access to \(requestedModel) (Trial/Free accounts do not support this model)"
+            } else if allPaused {
+                msg = "All Antigravity accounts are disabled — enable at least one in the Accounts tab"
+            } else {
+                msg = "No healthy enabled Antigravity accounts available"
+            }
             await writeErrorJSON(to: client, status: 503, message: msg, isAnthropic: isAnthropic)
             emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: "Antigravity Pool", status: 503, startTime: startTime, error: msg)
             return

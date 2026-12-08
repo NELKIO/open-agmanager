@@ -62,6 +62,9 @@ public struct AccountStore: Sendable {
                 var updated = account
                 updated.id = db.accounts[idx].id
                 updated.createdAt = db.accounts[idx].createdAt
+                if updated.disabled == nil {
+                    updated.disabled = db.accounts[idx].disabled
+                }
                 db.accounts[idx] = updated
             } else {
                 db.accounts.append(account)
@@ -88,6 +91,7 @@ public struct AccountStore: Sendable {
             var merged = account
             merged.id = existing.id
             merged.createdAt = existing.createdAt
+            merged.disabled = existing.disabled
             merged.lastUsed = max(existing.lastUsed, account.lastUsed)
             if existing.token.refreshToken == account.token.refreshToken &&
                existing.token.expiryTimestamp > account.token.expiryTimestamp &&
@@ -131,6 +135,45 @@ public struct AccountStore: Sendable {
         defer { Self.ioLock.unlock() }
         var db = try loadOrThrowUnlocked()
         db.accounts.removeAll { $0.id == id }
+        try saveUnlocked(db)
+        return db
+    }
+
+    @discardableResult
+    public func setDisabled(id: String, disabled: Bool) throws -> AccountsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db = try loadOrThrowUnlocked()
+        if let idx = db.accounts.firstIndex(where: { $0.id == id }) {
+            db.accounts[idx].disabled = disabled ? true : nil
+            try saveUnlocked(db)
+        }
+        return db
+    }
+
+    /// Enables only the specified account and disables all other accounts (useful for burning a single account).
+    @discardableResult
+    public func setExclusiveEnabled(id: String) throws -> AccountsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db = try loadOrThrowUnlocked()
+        guard db.accounts.contains(where: { $0.id == id }) else { return db }
+        for i in db.accounts.indices {
+            db.accounts[i].disabled = (db.accounts[i].id == id) ? nil : true
+        }
+        try saveUnlocked(db)
+        return db
+    }
+
+    /// Re-enables all accounts in the pool.
+    @discardableResult
+    public func enableAllAccounts() throws -> AccountsDatabase {
+        Self.ioLock.lock()
+        defer { Self.ioLock.unlock() }
+        var db = try loadOrThrowUnlocked()
+        for i in db.accounts.indices {
+            db.accounts[i].disabled = nil
+        }
         try saveUnlocked(db)
         return db
     }

@@ -1112,6 +1112,73 @@ struct OpenAGCoreTests {
         #expect(txt.contains("gemini-4-neon"))
     }
 
+    @Test("Disabled accounts are excluded from Smart Rotate, Proxy Pool, and survive background quota refreshes")
+    func accountDisableExclusiveAndRefreshPreservation() async throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-disable-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let store = AccountStore(fileURL: tmp.appendingPathComponent("accounts.json"))
+        let a1 = ManagedAccount(
+            id: "a1",
+            email: "first@example.com",
+            token: OAuthTokenData(accessToken: "t1", refreshToken: "rt-1"),
+            quota: AccountQuota(
+                models: [ModelQuota(name: "gemini-4-neon", percentage: 100, resetTime: "")],
+                quotaGroups: [QuotaGroup(displayName: "Gemini", buckets: [QuotaBucket(bucketId: "5h", window: "5h", remainingFraction: 1.0, resetTime: "")])],
+                subscriptionTier: "g1-pro-tier",
+                isTrial: false
+            )
+        )
+        let a2 = ManagedAccount(
+            id: "a2",
+            email: "second@example.com",
+            token: OAuthTokenData(accessToken: "t2", refreshToken: "rt-2"),
+            quota: AccountQuota(
+                models: [ModelQuota(name: "gemini-4-neon", percentage: 80, resetTime: "")],
+                quotaGroups: [QuotaGroup(displayName: "Gemini", buckets: [QuotaBucket(bucketId: "5h", window: "5h", remainingFraction: 0.8, resetTime: "")])],
+                subscriptionTier: "g1-pro-tier",
+                isTrial: false
+            )
+        )
+        try store.upsertMany([a1, a2])
+
+        // 1. Disable a1 -> Smart Rotate & Proxy Pool must pick ONLY a2
+        var db = try store.setDisabled(id: "a1", disabled: true)
+        #expect(db.accounts.first(where: { $0.id == "a1" })?.isDisabled == true)
+        #expect(AccountRotation.rankedHealthyAccounts(db.accounts, modelHint: "gemini-4-neon-high").map(\.id) == ["a2"])
+        #expect(AccountRotation.pickNextForRotation(accounts: db.accounts, currentRefreshToken: nil)?.id == "a2")
+
+        // 2. Background quota refresh (mergeExisting) MUST preserve disabled=true on a1
+        var refreshedA1 = a1
+        refreshedA1.quota?.lastUpdated = 9999
+        db = try store.mergeExisting([refreshedA1])
+        #expect(db.accounts.first(where: { $0.id == "a1" })?.isDisabled == true)
+        #expect(db.accounts.first(where: { $0.id == "a1" })?.quota?.lastUpdated == 9999)
+
+        // 3. Exclusive mode ("Use Only This Account") enables a1 and pauses a2
+        db = try store.setExclusiveEnabled(id: "a1")
+        #expect(AccountRotation.rankedHealthyAccounts(db.accounts).map(\.id) == ["a1"])
+        #expect(db.accounts.first(where: { $0.id == "a2" })?.isDisabled == true)
+
+        // 4. All accounts disabled -> LocalProxyServer returns 503 mentioning disabled
+        db = try store.setDisabled(id: "a1", disabled: true)
+        let server = LocalProxyServer(config: ProxyConfig(port: 0, requireAuth: false, antigravityEnabled: true, codexEnabled: false), accounts: db.accounts)
+        try server.start(port: 0)
+        defer { server.stop() }
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(server.activePort)/v1/messages")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("{\"model\":\"gemini-4-neon\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}".utf8)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        #expect((resp as? HTTPURLResponse)?.statusCode == 503)
+        #expect((String(data: data, encoding: .utf8) ?? "").contains("disabled"))
+
+        // 5. Enable All restores both accounts
+        db = try store.enableAllAccounts()
+        #expect(AccountRotation.rankedHealthyAccounts(db.accounts).map(\.id) == ["a1", "a2"])
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {

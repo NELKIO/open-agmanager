@@ -245,10 +245,10 @@ final class AccountsEngine: ObservableObject {
     func warmUpAllAccounts() async {
         guard !isWarmingUpAll, !accounts.isEmpty else { return }
         let eligible = accounts.filter { acc in
-            !(acc.quota?.needsVerification ?? false) && !(acc.quota?.isForbidden ?? false)
+            !acc.isDisabled && !(acc.quota?.needsVerification ?? false) && !(acc.quota?.isForbidden ?? false)
         }
         guard !eligible.isEmpty else {
-            logSink(.warning, "Warm Up All: no eligible accounts (all require verification or are forbidden)")
+            logSink(.warning, "Warm Up All: no eligible enabled accounts (all are disabled, forbidden, or require verification)")
             return
         }
 
@@ -458,7 +458,7 @@ final class AccountsEngine: ObservableObject {
             accounts: accounts,
             currentRefreshToken: activeCLIRefreshToken
         ) else {
-            logSink(.warning, "Smart Rotate: no healthy account available")
+            logSink(.warning, "Smart Rotate: no healthy enabled account available")
             return
         }
         let tier = target.tierBadgeText ?? "—"
@@ -469,6 +469,44 @@ final class AccountsEngine: ObservableObject {
         }
         logSink(.step, "Smart Rotate picked \(target.email) [\(tier) · \(pct)%]")
         await switchToCLI(accountId: target.id)
+    }
+
+    func toggleAccountDisabled(id: String) {
+        guard let acc = accounts.first(where: { $0.id == id }) else { return }
+        let nextDisabled = !acc.isDisabled
+        do {
+            let db = try store.setDisabled(id: id, disabled: nextDisabled)
+            setSortedAccounts(db.accounts)
+            if nextDisabled {
+                logSink(.info, "Disabled \(acc.email) in Proxy pool, Smart Rotate & Warm Up All")
+            } else {
+                logSink(.success, "Re-enabled \(acc.email) in Proxy pool & Smart Rotate")
+            }
+        } catch {
+            logSink(.error, "Failed to update \(acc.email): \(error.localizedDescription)")
+        }
+    }
+
+    func useOnlyAccount(id: String) {
+        guard let acc = accounts.first(where: { $0.id == id }) else { return }
+        do {
+            let db = try store.setExclusiveEnabled(id: id)
+            setSortedAccounts(db.accounts)
+            let pausedCount = db.accounts.filter(\.isDisabled).count
+            logSink(.success, "Exclusive mode: only \(acc.email) is active (\(pausedCount) other account(s) paused)")
+        } catch {
+            logSink(.error, "Failed to set exclusive account: \(error.localizedDescription)")
+        }
+    }
+
+    func enableAllAccounts() {
+        do {
+            let db = try store.enableAllAccounts()
+            setSortedAccounts(db.accounts)
+            logSink(.success, "Re-enabled all \(db.accounts.count) account(s) in Proxy pool & Smart Rotate")
+        } catch {
+            logSink(.error, "Failed to enable all accounts: \(error.localizedDescription)")
+        }
     }
 
     // MARK: - Add / Import / Delete Accounts

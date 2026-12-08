@@ -365,6 +365,10 @@ private struct TrayAccountRow: View {
                     Image(systemName: "checkmark.circle.fill")
                         .font(.system(size: 12))
                         .foregroundStyle(Color(red: 0.28, green: 0.84, blue: 0.48))
+                } else if account.isDisabled {
+                    Image(systemName: "pause.circle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
                 } else if needsVerif {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
@@ -382,7 +386,7 @@ private struct TrayAccountRow: View {
 
                 Text(account.email)
                     .font(.system(size: 11.5, weight: isActive ? .semibold : .regular))
-                    .foregroundStyle(.primary)
+                    .foregroundStyle(account.isDisabled ? .secondary : .primary)
                     .lineLimit(1)
                     .truncationMode(.middle)
 

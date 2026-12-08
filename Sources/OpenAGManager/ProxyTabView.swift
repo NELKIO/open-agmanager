@@ -240,6 +240,7 @@ struct ProxyTabView: View {
 
     private var upstreamsCard: some View {
         let healthyAccounts = accounts.accounts.filter(\.isHealthyForUse)
+        let pausedCount = accounts.accounts.filter(\.isDisabled).count
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -278,6 +279,14 @@ struct ProxyTabView: View {
                             .padding(.horizontal, 6)
                             .padding(.vertical, 1.5)
                             .background((healthyAccounts.isEmpty ? Color.orange : Color.green).opacity(0.14), in: Capsule())
+                        if pausedCount > 0 {
+                            Text("\(pausedCount) paused")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.orange.opacity(0.12), in: Capsule())
+                        }
                         if engine.config.antigravityEnabled && engine.config.defaultTargetId == ProxyConfig.antigravityTargetId {
                             Text("DEFAULT")
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))

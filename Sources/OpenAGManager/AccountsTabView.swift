@@ -24,6 +24,8 @@ struct AccountsTabView: View {
             } else {
                 ScrollView {
                     VStack(spacing: 12) {
+                        let hasMultipleAccounts = engine.accounts.count > 1
+                        let hasAnyDisabled = engine.accounts.contains(where: \.isDisabled)
                         ForEach(engine.accounts) { account in
                             AccountCardView(
                                 account: account,
@@ -33,9 +35,14 @@ struct AccountsTabView: View {
                                 isVerifying: engine.verifyingIds.contains(account.id),
                                 isSwitching: engine.isSwitchingId == account.id,
                                 anyBusy: engine.isSwitchingId != nil,
+                                showExclusiveActions: hasMultipleAccounts,
+                                showEnableAllAction: hasAnyDisabled,
                                 onUseInCLI: { Task { await engine.switchToCLI(accountId: account.id) } },
                                 onWarmUp: { scope in Task { await engine.warmUpAccount(for: account.id, scope: scope) } },
                                 onRefresh: { Task { await engine.refreshQuota(for: account.id) } },
+                                onToggleDisabled: { engine.toggleAccountDisabled(id: account.id) },
+                                onUseOnlyThis: { engine.useOnlyAccount(id: account.id) },
+                                onEnableAll: { engine.enableAllAccounts() },
                                 onCopyRefreshToken: {
                                     NSPasteboard.general.clearContents()
                                     NSPasteboard.general.setString(account.token.refreshToken, forType: .string)
@@ -399,9 +406,14 @@ struct AccountCardView: View {
     let isVerifying: Bool
     let isSwitching: Bool
     let anyBusy: Bool
+    let showExclusiveActions: Bool
+    let showEnableAllAction: Bool
     let onUseInCLI: () -> Void
     let onWarmUp: (GoogleAPIClient.WarmUpScope) -> Void
     let onRefresh: () -> Void
+    let onToggleDisabled: () -> Void
+    let onUseOnlyThis: () -> Void
+    let onEnableAll: () -> Void
     let onCopyRefreshToken: () -> Void
     let onOpenVerification: () -> Void
     let onCopyVerification: () -> Void
@@ -419,18 +431,20 @@ struct AccountCardView: View {
             headerRow
             if account.quota?.needsVerification == true {
                 verificationBanner
+                    .opacity(account.isDisabled ? 0.6 : 1.0)
             }
             quotaContent
+                .opacity(account.isDisabled ? 0.5 : 1.0)
         }
         .padding(14)
         .background(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
-                .fill(Color(nsColor: .controlBackgroundColor))
+                .fill(Color(nsColor: .controlBackgroundColor).opacity(account.isDisabled ? 0.65 : 1.0))
         )
         .overlay(
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(
-                    isActiveCLI ? Color.green.opacity(0.45) : Color.primary.opacity(0.08),
+                    isActiveCLI ? Color.green.opacity(0.45) : (account.isDisabled ? Color.secondary.opacity(0.18) : Color.primary.opacity(0.08)),
                     lineWidth: isActiveCLI ? 1.25 : 1
                 )
         )
@@ -440,17 +454,18 @@ struct AccountCardView: View {
         HStack(spacing: 10) {
             ZStack {
                 Circle()
-                    .fill(avatarTint.opacity(0.16))
+                    .fill((account.isDisabled ? Color.secondary : avatarTint).opacity(0.16))
                     .frame(width: 32, height: 32)
                 Text(String(account.email.prefix(1)).uppercased())
                     .font(.system(size: 13, weight: .semibold))
-                    .foregroundStyle(avatarTint)
+                    .foregroundStyle(account.isDisabled ? .secondary : avatarTint)
             }
 
             VStack(alignment: .leading, spacing: 2) {
                 HStack(spacing: 6) {
                     Text(account.email)
                         .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(account.isDisabled ? .secondary : .primary)
                         .lineLimit(1)
                         .truncationMode(.middle)
                         .textSelection(.enabled)
@@ -458,10 +473,20 @@ struct AccountCardView: View {
                     if let badge = account.tierBadgeText {
                         Text(badge)
                             .font(.system(size: 10, weight: .bold, design: .monospaced))
-                            .foregroundStyle(tierColor)
+                            .foregroundStyle(account.isDisabled ? .secondary : tierColor)
                             .padding(.horizontal, 6)
                             .padding(.vertical, 2)
-                            .background(tierColor.opacity(0.14), in: Capsule())
+                            .background((account.isDisabled ? Color.secondary : tierColor).opacity(0.14), in: Capsule())
+                    }
+
+                    if account.isDisabled {
+                        Label("Paused", systemImage: "pause.circle.fill")
+                            .font(.system(size: 10, weight: .semibold))
+                            .foregroundStyle(.orange)
+                            .padding(.horizontal, 6.5)
+                            .padding(.vertical, 2)
+                            .background(Color.orange.opacity(0.14), in: Capsule())
+                            .help("Excluded from Proxy pool, Smart Rotate, and Warm Up All")
                     }
 
                     if isActiveCLI {
@@ -528,6 +553,23 @@ struct AccountCardView: View {
                 .disabled(isRefreshing || isWarmingUp)
 
                 Menu {
+                    Button(action: onToggleDisabled) {
+                        Label(
+                            account.isDisabled ? "Enable in Proxy & Rotation" : "Disable in Proxy & Rotation",
+                            systemImage: account.isDisabled ? "play.circle" : "pause.circle"
+                        )
+                    }
+                    if showExclusiveActions {
+                        Button(action: onUseOnlyThis) {
+                            Label("Use Only This Account", systemImage: "scope")
+                        }
+                    }
+                    if showEnableAllAction {
+                        Button(action: onEnableAll) {
+                            Label("Enable All Accounts", systemImage: "checkmark.circle")
+                        }
+                    }
+                    Divider()
                     if account.quota?.needsVerification == true {
                         Button("Verify Account (Fresh Link)", action: onOpenVerification)
                             .disabled(isVerifying)

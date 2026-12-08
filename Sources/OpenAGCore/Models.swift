@@ -305,6 +305,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
     public var token: OAuthTokenData
     public var quota: AccountQuota?
     public var lastError: String?
+    public var disabled: Bool?
     public var createdAt: Int64
     public var lastUsed: Int64
 
@@ -315,6 +316,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         token: OAuthTokenData,
         quota: AccountQuota? = nil,
         lastError: String? = nil,
+        disabled: Bool? = nil,
         createdAt: Int64 = Int64(Date().timeIntervalSince1970),
         lastUsed: Int64 = Int64(Date().timeIntervalSince1970)
     ) {
@@ -324,8 +326,13 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         self.token = token
         self.quota = quota
         self.lastError = lastError
+        self.disabled = disabled
         self.createdAt = createdAt
         self.lastUsed = lastUsed
+    }
+
+    public var isDisabled: Bool {
+        disabled == true
     }
 
     public var normalizedTier: String? {
@@ -427,6 +434,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var isHealthyForUse: Bool {
+        if isDisabled { return false }
         if token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty { return false }
         if let err = lastError, !err.isEmpty { return false }
         if quota?.isForbidden == true { return false }
