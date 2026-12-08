@@ -73,13 +73,16 @@ struct StatsTabView: View {
                 }
             }
         }
-        .alert("Clear Usage Statistics?", isPresented: $showClearConfirm) {
+        .onAppear {
+            engine.refreshNativeStatsIfStale(minInterval: 3)
+        }
+        .alert("Clear Saved Proxy Statistics?", isPresented: $showClearConfirm) {
             Button("Cancel", role: .cancel) {}
-            Button("Clear All", role: .destructive) {
+            Button("Clear Proxy Stats", role: .destructive) {
                 engine.clearAll()
             }
         } message: {
-            Text("This permanently deletes all \(engine.events.count) saved proxy request records from usage_stats.json.")
+            Text("Deletes \(engine.proxyEventsCount) saved proxy request(s) from usage_stats.json. Native agy CLI & Antigravity IDE conversation history is read-only and will not be deleted.")
         }
     }
 
@@ -143,6 +146,20 @@ struct StatsTabView: View {
 
             Spacer()
 
+            Button {
+                engine.refreshNativeStats(force: true)
+            } label: {
+                if engine.isRefreshingNative {
+                    ProgressView().controlSize(.small).scaleEffect(0.65)
+                } else {
+                    Image(systemName: "arrow.clockwise")
+                }
+            }
+            .buttonStyle(.bordered)
+            .controlSize(.small)
+            .help("Refresh agy CLI & Antigravity IDE local usage history")
+            .disabled(engine.isRefreshingNative)
+
             Menu {
                 Button {
                     presentExportPanel(format: .csv)
@@ -175,7 +192,8 @@ struct StatsTabView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(engine.events.isEmpty)
+            .help("Clear saved Local Proxy stats (agy CLI & IDE history is read-only)")
+            .disabled(engine.proxyEventsCount == 0)
         }
         .padding(.horizontal, 16)
         .padding(.vertical, 9)
@@ -404,7 +422,12 @@ struct StatsTabView: View {
     private var tokenCompositionCard: some View {
         let segs = tokenSegments
         let total = max(1, segs.reduce(0) { $0 + $1.tokens })
-        let totalProto = summary.anthropicRequests + summary.openAIRequests
+        let protoParts: [String] = [
+            summary.agyCLIRequests > 0 ? "agy CLI \(UsageAnalytics.formatCompactNumber(summary.agyCLIRequests))" : nil,
+            summary.agyIDERequests > 0 ? "IDE \(UsageAnalytics.formatCompactNumber(summary.agyIDERequests))" : nil,
+            summary.anthropicRequests > 0 ? "Anthropic \(UsageAnalytics.formatCompactNumber(summary.anthropicRequests))" : nil,
+            summary.openAIRequests > 0 ? "OpenAI \(UsageAnalytics.formatCompactNumber(summary.openAIRequests))" : nil
+        ].compactMap { $0 }
 
         return VStack(alignment: .leading, spacing: 9) {
             HStack(spacing: 8) {
@@ -413,11 +436,7 @@ struct StatsTabView: View {
 
                 Spacer()
 
-                if totalProto > 0 {
-                    let protoParts: [String] = [
-                        summary.anthropicRequests > 0 ? "Anthropic \(summary.anthropicRequests)" : nil,
-                        summary.openAIRequests > 0 ? "OpenAI \(summary.openAIRequests)" : nil
-                    ].compactMap { $0 }
+                if !protoParts.isEmpty {
                     Text(protoParts.joined(separator: " · "))
                         .font(.system(size: 10, design: .monospaced))
                         .foregroundStyle(.secondary)
@@ -1253,11 +1272,13 @@ struct StatsTabView: View {
 
     private func colorForProvider(_ name: String) -> Color {
         let lower = name.lowercased()
+        if lower.contains("agy cli") { return .blue }
+        if lower.contains("antigravity ide") { return .purple }
         if lower.contains("antigravity") { return .indigo }
         if lower.contains("codex") || lower.contains("openai") { return .mint }
         if lower.contains("skd") || lower.contains("claude") || lower.contains("anthropic") { return .orange }
         if lower.contains("deepseek") { return .cyan }
-        if lower.contains("openrouter") { return .purple }
+        if lower.contains("openrouter") { return .pink }
         let palette: [Color] = [.blue, .pink, .teal, .yellow, .indigo]
         let hash = lower.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
         return palette[abs(hash) % palette.count]

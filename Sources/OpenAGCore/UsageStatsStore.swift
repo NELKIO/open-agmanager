@@ -425,6 +425,8 @@ public struct UsageSummary: Equatable, Sendable {
     public let topModelName: String?
     public let anthropicRequests: Int
     public let openAIRequests: Int
+    public let agyCLIRequests: Int
+    public let agyIDERequests: Int
     public let statusBreakdown: [StatusCountStat]
 
     public static let empty = UsageSummary(
@@ -453,6 +455,8 @@ public struct UsageSummary: Equatable, Sendable {
         topModelName: nil,
         anthropicRequests: 0,
         openAIRequests: 0,
+        agyCLIRequests: 0,
+        agyIDERequests: 0,
         statusBreakdown: []
     )
 }
@@ -603,6 +607,8 @@ public enum UsageAnalytics {
         var providerKeys = Set<String>()
         var anthReqs = 0
         var openaiReqs = 0
+        var agyCLIReqs = 0
+        var agyIDEReqs = 0
         var statusBuckets: [String: (label: String, count: Int, isError: Bool)] = [:]
 
         ttfts.reserveCapacity(filtered.count)
@@ -651,6 +657,8 @@ public enum UsageAnalytics {
             providerKeys.insert(e.provider.lowercased())
             if e.endpoint == "anthropic" { anthReqs += 1 }
             else if e.endpoint == "openai" { openaiReqs += 1 }
+            else if e.endpoint == "agy-cli" { agyCLIReqs += 1 }
+            else if e.endpoint == "agy-ide" { agyIDEReqs += 1 }
         }
 
         let totalTokens = sumIn + sumOut
@@ -735,6 +743,8 @@ public enum UsageAnalytics {
             topModelName: models.first?.name,
             anthropicRequests: anthReqs,
             openAIRequests: openaiReqs,
+            agyCLIRequests: agyCLIReqs,
+            agyIDERequests: agyIDEReqs,
             statusBreakdown: statusList
         )
 
@@ -1062,6 +1072,10 @@ public enum UsageAnalytics {
         case "gemini-4-carbon": return "Gemini 4 Carbon"
         case "gemini-4-hydrogen": return "Gemini 4 Hydrogen"
         case "gemini-3-flash": return "Gemini 3 Flash"
+        case "gemini-3.8-flash": return "Gemini 3.8 Flash"
+        case "gemini-3.7-flash": return "Gemini 3.7 Flash"
+        case "gemini-3.6-flash": return "Gemini 3.6 Flash"
+        case "gemini-pro-default": return "Gemini Pro"
         case "claude-opus-5-5": return "Claude Opus 5.5"
         case "claude-sonnet-5-5": return "Claude Sonnet 5.5"
         case "claude-haiku-5-5": return "Claude Haiku 5.5"

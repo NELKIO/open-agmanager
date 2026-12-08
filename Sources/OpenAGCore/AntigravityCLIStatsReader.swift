@@ -1,0 +1,623 @@
+import Foundation
+import SQLite3
+
+/// Read-only, incremental telemetry reader for native Antigravity CLI (`~/.gemini/antigravity-cli/conversations/*.db`)
+/// and Antigravity IDE (`~/.gemini/antigravity/conversations/*.db`) SQLite conversation databases.
+///
+/// Extracts exact per-generation usage from `gen_metadata` + timestamps from `steps.metadata` without
+/// touching or locking active databases (uses read-only URI open with `immutable=1` fallback and per-file mtime/size caching).
+public final class AntigravityCLIStatsReader: @unchecked Sendable {
+
+    public struct SourceDirectory: Sendable, Equatable {
+        public let url: URL
+        public let providerLabel: String
+        public let endpointTag: String
+
+        public init(url: URL, providerLabel: String, endpointTag: String) {
+            self.url = url
+            self.providerLabel = providerLabel
+            self.endpointTag = endpointTag
+        }
+    }
+
+    public static func defaultSources(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> [SourceDirectory] {
+        [
+            SourceDirectory(
+                url: homeDirectory.appendingPathComponent(".gemini/antigravity-cli/conversations", isDirectory: true),
+                providerLabel: "agy CLI",
+                endpointTag: "agy-cli"
+            ),
+            SourceDirectory(
+                url: homeDirectory.appendingPathComponent(".gemini/antigravity/conversations", isDirectory: true),
+                providerLabel: "Antigravity IDE",
+                endpointTag: "agy-ide"
+            )
+        ]
+    }
+
+    private struct FileFingerprint: Equatable {
+        let dbMtime: TimeInterval
+        let dbSize: UInt64
+        let walMtime: TimeInterval
+        let walSize: UInt64
+    }
+
+    private struct CachedFile {
+        let fingerprint: FileFingerprint
+        let events: [UsageEvent]
+    }
+
+    private let sources: [SourceDirectory]
+    private let lock = NSLock()
+    private var cache: [String: CachedFile] = [:]
+
+    public init(sources: [SourceDirectory] = AntigravityCLIStatsReader.defaultSources()) {
+        self.sources = sources
+    }
+
+    /// Scans configured directories incrementally, re-parsing only `.db` files whose `.db` or `.db-wal` changed.
+    public func loadEvents(now: Date = Date(), maxRetentionDays: Int = UsageStatsStore.maxRetentionDays) -> [UsageEvent] {
+        let fm = FileManager.default
+        let cutoffTs = Int64(now.timeIntervalSince1970) - Int64(maxRetentionDays * 86_400)
+        var activePaths = Set<String>()
+        var allEvents: [UsageEvent] = []
+
+        for src in sources {
+            guard let items = try? fm.contentsOfDirectory(
+                at: src.url,
+                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                options: [.skipsHiddenFiles]
+            ) else { continue }
+
+            for fileURL in items where fileURL.pathExtension.lowercased() == "db" {
+                let path = fileURL.path
+                activePaths.insert(path)
+
+                let fp = fingerprint(for: fileURL)
+                // Fast skip: if neither .db nor .db-wal was touched within retention window + 1 day buffer
+                let latestMtime = max(fp.dbMtime, fp.walMtime)
+                if latestMtime > 0 && Int64(latestMtime) < (cutoffTs - 86_400) {
+                    continue
+                }
+
+                let cached: [UsageEvent]? = lock.withLock {
+                    if let entry = cache[path], entry.fingerprint == fp {
+                        return entry.events
+                    }
+                    return nil
+                }
+
+                if let cached {
+                    allEvents.append(contentsOf: cached)
+                } else {
+                    let parsed = Self.parseConversationDB(
+                        at: fileURL,
+                        providerLabel: src.providerLabel,
+                        endpointTag: src.endpointTag,
+                        fallbackMtime: Int64(latestMtime > 0 ? latestMtime : now.timeIntervalSince1970)
+                    )
+                    lock.withLock {
+                        cache[path] = CachedFile(fingerprint: fp, events: parsed)
+                    }
+                    allEvents.append(contentsOf: parsed)
+                }
+            }
+        }
+
+        // Drop deleted DBs from cache
+        lock.withLock {
+            for key in cache.keys where !activePaths.contains(key) {
+                cache.removeValue(forKey: key)
+            }
+        }
+
+        return allEvents
+            .filter { $0.timestamp >= cutoffTs }
+            .sorted { $0.timestamp < $1.timestamp }
+    }
+
+    private func fingerprint(for dbURL: URL) -> FileFingerprint {
+        let fm = FileManager.default
+        let dbAttrs = try? fm.attributesOfItem(atPath: dbURL.path)
+        let dbMtime = (dbAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let dbSize = (dbAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
+
+        let walPath = dbURL.path + "-wal"
+        let walAttrs = try? fm.attributesOfItem(atPath: walPath)
+        let walMtime = (walAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let walSize = (walAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
+
+        return FileFingerprint(dbMtime: dbMtime, dbSize: dbSize, walMtime: walMtime, walSize: walSize)
+    }
+
+    // MARK: - SQLite Conversation DB Reader
+
+    public static func parseConversationDB(
+        at fileURL: URL,
+        providerLabel: String,
+        endpointTag: String,
+        fallbackMtime: Int64
+    ) -> [UsageEvent] {
+        // Try normal read-only URI first (reads active -wal journal too); fall back to immutable=1 if locked/read-only dir
+        if let events = queryDB(at: fileURL, immutable: false, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime) {
+            return events
+        }
+        return queryDB(at: fileURL, immutable: true, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime) ?? []
+    }
+
+    private static func queryDB(
+        at fileURL: URL,
+        immutable: Bool,
+        providerLabel: String,
+        endpointTag: String,
+        fallbackMtime: Int64
+    ) -> [UsageEvent]? {
+        var db: OpaquePointer?
+        let escapedPath = fileURL.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileURL.path
+        let uri = immutable ? "file:\(escapedPath)?mode=ro&immutable=1" : "file:\(escapedPath)?mode=ro"
+        let flags = SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX
+
+        guard sqlite3_open_v2(uri, &db, flags, nil) == SQLITE_OK, let handle = db else {
+            if let db { sqlite3_close(db) }
+            return nil
+        }
+        defer { sqlite3_close(handle) }
+        sqlite3_busy_timeout(handle, 150)
+
+        // 1. Read step timestamps + responseId -> timestamp map from `steps`
+        var stepTimestamps: [Int: Int64] = [:]
+        var responseTimestamps: [String: Int64] = [:]
+
+        var stepStmt: OpaquePointer?
+        if sqlite3_prepare_v2(handle, "SELECT idx, metadata FROM steps", -1, &stepStmt, nil) == SQLITE_OK,
+           let stmt = stepStmt {
+            defer { sqlite3_finalize(stmt) }
+            while sqlite3_step(stmt) == SQLITE_ROW {
+                let sidx = Int(sqlite3_column_int64(stmt, 0))
+                guard let ptr = sqlite3_column_blob(stmt, 1) else { continue }
+                let len = Int(sqlite3_column_bytes(stmt, 1))
+                guard len > 0 else { continue }
+                let data = Data(bytes: ptr, count: len)
+                let parsed = parseStepMetadata(data)
+                if let ts = parsed.timestamp {
+                    stepTimestamps[sidx] = ts
+                    if let rid = parsed.responseId, !rid.isEmpty {
+                        responseTimestamps[rid] = ts
+                    }
+                }
+            }
+        }
+
+        // 2. Read generation metadata rows from `gen_metadata`
+        var genStmt: OpaquePointer?
+        guard sqlite3_prepare_v2(handle, "SELECT idx, data FROM gen_metadata ORDER BY idx", -1, &genStmt, nil) == SQLITE_OK,
+              let stmt = genStmt else {
+            return nil
+        }
+        defer { sqlite3_finalize(stmt) }
+
+        let dbId = fileURL.deletingPathExtension().lastPathComponent
+        var events: [UsageEvent] = []
+
+        while sqlite3_step(stmt) == SQLITE_ROW {
+            let gidx = Int(sqlite3_column_int64(stmt, 0))
+            guard let ptr = sqlite3_column_blob(stmt, 1) else { continue }
+            let len = Int(sqlite3_column_bytes(stmt, 1))
+            guard len > 0 else { continue }
+            let blob = Data(bytes: ptr, count: len)
+
+            if let ev = parseGenMetadataBlob(
+                blob,
+                dbId: dbId,
+                rowIdx: gidx,
+                providerLabel: providerLabel,
+                endpointTag: endpointTag,
+                stepTimestamps: stepTimestamps,
+                responseTimestamps: responseTimestamps,
+                fallbackTimestamp: fallbackMtime
+            ) {
+                events.append(ev)
+            }
+        }
+        return events
+    }
+
+    // MARK: - Protobuf Decoding (Zero Dependencies, Exact Wire Format)
+
+    struct ParsedStepMeta {
+        let timestamp: Int64?
+        let responseId: String?
+    }
+
+    static func parseStepMetadata(_ data: Data) -> ParsedStepMeta {
+        var tsDone: Int64?
+        var tsCreated: Int64?
+        var responseId: String?
+
+        for field in parseProtobufFields(data) {
+            switch (field.number, field.wireType) {
+            case (7, 2): // completedAt Timestamp
+                if let ts = parseProtoTimestampSeconds(field.bytes) { tsDone = ts }
+            case (8, 2): // fallback Timestamp
+                if tsDone == nil, let ts = parseProtoTimestampSeconds(field.bytes) { tsDone = ts }
+            case (1, 2): // createdAt Timestamp
+                if let ts = parseProtoTimestampSeconds(field.bytes) { tsCreated = ts }
+            case (35, 2): // responseId
+                if let s = String(data: field.bytes, encoding: .utf8), !s.isEmpty {
+                    responseId = s
+                }
+            default:
+                break
+            }
+        }
+        return ParsedStepMeta(timestamp: tsDone ?? tsCreated, responseId: responseId)
+    }
+
+    static func parseGenMetadataBlob(
+        _ data: Data,
+        dbId: String,
+        rowIdx: Int,
+        providerLabel: String,
+        endpointTag: String,
+        stepTimestamps: [Int: Int64],
+        responseTimestamps: [String: Int64],
+        fallbackTimestamp: Int64
+    ) -> UsageEvent? {
+        var f1Data: Data?
+        var topError: String?
+        var stepIndices: [Int] = []
+
+        for field in parseProtobufFields(data) {
+            switch (field.number, field.wireType) {
+            case (1, 2):
+                f1Data = field.bytes
+            case (2, 2): // packed varint step indices
+                stepIndices.append(contentsOf: decodePackedVarints(field.bytes))
+            case (2, 0): // single varint step index
+                stepIndices.append(Int(truncatingIfNeeded: field.varint))
+            case (5, 2): // top-level error string (e.g. "context canceled", "PERMISSION_DENIED...")
+                if let s = String(data: field.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                    topError = s
+                }
+            default:
+                break
+            }
+        }
+
+        guard let f1 = f1Data else { return nil }
+
+        var rawModel19: String?
+        var displayLabel21: String?
+        var trajectorySource: String?
+        var nestedError: String?
+        var ttftMs: Int?
+        var streamMs: Int?
+
+        var freshInput = 0
+        var outputTokens = 0
+        var cacheReadTokens = 0
+        var reasoningTokens = 0
+        var visibleOutputTokens = 0
+        var responseId: String?
+
+        for field in parseProtobufFields(f1) {
+            switch (field.number, field.wireType) {
+            case (4, 2): // usage / responseMetadata
+                for uf in parseProtobufFields(field.bytes) {
+                    switch (uf.number, uf.wireType) {
+                    case (2, 0): freshInput = Int(truncatingIfNeeded: uf.varint)
+                    case (3, 0): outputTokens = Int(truncatingIfNeeded: uf.varint)
+                    case (5, 0): cacheReadTokens = Int(truncatingIfNeeded: uf.varint)
+                    case (7, 2):
+                        if let s = String(data: uf.bytes, encoding: .utf8), !s.isEmpty {
+                            responseId = s
+                        }
+                    case (9, 0): reasoningTokens = Int(truncatingIfNeeded: uf.varint)
+                    case (10, 0): visibleOutputTokens = Int(truncatingIfNeeded: uf.varint)
+                    default: break
+                    }
+                }
+            case (11, 2): // TTFT google.protobuf.Duration
+                ttftMs = parseProtoDurationMs(field.bytes)
+            case (12, 2): // streaming duration google.protobuf.Duration
+                streamMs = parseProtoDurationMs(field.bytes)
+            case (17, 2): // call metadata (contains optional f3 error string)
+                for cf in parseProtobufFields(field.bytes) {
+                    if cf.number == 3 && cf.wireType == 2,
+                       let s = String(data: cf.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                       !s.isEmpty {
+                        nestedError = s
+                    }
+                }
+            case (19, 2): // canonical model id (e.g. "gemini-4-neon", "claude-opus-4-6-thinking")
+                if let s = String(data: field.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                    rawModel19 = s
+                }
+            case (20, 2): // string map<string, string>
+                var k: String?
+                var v: String?
+                for mf in parseProtobufFields(field.bytes) {
+                    if mf.number == 1 && mf.wireType == 2 { k = String(data: mf.bytes, encoding: .utf8) }
+                    else if mf.number == 2 && mf.wireType == 2 { v = String(data: mf.bytes, encoding: .utf8) }
+                }
+                if k == "trajectory_source" { trajectorySource = v }
+            case (21, 2): // display label (e.g. "Gemini 4 Neon (XHigh)")
+                if let s = String(data: field.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                    displayLabel21 = s
+                }
+            default:
+                break
+            }
+        }
+
+        let effectiveError = topError ?? nestedError
+        let totalInput = max(0, freshInput) + max(0, cacheReadTokens)
+        if outputTokens == 0 && (reasoningTokens > 0 || visibleOutputTokens > 0) {
+            outputTokens = reasoningTokens + visibleOutputTokens
+        }
+        let durationMs = (ttftMs ?? 0) + (streamMs ?? 0)
+
+        // Skip completely empty placeholder rows (no tokens, no error, no timing)
+        guard totalInput > 0 || outputTokens > 0 || effectiveError != nil || durationMs > 0 else {
+            return nil
+        }
+
+        let (baseModel, effort, displayModel) = resolveModelAndEffort(rawModel19: rawModel19, displayLabel21: displayLabel21)
+        let statusCode = classifyStatusCode(error: effectiveError)
+
+        // Resolve exact timestamp: responseId match -> step index match -> DB mtime fallback
+        var timestamp: Int64? = nil
+        if let rid = responseId, let ts = responseTimestamps[rid] {
+            timestamp = ts
+        }
+        if timestamp == nil {
+            for si in stepIndices {
+                if let ts = stepTimestamps[si] {
+                    timestamp = ts
+                    break
+                }
+            }
+        }
+        let finalTimestamp = timestamp ?? fallbackTimestamp
+
+        // If a DB inside ~/.gemini/antigravity/ explicitly declares CLI source, tag it as agy CLI
+        let finalProvider: String
+        let finalEndpoint: String
+        if let src = trajectorySource?.uppercased(), src.contains("CLI") {
+            finalProvider = "agy CLI"
+            finalEndpoint = "agy-cli"
+        } else {
+            finalProvider = providerLabel
+            finalEndpoint = endpointTag
+        }
+
+        let stableKey = "\(finalEndpoint)|\(responseId ?? "\(dbId)#\(rowIdx)")"
+        let stableUUID = deterministicUUID(from: stableKey)
+
+        return UsageEvent(
+            id: stableUUID,
+            timestamp: finalTimestamp,
+            model: displayModel,
+            baseModel: baseModel,
+            effort: effort,
+            provider: finalProvider,
+            account: nil,
+            statusCode: statusCode,
+            durationMs: durationMs,
+            ttftMs: ttftMs,
+            inputTokens: totalInput,
+            outputTokens: outputTokens,
+            cacheReadTokens: cacheReadTokens,
+            cacheWriteTokens: 0,
+            reasoningTokens: min(reasoningTokens, outputTokens),
+            endpoint: finalEndpoint,
+            isStream: true,
+            error: effectiveError.map { String($0.prefix(160)) }
+        )
+    }
+
+    // MARK: - Model / Effort / Status Normalization
+
+    static func resolveModelAndEffort(rawModel19: String?, displayLabel21: String?) -> (baseModel: String, effort: String?, modelString: String) {
+        var effort: String? = nil
+        if let label = displayLabel21 {
+            let parsedLabel = UsageEvent.parseModelAndEffort(label)
+            effort = parsedLabel.effort
+        }
+
+        var base: String
+        if let m19 = rawModel19, !m19.isEmpty {
+            let parsed = UsageEvent.parseModelAndEffort(m19)
+            base = parsed.baseModel
+            if effort == nil { effort = parsed.effort }
+        } else if let label = displayLabel21, !label.isEmpty {
+            let parsed = UsageEvent.parseModelAndEffort(label)
+            base = normalizeDisplayLabelToSlug(parsed.baseModel)
+        } else {
+            base = "antigravity-unknown"
+        }
+
+        // Normalize Antigravity internal variant suffixes
+        let lower = base.lowercased()
+        if lower.hasSuffix("-thinking") {
+            base = String(base.dropLast("-thinking".count))
+        } else if lower.hasSuffix("-tiered") {
+            base = String(base.dropLast("-tiered".count))
+        } else if lower.hasSuffix("-control") {
+            base = String(base.dropLast("-control".count))
+        } else if lower == "gemini-3.8-flash-n" {
+            base = "gemini-3.8-flash"
+        } else if lower == "gemini-3-flash-a" {
+            base = "gemini-3-flash"
+        }
+
+        let modelStr = effort.map { "\(base) (\($0))" } ?? base
+        return (base, effort, modelStr)
+    }
+
+    private static func normalizeDisplayLabelToSlug(_ label: String) -> String {
+        let lower = label.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if lower.contains("gemini 4 neon") { return "gemini-4-neon" }
+        if lower.contains("gemini 4 carbon") { return "gemini-4-carbon" }
+        if lower.contains("gemini 4 hydrogen") { return "gemini-4-hydrogen" }
+        if lower.contains("gemini 3 flash") { return "gemini-3-flash" }
+        if lower.contains("claude opus 5.5") { return "claude-opus-5-5" }
+        if lower.contains("claude sonnet 5.5") { return "claude-sonnet-5-5" }
+        if lower.contains("claude opus 4.6") { return "claude-opus-4-6" }
+        if lower.contains("claude sonnet 4.6") { return "claude-sonnet-4-6" }
+        return lower
+            .replacingOccurrences(of: " (thinking)", with: "")
+            .replacingOccurrences(of: " ", with: "-")
+    }
+
+    private static func classifyStatusCode(error: String?) -> Int {
+        guard let err = error?.lowercased(), !err.isEmpty else { return 200 }
+        if err.contains("context canceled") || err.contains("cancelled") || err.contains("canceled") {
+            return 499
+        }
+        if err.contains("429") || err.contains("resource_exhausted") { return 429 }
+        if err.contains("403") || err.contains("permission_denied") { return 403 }
+        if err.contains("401") || err.contains("unauthenticated") { return 401 }
+        if err.contains("404") || err.contains("not_found") { return 404 }
+        if err.contains("503") || err.contains("unavailable") { return 503 }
+        return 500
+    }
+
+    // MARK: - Low-Level Protobuf Primitives
+
+    private struct ProtoField {
+        let number: Int
+        let wireType: Int
+        let varint: UInt64
+        let bytes: Data
+    }
+
+    private static func parseProtobufFields(_ data: Data) -> [ProtoField] {
+        var fields: [ProtoField] = []
+        let count = data.count
+        var pos = 0
+
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            while pos < count {
+                guard let (tag, nextPos) = decodeVarint(ptr, count: count, pos: pos) else { break }
+                pos = nextPos
+                let fieldNum = Int(tag >> 3)
+                let wireType = Int(tag & 7)
+                guard fieldNum > 0 else { break }
+
+                switch wireType {
+                case 0: // varint
+                    guard let (v, p2) = decodeVarint(ptr, count: count, pos: pos) else { return }
+                    pos = p2
+                    fields.append(ProtoField(number: fieldNum, wireType: 0, varint: v, bytes: Data()))
+                case 1: // 64-bit fixed
+                    guard pos + 8 <= count else { return }
+                    pos += 8
+                case 2: // length-delimited
+                    guard let (lenU64, p2) = decodeVarint(ptr, count: count, pos: pos) else { return }
+                    pos = p2
+                    let len = Int(truncatingIfNeeded: lenU64)
+                    guard len >= 0, pos + len <= count else { return }
+                    let slice = Data(bytes: ptr.advanced(by: pos), count: len)
+                    pos += len
+                    fields.append(ProtoField(number: fieldNum, wireType: 2, varint: 0, bytes: slice))
+                case 5: // 32-bit fixed
+                    guard pos + 4 <= count else { return }
+                    pos += 4
+                default:
+                    return
+                }
+            }
+        }
+        return fields
+    }
+
+    private static func decodeVarint(_ ptr: UnsafePointer<UInt8>, count: Int, pos: Int) -> (UInt64, Int)? {
+        var result: UInt64 = 0
+        var shift: UInt64 = 0
+        var i = pos
+        while i < count && shift < 64 {
+            let b = ptr[i]
+            i += 1
+            result |= UInt64(b & 0x7F) << shift
+            if (b & 0x80) == 0 {
+                return (result, i)
+            }
+            shift += 7
+        }
+        return nil
+    }
+
+    private static func decodePackedVarints(_ data: Data) -> [Int] {
+        var out: [Int] = []
+        let count = data.count
+        var pos = 0
+        data.withUnsafeBytes { raw in
+            guard let ptr = raw.bindMemory(to: UInt8.self).baseAddress else { return }
+            while pos < count {
+                guard let (v, nextPos) = decodeVarint(ptr, count: count, pos: pos) else { break }
+                pos = nextPos
+                out.append(Int(truncatingIfNeeded: v))
+            }
+        }
+        return out
+    }
+
+    private static func parseProtoTimestampSeconds(_ data: Data) -> Int64? {
+        for f in parseProtobufFields(data) {
+            if f.number == 1 && f.wireType == 0 {
+                let sec = Int64(bitPattern: f.varint)
+                if sec > 1_600_000_000 && sec < 4_000_000_000 {
+                    return sec
+                }
+            }
+        }
+        return nil
+    }
+
+    private static func parseProtoDurationMs(_ data: Data) -> Int? {
+        var secs: Int64 = 0
+        var nanos: Int64 = 0
+        var found = false
+        for f in parseProtobufFields(data) {
+            if f.number == 1 && f.wireType == 0 {
+                secs = Int64(bitPattern: f.varint)
+                found = true
+            } else if f.number == 2 && f.wireType == 0 {
+                nanos = Int64(bitPattern: f.varint)
+                found = true
+            }
+        }
+        guard found else { return nil }
+        let ms = secs * 1000 + nanos / 1_000_000
+        return ms >= 0 && ms < 3_600_000 ? Int(ms) : nil
+    }
+
+    /// Deterministic FNV-1a 128-bit UUID so identical `agy` rows always map to the same SwiftUI `id`.
+    private static func deterministicUUID(from key: String) -> UUID {
+        var h1: UInt64 = 0xcbf29ce484222325
+        var h2: UInt64 = 0x84222325cbf29ce4
+        for b in key.utf8 {
+            h1 ^= UInt64(b)
+            h1 = h1 &* 0x100000001b3
+            h2 ^= UInt64(b) &* 0x9e3779b97f4a7c15
+            h2 = h2 &* 0x100000001b3
+        }
+        var bytes = [UInt8](repeating: 0, count: 16)
+        for i in 0..<8 {
+            bytes[i] = UInt8((h1 >> (i * 8)) & 0xFF)
+            bytes[i + 8] = UInt8((h2 >> (i * 8)) & 0xFF)
+        }
+        bytes[6] = (bytes[6] & 0x0F) | 0x40
+        bytes[8] = (bytes[8] & 0x3F) | 0x80
+        return UUID(uuid: (
+            bytes[0], bytes[1], bytes[2], bytes[3],
+            bytes[4], bytes[5], bytes[6], bytes[7],
+            bytes[8], bytes[9], bytes[10], bytes[11],
+            bytes[12], bytes[13], bytes[14], bytes[15]
+        ))
+    }
+}

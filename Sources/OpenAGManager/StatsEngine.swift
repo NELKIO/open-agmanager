@@ -10,6 +10,9 @@ enum StatsExportFormat {
 @MainActor
 final class StatsEngine: ObservableObject {
     @Published var events: [UsageEvent] = []
+    @Published var proxyEventsCount: Int = 0
+    @Published var nativeEventsCount: Int = 0
+    @Published var isRefreshingNative: Bool = false
     @Published var selectedRange: StatsTimeRange = .week7d {
         didSet {
             if oldValue != selectedRange {
@@ -28,24 +31,34 @@ final class StatsEngine: ObservableObject {
     @Published var banner: ProxyBanner? = nil
 
     private let store: UsageStatsStore
+    private let cliReader: AntigravityCLIStatsReader
     private let autoLoadEnabled: Bool
     private let logSink: (LogLevel, String) -> Void
+    private var proxyEvents: [UsageEvent] = []
+    private var nativeEvents: [UsageEvent] = []
     private var saveTask: Task<Void, Never>?
+    private var nativeRefreshTask: Task<Void, Never>?
+    private var lastNativeRefreshAt: Date? = nil
     private var hasPendingSave: Bool = false
     private var referenceDateOverride: Date? = nil
     private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
+    private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
 
     init(
         store: UsageStatsStore = UsageStatsStore(),
+        cliReader: AntigravityCLIStatsReader = AntigravityCLIStatsReader(),
         autoLoad: Bool = true,
         logSink: @escaping (LogLevel, String) -> Void = { _, _ in }
     ) {
         self.store = store
+        self.cliReader = cliReader
         self.autoLoadEnabled = autoLoad
         self.logSink = logSink
-        let initialEvents = autoLoad ? store.load().events : []
-        self.events = initialEvents
-        self.snapshot = UsageAnalytics.compute(events: initialEvents, range: .week7d)
+        let initialProxy = autoLoad ? store.load().events : []
+        self.proxyEvents = initialProxy
+        self.proxyEventsCount = initialProxy.count
+        self.events = initialProxy
+        self.snapshot = UsageAnalytics.compute(events: initialProxy, range: .week7d)
 
         if autoLoad {
             terminationObserver = NotificationCenter.default.addObserver(
@@ -57,6 +70,16 @@ final class StatsEngine: ObservableObject {
                     self?.flushNow()
                 }
             }
+            activeObserver = NotificationCenter.default.addObserver(
+                forName: NSApplication.didBecomeActiveNotification,
+                object: nil,
+                queue: .main
+            ) { [weak self] _ in
+                Task { @MainActor [weak self] in
+                    self?.refreshNativeStatsIfStale(minInterval: 8)
+                }
+            }
+            refreshNativeStats(force: true)
         }
     }
 
@@ -64,31 +87,65 @@ final class StatsEngine: ObservableObject {
         if let observer = terminationObserver {
             NotificationCenter.default.removeObserver(observer)
         }
+        if let observer = activeObserver {
+            NotificationCenter.default.removeObserver(observer)
+        }
     }
 
     func record(log: ProxyRequestLog) {
         let ev = UsageEvent.from(log: log)
-        events.append(ev)
-        if events.count > UsageStatsStore.maxRetainedEvents {
-            events.removeFirst(events.count - UsageStatsStore.maxRetainedEvents)
+        proxyEvents.append(ev)
+        if proxyEvents.count > UsageStatsStore.maxRetainedEvents {
+            proxyEvents.removeFirst(proxyEvents.count - UsageStatsStore.maxRetainedEvents)
         }
-        recomputeSnapshot()
+        rebuildMergedAndCompute()
         if autoLoadEnabled {
             scheduleSave()
         }
     }
 
+    func refreshNativeStatsIfStale(minInterval: TimeInterval = 5) {
+        guard autoLoadEnabled else { return }
+        if let last = lastNativeRefreshAt, Date().timeIntervalSince(last) < minInterval {
+            return
+        }
+        refreshNativeStats(force: false)
+    }
+
+    func refreshNativeStats(force: Bool = true) {
+        guard autoLoadEnabled else { return }
+        if isRefreshingNative && !force { return }
+        nativeRefreshTask?.cancel()
+        isRefreshingNative = true
+        let reader = cliReader
+        nativeRefreshTask = Task { [weak self] in
+            let loaded = await Task.detached(priority: .utility) {
+                reader.loadEvents()
+            }.value
+            guard !Task.isCancelled else { return }
+            await MainActor.run { [weak self] in
+                guard let self else { return }
+                self.nativeEvents = loaded
+                self.lastNativeRefreshAt = Date()
+                self.isRefreshingNative = false
+                self.rebuildMergedAndCompute()
+            }
+        }
+    }
+
     func setDemoEvents(_ demoEvents: [UsageEvent], range: StatsTimeRange = .week7d, referenceDate: Date = Date()) {
         referenceDateOverride = referenceDate
-        events = demoEvents
+        proxyEvents = demoEvents
+        nativeEvents = []
         selectedRange = range
-        recomputeSnapshot()
+        rebuildMergedAndCompute()
     }
 
     func reload() {
         guard autoLoadEnabled else { return }
-        events = store.load().events
-        recomputeSnapshot()
+        proxyEvents = store.load().events
+        rebuildMergedAndCompute()
+        refreshNativeStats(force: true)
     }
 
     func toggleProviderFilter(_ provider: String) {
@@ -97,6 +154,30 @@ final class StatsEngine: ObservableObject {
         } else {
             selectedProvider = provider
         }
+    }
+
+    private func rebuildMergedAndCompute() {
+        proxyEventsCount = proxyEvents.count
+        nativeEventsCount = nativeEvents.count
+
+        if nativeEvents.isEmpty {
+            events = proxyEvents
+        } else if proxyEvents.isEmpty {
+            events = nativeEvents
+        } else {
+            var seen = Set<UUID>()
+            var combined: [UsageEvent] = []
+            combined.reserveCapacity(proxyEvents.count + nativeEvents.count)
+            for e in proxyEvents where seen.insert(e.id).inserted {
+                combined.append(e)
+            }
+            for e in nativeEvents where seen.insert(e.id).inserted {
+                combined.append(e)
+            }
+            combined.sort { $0.timestamp < $1.timestamp }
+            events = combined
+        }
+        recomputeSnapshot()
     }
 
     func recomputeSnapshot() {
@@ -113,17 +194,18 @@ final class StatsEngine: ObservableObject {
         snapshot = computed
     }
 
+    /// Clears saved Local Proxy usage records (`usage_stats.json`). Never modifies `agy` CLI or IDE databases.
     func clearAll() {
         saveTask?.cancel()
         saveTask = nil
         hasPendingSave = false
-        events.removeAll()
-        recomputeSnapshot()
+        proxyEvents.removeAll()
+        rebuildMergedAndCompute()
         if autoLoadEnabled {
             do {
                 try store.clear()
-                flashBanner("Cleared usage statistics")
-                logSink(.info, "Cleared saved proxy usage statistics")
+                flashBanner("Cleared saved proxy statistics")
+                logSink(.info, "Cleared saved proxy usage statistics (agy CLI / IDE history preserved)")
             } catch {
                 flashBanner("Failed to clear stats: \(error.localizedDescription)", isError: true)
                 logSink(.error, "Failed to clear usage_stats.json: \(error.localizedDescription)")
@@ -166,21 +248,21 @@ final class StatsEngine: ObservableObject {
         saveTask?.cancel()
         saveTask = nil
         hasPendingSave = false
-        let db = UsageStatsDatabase(version: 1, events: events)
+        let db = UsageStatsDatabase(version: 1, events: proxyEvents)
         _ = try? store.save(db)
     }
 
     private func scheduleSave() {
         hasPendingSave = true
         saveTask?.cancel()
-        let snapshotEvents = events
+        let snapshotProxy = proxyEvents
         let storeRef = store
         saveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
             let result: Error? = await Task.detached(priority: .utility) {
                 do {
-                    _ = try storeRef.save(UsageStatsDatabase(version: 1, events: snapshotEvents))
+                    _ = try storeRef.save(UsageStatsDatabase(version: 1, events: snapshotProxy))
                     return nil
                 } catch {
                     return error

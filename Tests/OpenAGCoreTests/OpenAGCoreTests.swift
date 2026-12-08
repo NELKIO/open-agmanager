@@ -1,6 +1,7 @@
 import Testing
 import Foundation
 import Darwin
+import SQLite3
 @testable import OpenAGCore
 
 @Suite("OpenAGCore Regression & Proxy Tests")
@@ -1177,6 +1178,130 @@ struct OpenAGCoreTests {
         // 5. Enable All restores both accounts
         db = try store.enableAllAccounts()
         #expect(AccountRotation.rankedHealthyAccounts(db.accounts).map(\.id) == ["a1", "a2"])
+    }
+
+    @Test("AntigravityCLIStatsReader parses SQLite gen_metadata & step timestamps with exact tokens, cache, thinking, TTFT, and error status")
+    func antigravityCLIStatsReaderParsesSQLiteProtobuf() throws {
+        func encodeVarint(_ v: UInt64) -> Data {
+            var n = v
+            var out = Data()
+            while true {
+                var byte = UInt8(n & 0x7F)
+                n >>= 7
+                if n != 0 { byte |= 0x80 }
+                out.append(byte)
+                if n == 0 { break }
+            }
+            return out
+        }
+        func pbVarint(_ field: Int, _ val: UInt64) -> Data {
+            encodeVarint(UInt64((field << 3) | 0)) + encodeVarint(val)
+        }
+        func pbBytes(_ field: Int, _ bytes: Data) -> Data {
+            encodeVarint(UInt64((field << 3) | 2)) + encodeVarint(UInt64(bytes.count)) + bytes
+        }
+        func pbString(_ field: Int, _ s: String) -> Data {
+            pbBytes(field, Data(s.utf8))
+        }
+        func pbDuration(sec: UInt64, nanos: UInt64) -> Data {
+            pbVarint(1, sec) + pbVarint(2, nanos)
+        }
+        func pbMapEntry(_ k: String, _ v: String) -> Data {
+            pbString(1, k) + pbString(2, v)
+        }
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-cli-stats-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let dbURL = tmp.appendingPathComponent("conv-1.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        let ddl = """
+        CREATE TABLE steps (idx INTEGER PRIMARY KEY, metadata BLOB);
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB, size INTEGER DEFAULT 0);
+        """
+        #expect(sqlite3_exec(db, ddl, nil, nil, nil) == SQLITE_OK)
+
+        let fixedTs: UInt64 = 1_796_747_150
+        let stepMeta1 = pbBytes(7, pbVarint(1, fixedTs)) + pbString(35, "resp_neon_1")
+        let stepMeta2 = pbBytes(7, pbVarint(1, fixedTs + 15)) + pbString(35, "resp_cancel_2")
+
+        func insertBlob(_ sql: String, idx: Int, blob: Data) {
+            var stmt: OpaquePointer?
+            #expect(sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(idx))
+            _ = blob.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, 2, raw.baseAddress, Int32(blob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+        }
+
+        insertBlob("INSERT INTO steps(idx, metadata) VALUES (?, ?)", idx: 1, blob: stepMeta1)
+        insertBlob("INSERT INTO steps(idx, metadata) VALUES (?, ?)", idx: 3, blob: stepMeta2)
+
+        // Row 0: Gemini 4 Neon (XHigh) — fresh 5416 + cacheRead 10063 = 15479 input, output 197 (106 thinking + 91 visible), TTFT 4577ms, stream 2540ms
+        let usage0 = pbVarint(1, 1535) + pbVarint(2, 5416) + pbVarint(3, 197) + pbVarint(5, 10063) + pbString(7, "resp_neon_1") + pbVarint(9, 106) + pbVarint(10, 91)
+        let f1_0 = pbBytes(4, usage0)
+            + pbBytes(11, pbDuration(sec: 4, nanos: 577_000_000))
+            + pbBytes(12, pbDuration(sec: 2, nanos: 540_000_000))
+            + pbString(19, "gemini-4-neon")
+            + pbBytes(20, pbMapEntry("trajectory_source", "CORTEX_TRAJECTORY_SOURCE_CLI"))
+            + pbString(21, "Gemini 4 Neon (XHigh)")
+        let gen0 = pbBytes(1, f1_0) + pbBytes(2, encodeVarint(1))
+        insertBlob("INSERT INTO gen_metadata(idx, data) VALUES (?, ?)", idx: 0, blob: gen0)
+
+        // Row 1: Cancelled turn while thinking
+        let usage1 = pbVarint(2, 2000) + pbVarint(3, 400) + pbVarint(5, 15000) + pbString(7, "resp_cancel_2") + pbVarint(9, 400)
+        let f1_1 = pbBytes(4, usage1)
+            + pbBytes(11, pbDuration(sec: 3, nanos: 100_000_000))
+            + pbBytes(12, pbDuration(sec: 1, nanos: 200_000_000))
+            + pbString(19, "gemini-4-hydrogen-tiered-high")
+            + pbString(21, "Gemini 4 Hydrogen (High)")
+        let gen1 = pbBytes(1, f1_1) + pbBytes(2, encodeVarint(3)) + pbString(5, "context canceled")
+        insertBlob("INSERT INTO gen_metadata(idx, data) VALUES (?, ?)", idx: 1, blob: gen1)
+
+        let reader = AntigravityCLIStatsReader(sources: [
+            .init(url: tmp, providerLabel: "agy CLI", endpointTag: "agy-cli")
+        ])
+        let now = Date(timeIntervalSince1970: TimeInterval(fixedTs + 100))
+        let events = reader.loadEvents(now: now)
+        #expect(events.count == 2)
+
+        let first = events[0]
+        #expect(first.provider == "agy CLI")
+        #expect(first.endpoint == "agy-cli")
+        #expect(first.baseModel == "gemini-4-neon")
+        #expect(first.effort == "xhigh")
+        #expect(first.timestamp == Int64(fixedTs))
+        #expect(first.inputTokens == 15_479)
+        #expect(first.uncachedInputTokens == 5_416)
+        #expect(first.cacheReadTokens == 10_063)
+        #expect(first.outputTokens == 197)
+        #expect(first.reasoningTokens == 106)
+        #expect(first.visibleOutputTokens == 91)
+        #expect(first.ttftMs == 4_577)
+        #expect(first.durationMs == 7_117)
+        #expect(first.statusCode == 200)
+
+        let second = events[1]
+        #expect(second.baseModel == "gemini-4-hydrogen")
+        #expect(second.effort == "high")
+        #expect(second.statusCode == 499)
+        #expect(second.isCancelled == true)
+        #expect(second.timestamp == Int64(fixedTs + 15))
+        #expect(second.reasoningTokens == 400)
+
+        // Second cached load must return identical deterministic IDs
+        let cachedAgain = reader.loadEvents(now: now)
+        #expect(cachedAgain == events)
+
+        // Analytics integrates agy-cli endpoint counts cleanly
+        let snap = UsageAnalytics.compute(events: events, range: .day24h, now: now)
+        #expect(snap.summary.agyCLIRequests == 2)
+        #expect(snap.summary.totalReasoningTokens == 506)
     }
 
     // MARK: - Socket Test Helpers
