@@ -433,6 +433,45 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         if quota?.needsVerification == true { return false }
         return true
     }
+
+    /// Returns `true` if this account is eligible to serve `modelHint` (e.g. excludes Trial/Free accounts
+    /// that lack `gemini-4-neon`, `gemini-4-carbon`, or `claude-*` in their quota catalog).
+    public func supportsModel(_ modelHint: String?) -> Bool {
+        guard let raw = modelHint?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return true
+        }
+        let base = Self.normalizeModelFamily(raw)
+
+        // 1. Trust the account's fetched available models list when populated (disabled models are already stripped).
+        if let models = quota?.models, !models.isEmpty {
+            let supported = Set(models.map { Self.normalizeModelFamily($0.name) })
+            return supported.contains(base)
+        }
+
+        // 2. Fallback when quota.models is not yet populated: Trial and Free accounts do not have paid-only models.
+        let requiresPaidNonTrial = base.contains("claude") || base.contains("opus") || base.contains("sonnet")
+            || base.contains("neon") || base.contains("carbon")
+        if requiresPaidNonTrial && (isTrialSubscription || normalizedTier == "FREE") {
+            return false
+        }
+        return true
+    }
+
+    private static func normalizeModelFamily(_ raw: String) -> String {
+        var s = raw.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if s.hasPrefix("ag/") {
+            s = String(s.dropFirst(3))
+        } else if s.hasPrefix("antigravity/") {
+            s = String(s.dropFirst("antigravity/".count))
+        }
+        for suffix in ["-xhigh", "-high", "-medium", "-low", "-disabled"] {
+            if s.hasSuffix(suffix) && s.count > suffix.count {
+                s = String(s.dropLast(suffix.count))
+                break
+            }
+        }
+        return s
+    }
 }
 
 // MARK: - Smart Account Rotation
@@ -486,7 +525,7 @@ public enum AccountRotation {
 
     public static func rankedHealthyAccounts(_ accounts: [ManagedAccount], modelHint: String? = nil) -> [ManagedAccount] {
         accounts
-            .filter(\.isHealthyForUse)
+            .filter { $0.isHealthyForUse && $0.supportsModel(modelHint) }
             .sorted { a, b in
                 let sa = score(a, modelHint: modelHint)
                 let sb = score(b, modelHint: modelHint)

@@ -1140,7 +1140,10 @@ public final class LocalProxyServer: @unchecked Sendable {
     ) async {
         let ranked = AccountRotation.rankedHealthyAccounts(accounts, modelHint: resolvedModel)
         guard !ranked.isEmpty else {
-            let msg = "No healthy Antigravity accounts available"
+            let hasAnyHealthy = accounts.contains(where: \.isHealthyForUse)
+            let msg = hasAnyHealthy
+                ? "No Antigravity accounts with access to \(requestedModel) (Trial/Free accounts do not support this model)"
+                : "No healthy Antigravity accounts available"
             await writeErrorJSON(to: client, status: 503, message: msg, isAnthropic: isAnthropic)
             emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: "Antigravity Pool", status: 503, startTime: startTime, error: msg)
             return
@@ -1148,184 +1151,214 @@ public final class LocalProxyServer: @unchecked Sendable {
 
         var lastStatus = 502
         var lastErrorMsg = "All Antigravity accounts failed"
+        var hasRecordedError = false
 
-        for candidate in ranked {
-            if client.isClosed { return }
-            var account = candidate
-            do {
-                if account.token.isExpiredOrExpiringSoon {
-                    account = try await refreshGoogleAccountToken(account, force: false)
-                }
-            } catch {
-                lastStatus = 401
-                lastErrorMsg = "Token refresh failed for \(account.email): \(error.localizedDescription)"
-                continue
+        func errorPriority(_ code: Int) -> Int {
+            switch code {
+            case 429: return 4
+            case 500..<600: return 3
+            case 401, 403: return 2
+            case 404: return 1
+            default: return 0
             }
+        }
 
-            let envelope = isAnthropic
-                ? ProxyTranslators.anthropicToAntigravity(body: bodyObj, resolvedModel: resolvedModel, projectId: account.quota?.projectId)
-                : ProxyTranslators.openAIToAntigravity(body: bodyObj, resolvedModel: resolvedModel, projectId: account.quota?.projectId)
-
-            guard let payloadData = try? JSONSerialization.data(withJSONObject: envelope) else {
-                await writeErrorJSON(to: client, status: 500, message: "Failed to encode upstream payload", isAnthropic: isAnthropic)
-                return
+        func recordFailoverError(_ code: Int, _ msg: String) {
+            if !hasRecordedError || errorPriority(code) >= errorPriority(lastStatus) {
+                hasRecordedError = true
+                lastStatus = code
+                lastErrorMsg = msg
             }
+        }
 
-            let endpoints = isStream ? Self.antigravityStreamEndpoints : Self.antigravityGenerateEndpoints
-            var shouldTryNextAccount = false
-            var retried401 = false
-            var endpointIdx = 0
-
-            while endpointIdx < endpoints.count {
-                let endpoint = endpoints[endpointIdx]
+        // Up to 2 passes: pass 0 tries all eligible accounts; pass 1 retries accounts that hit burst 429 after a brief backoff.
+        var passCandidates = ranked
+        for pass in 0..<2 {
+            var rateLimitedInPass: [ManagedAccount] = []
+            for candidate in passCandidates {
                 if client.isClosed { return }
-                var urlReq = URLRequest(url: endpoint)
-                urlReq.httpMethod = "POST"
-                urlReq.setValue("Bearer \(account.token.accessToken)", forHTTPHeaderField: "Authorization")
-                urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
-                urlReq.setValue(GoogleAPIClient.cliUserAgent, forHTTPHeaderField: "User-Agent")
-                urlReq.httpBody = payloadData
-
-                var sseHeadersSent = false
+                var account = candidate
                 do {
-                    if isStream {
-                        let (status, stream) = try await Self.openUpstreamStream(for: urlReq)
-                        if status == 401 {
-                            let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
-                            lastStatus = 401
-                            lastErrorMsg = String(data: errBytes, encoding: .utf8) ?? "HTTP 401"
-                            if !retried401 && !account.token.refreshToken.isEmpty {
-                                retried401 = true
-                                if let refreshed = try? await refreshGoogleAccountToken(account, force: true) {
-                                    account = refreshed
-                                    continue
-                                }
-                            }
-                            shouldTryNextAccount = true
-                            break
-                        }
-                        if status == 429 || status == 403 {
-                            let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
-                            lastStatus = status
-                            lastErrorMsg = String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)"
-                            shouldTryNextAccount = true
-                            break
-                        }
-                        if status >= 500 {
-                            let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
-                            lastStatus = status
-                            lastErrorMsg = String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)"
-                            endpointIdx += 1
-                            shouldTryNextAccount = true
-                            continue
-                        }
-                        guard (200..<300).contains(status) else {
-                            let errBytes = await Self.collectErrorBody(from: stream)
-                            let errStr = String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)"
-                            await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
-                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: status, startTime: startTime, error: String(errStr.prefix(120)))
-                            return
-                        }
-
-                        guard await writeSSEHeaders(to: client) else { return }
-                        sseHeadersSent = true
-                        let anthropicConv = isAnthropic ? ProxyTranslators.AnthropicSSEConverter(requestedModel: requestedModel) : nil
-                        let openAIConv = isAnthropic ? nil : ProxyTranslators.OpenAISSEConverter(requestedModel: requestedModel)
-                        var usage = UsageTracker()
-
-                        let completed = try await Self.streamSSEPayloads(from: stream, client: client) { chunkData in
-                            usage.absorbJSON(chunkData, detectFirstToken: true)
-                            let outEvents = isAnthropic
-                                ? (anthropicConv?.processAntigravityChunk(chunkData) ?? [])
-                                : (openAIConv?.processAntigravityChunk(chunkData) ?? [])
-                            for ev in outEvents {
-                                if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
-                                    return false
-                                }
-                            }
-                            return true
-                        }
-                        if completed {
-                            let finalEvents = isAnthropic
-                                ? (anthropicConv?.finish() ?? [])
-                                : (openAIConv?.finish() ?? [])
-                            for ev in finalEvents {
-                                if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
-                            }
-                            await finishChunkedStream(to: client)
-                        }
-                        emitLog(
-                            method: "POST",
-                            path: path,
-                            reqModel: requestedModel,
-                            resModel: resolvedModel,
-                            route: account.email,
-                            status: completed ? 200 : 499,
-                            startTime: startTime,
-                            usage: usage,
-                            isStream: true,
-                            error: completed ? nil : "Client disconnected"
-                        )
-                        return
-                    } else {
-                        let (data, resp) = try await Self.upstreamSession.data(for: urlReq)
-                        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-                        if status == 401 {
-                            lastStatus = 401
-                            lastErrorMsg = String(data: data, encoding: .utf8) ?? "HTTP 401"
-                            if !retried401 && !account.token.refreshToken.isEmpty {
-                                retried401 = true
-                                if let refreshed = try? await refreshGoogleAccountToken(account, force: true) {
-                                    account = refreshed
-                                    continue
-                                }
-                            }
-                            shouldTryNextAccount = true
-                            break
-                        }
-                        if status == 429 || status == 403 {
-                            lastStatus = status
-                            lastErrorMsg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
-                            shouldTryNextAccount = true
-                            break
-                        }
-                        if status >= 500 || status == 0 {
-                            lastStatus = status == 0 ? 502 : status
-                            lastErrorMsg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
-                            endpointIdx += 1
-                            shouldTryNextAccount = true
-                            continue
-                        }
-                        guard (200..<300).contains(status) else {
-                            let errStr = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
-                            await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
-                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: status, startTime: startTime, error: String(errStr.prefix(120)))
-                            return
-                        }
-
-                        var usage = UsageTracker()
-                        usage.absorbJSON(data)
-                        let translated = isAnthropic
-                            ? ProxyTranslators.antigravityToAnthropicResponse(data, requestedModel: requestedModel)
-                            : ProxyTranslators.antigravityToOpenAIResponse(data, requestedModel: requestedModel)
-                        await writeJSONResponse(to: client, status: 200, body: translated)
-                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 200, startTime: startTime, usage: usage, isStream: false)
-                        return
+                    if account.token.isExpiredOrExpiringSoon {
+                        account = try await refreshGoogleAccountToken(account, force: false)
                     }
                 } catch {
-                    if sseHeadersSent {
-                        await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic)
-                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 502, startTime: startTime, error: error.localizedDescription)
-                        return
-                    }
-                    lastStatus = 502
-                    lastErrorMsg = error.localizedDescription
-                    endpointIdx += 1
-                    shouldTryNextAccount = true
+                    recordFailoverError(401, "Token refresh failed for \(account.email): \(error.localizedDescription)")
                     continue
                 }
+
+                let envelope = isAnthropic
+                    ? ProxyTranslators.anthropicToAntigravity(body: bodyObj, resolvedModel: resolvedModel, projectId: account.quota?.projectId)
+                    : ProxyTranslators.openAIToAntigravity(body: bodyObj, resolvedModel: resolvedModel, projectId: account.quota?.projectId)
+
+                guard let payloadData = try? JSONSerialization.data(withJSONObject: envelope) else {
+                    await writeErrorJSON(to: client, status: 500, message: "Failed to encode upstream payload", isAnthropic: isAnthropic)
+                    return
+                }
+
+                let endpoints = isStream ? Self.antigravityStreamEndpoints : Self.antigravityGenerateEndpoints
+                var shouldTryNextAccount = false
+                var retried401 = false
+                var endpointIdx = 0
+
+                while endpointIdx < endpoints.count {
+                    let endpoint = endpoints[endpointIdx]
+                    if client.isClosed { return }
+                    var urlReq = URLRequest(url: endpoint)
+                    urlReq.httpMethod = "POST"
+                    urlReq.setValue("Bearer \(account.token.accessToken)", forHTTPHeaderField: "Authorization")
+                    urlReq.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                    urlReq.setValue(GoogleAPIClient.cliUserAgent, forHTTPHeaderField: "User-Agent")
+                    urlReq.httpBody = payloadData
+
+                    var sseHeadersSent = false
+                    do {
+                        if isStream {
+                            let (status, stream) = try await Self.openUpstreamStream(for: urlReq)
+                            if status == 401 {
+                                let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
+                                recordFailoverError(401, String(data: errBytes, encoding: .utf8) ?? "HTTP 401")
+                                if !retried401 && !account.token.refreshToken.isEmpty {
+                                    retried401 = true
+                                    if let refreshed = try? await refreshGoogleAccountToken(account, force: true) {
+                                        account = refreshed
+                                        continue
+                                    }
+                                }
+                                shouldTryNextAccount = true
+                                break
+                            }
+                            if status == 429 || status == 403 || status == 404 {
+                                let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
+                                recordFailoverError(status, String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)")
+                                if status == 429 {
+                                    rateLimitedInPass.append(account)
+                                }
+                                shouldTryNextAccount = true
+                                break
+                            }
+                            if status >= 500 {
+                                let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
+                                recordFailoverError(status, String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)")
+                                endpointIdx += 1
+                                shouldTryNextAccount = true
+                                continue
+                            }
+                            guard (200..<300).contains(status) else {
+                                let errBytes = await Self.collectErrorBody(from: stream)
+                                let errStr = String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)"
+                                await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
+                                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: status, startTime: startTime, error: String(errStr.prefix(120)))
+                                return
+                            }
+
+                            guard await writeSSEHeaders(to: client) else { return }
+                            sseHeadersSent = true
+                            let anthropicConv = isAnthropic ? ProxyTranslators.AnthropicSSEConverter(requestedModel: requestedModel) : nil
+                            let openAIConv = isAnthropic ? nil : ProxyTranslators.OpenAISSEConverter(requestedModel: requestedModel)
+                            var usage = UsageTracker()
+
+                            let completed = try await Self.streamSSEPayloads(from: stream, client: client) { chunkData in
+                                usage.absorbJSON(chunkData, detectFirstToken: true)
+                                let outEvents = isAnthropic
+                                    ? (anthropicConv?.processAntigravityChunk(chunkData) ?? [])
+                                    : (openAIConv?.processAntigravityChunk(chunkData) ?? [])
+                                for ev in outEvents {
+                                    if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
+                                        return false
+                                    }
+                                }
+                                return true
+                            }
+                            if completed {
+                                let finalEvents = isAnthropic
+                                    ? (anthropicConv?.finish() ?? [])
+                                    : (openAIConv?.finish() ?? [])
+                                for ev in finalEvents {
+                                    if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
+                                }
+                                await finishChunkedStream(to: client)
+                            }
+                            emitLog(
+                                method: "POST",
+                                path: path,
+                                reqModel: requestedModel,
+                                resModel: resolvedModel,
+                                route: account.email,
+                                status: completed ? 200 : 499,
+                                startTime: startTime,
+                                usage: usage,
+                                isStream: true,
+                                error: completed ? nil : "Client disconnected"
+                            )
+                            return
+                        } else {
+                            let (data, resp) = try await Self.upstreamSession.data(for: urlReq)
+                            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                            if status == 401 {
+                                recordFailoverError(401, String(data: data, encoding: .utf8) ?? "HTTP 401")
+                                if !retried401 && !account.token.refreshToken.isEmpty {
+                                    retried401 = true
+                                    if let refreshed = try? await refreshGoogleAccountToken(account, force: true) {
+                                        account = refreshed
+                                        continue
+                                    }
+                                }
+                                shouldTryNextAccount = true
+                                break
+                            }
+                            if status == 429 || status == 403 || status == 404 {
+                                recordFailoverError(status, String(data: data, encoding: .utf8) ?? "HTTP \(status)")
+                                if status == 429 {
+                                    rateLimitedInPass.append(account)
+                                }
+                                shouldTryNextAccount = true
+                                break
+                            }
+                            if status >= 500 || status == 0 {
+                                recordFailoverError(status == 0 ? 502 : status, String(data: data, encoding: .utf8) ?? "HTTP \(status)")
+                                endpointIdx += 1
+                                shouldTryNextAccount = true
+                                continue
+                            }
+                            guard (200..<300).contains(status) else {
+                                let errStr = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+                                await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
+                                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: status, startTime: startTime, error: String(errStr.prefix(120)))
+                                return
+                            }
+
+                            var usage = UsageTracker()
+                            usage.absorbJSON(data)
+                            let translated = isAnthropic
+                                ? ProxyTranslators.antigravityToAnthropicResponse(data, requestedModel: requestedModel)
+                                : ProxyTranslators.antigravityToOpenAIResponse(data, requestedModel: requestedModel)
+                            await writeJSONResponse(to: client, status: 200, body: translated)
+                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 200, startTime: startTime, usage: usage, isStream: false)
+                            return
+                        }
+                    } catch {
+                        if sseHeadersSent {
+                            await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic)
+                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 502, startTime: startTime, error: error.localizedDescription)
+                            return
+                        }
+                        recordFailoverError(502, error.localizedDescription)
+                        endpointIdx += 1
+                        shouldTryNextAccount = true
+                        continue
+                    }
+                }
+                if !shouldTryNextAccount { break }
             }
-            if !shouldTryNextAccount { break }
+
+            // If every eligible account hit burst 429 on pass 0, wait briefly and retry once before surfacing 429.
+            if pass == 0, !rateLimitedInPass.isEmpty, !client.isClosed, (CFAbsoluteTimeGetCurrent() - startTime) < 12.0 {
+                try? await Task.sleep(nanoseconds: 1_200_000_000)
+                passCandidates = rateLimitedInPass
+            } else {
+                break
+            }
         }
 
         await writeErrorJSON(to: client, status: lastStatus, message: String(lastErrorMsg.prefix(400)), isAnthropic: isAnthropic)

@@ -1040,6 +1040,78 @@ struct OpenAGCoreTests {
         #expect(abs((filteredSnap.summary.avgTokensPerSec ?? 0) - 100.0) < 0.01)
     }
 
+    @Test("AccountRotation strictly excludes Trial/Free accounts lacking gemini-4-neon, carbon, or claude while keeping them for hydrogen/flash")
+    func accountRotationStrictModelEligibility() async throws {
+        let pro = ManagedAccount(
+            id: "pro-1",
+            email: "pro@example.com",
+            token: OAuthTokenData(accessToken: "a", refreshToken: "rt-pro"),
+            quota: AccountQuota(
+                models: [
+                    ModelQuota(name: "gemini-4-neon", percentage: 90, resetTime: ""),
+                    ModelQuota(name: "gemini-4-carbon", percentage: 90, resetTime: ""),
+                    ModelQuota(name: "gemini-4-hydrogen", percentage: 90, resetTime: ""),
+                    ModelQuota(name: "claude-opus-5-5", percentage: 100, resetTime: ""),
+                    ModelQuota(name: "gemini-3-flash", percentage: 90, resetTime: "")
+                ],
+                quotaGroups: [
+                    QuotaGroup(displayName: "Gemini Models", buckets: [QuotaBucket(bucketId: "5h", window: "5h", remainingFraction: 0.9, resetTime: "")]),
+                    QuotaGroup(displayName: "Claude and GPT models", buckets: [QuotaBucket(bucketId: "5h", window: "5h", remainingFraction: 1.0, resetTime: "")])
+                ],
+                subscriptionTier: "g1-pro-tier",
+                isTrial: false
+            )
+        )
+        let trial = ManagedAccount(
+            id: "trial-1",
+            email: "trial@example.com",
+            token: OAuthTokenData(accessToken: "b", refreshToken: "rt-trial"),
+            quota: AccountQuota(
+                models: [
+                    ModelQuota(name: "gemini-4-hydrogen", percentage: 100, resetTime: ""),
+                    ModelQuota(name: "gemini-3-flash", percentage: 100, resetTime: "")
+                ],
+                quotaGroups: [
+                    QuotaGroup(displayName: "Gemini Models", buckets: [QuotaBucket(bucketId: "5h", window: "5h", remainingFraction: 1.0, resetTime: "")])
+                ],
+                subscriptionTier: "g1-pro-tier",
+                isTrial: true
+            )
+        )
+        let trialNoModels = ManagedAccount(
+            id: "trial-2",
+            email: "trial2@example.com",
+            token: OAuthTokenData(accessToken: "c", refreshToken: "rt-trial2"),
+            quota: AccountQuota(models: [], quotaGroups: [], subscriptionTier: "g1-pro-tier", isTrial: true)
+        )
+
+        let pool = [trial, trialNoModels, pro]
+        #expect(AccountRotation.rankedHealthyAccounts(pool, modelHint: "gemini-4-neon-xhigh").map(\.id) == ["pro-1"])
+        #expect(AccountRotation.rankedHealthyAccounts(pool, modelHint: "gemini-4-carbon-high").map(\.id) == ["pro-1"])
+        #expect(AccountRotation.rankedHealthyAccounts(pool, modelHint: "claude-opus-5-5-high").map(\.id) == ["pro-1"])
+        #expect(AccountRotation.rankedHealthyAccounts(pool, modelHint: "ag/claude-opus-5-5").map(\.id) == ["pro-1"])
+
+        // Hydrogen and Flash remain eligible on Trial accounts too (with Pro ranked first)
+        let hydro = AccountRotation.rankedHealthyAccounts(pool, modelHint: "gemini-4-hydrogen-high").map(\.id)
+        #expect(hydro.first == "pro-1")
+        #expect(hydro.contains("trial-1"))
+        #expect(hydro.contains("trial-2"))
+
+        // Proxy with ONLY Trial accounts must return 503 (never fall through to 404 from a trial account)
+        let cfg = ProxyConfig(port: 0, requireAuth: false, antigravityEnabled: true, codexEnabled: false)
+        let server = LocalProxyServer(config: cfg, accounts: [trial, trialNoModels])
+        try server.start(port: 0)
+        defer { server.stop() }
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(server.activePort)/v1/messages")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data("{\"model\":\"gemini-4-neon\",\"max_tokens\":16,\"messages\":[{\"role\":\"user\",\"content\":\"hi\"}]}".utf8)
+        let (data, resp) = try await URLSession.shared.data(for: req)
+        #expect((resp as? HTTPURLResponse)?.statusCode == 503)
+        let txt = String(data: data, encoding: .utf8) ?? ""
+        #expect(txt.contains("gemini-4-neon"))
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {
