@@ -488,6 +488,7 @@ public struct UsageCategoryStat: Identifiable, Equatable, Sendable {
     public let requests: Int
     public let successCount: Int
     public let errorCount: Int
+    public let cancelledCount: Int
     public let inputTokens: Int
     public let outputTokens: Int
     public let cacheReadTokens: Int
@@ -499,9 +500,56 @@ public struct UsageCategoryStat: Identifiable, Equatable, Sendable {
     public let tokenShare: Double
     public let requestShare: Double
 
+    public init(
+        id: String,
+        name: String,
+        subtitle: String?,
+        requests: Int,
+        successCount: Int,
+        errorCount: Int,
+        cancelledCount: Int = 0,
+        inputTokens: Int,
+        outputTokens: Int,
+        cacheReadTokens: Int,
+        cacheWriteTokens: Int,
+        reasoningTokens: Int,
+        avgTTFTMs: Int?,
+        avgDurationMs: Int?,
+        avgTokensPerSec: Double?,
+        tokenShare: Double,
+        requestShare: Double
+    ) {
+        self.id = id
+        self.name = name
+        self.subtitle = subtitle
+        self.requests = requests
+        self.successCount = successCount
+        self.errorCount = errorCount
+        self.cancelledCount = cancelledCount
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
+        self.avgTTFTMs = avgTTFTMs
+        self.avgDurationMs = avgDurationMs
+        self.avgTokensPerSec = avgTokensPerSec
+        self.tokenShare = tokenShare
+        self.requestShare = requestShare
+    }
+
     public var totalTokens: Int { inputTokens + outputTokens }
+    public var completedRequests: Int { max(0, requests - cancelledCount) }
+    public var successRate: Double {
+        completedRequests > 0
+            ? min(1.0, max(0.0, Double(successCount) / Double(completedRequests)))
+            : 0.0
+    }
     public var cacheHitRate: Double {
         inputTokens > 0 ? min(1.0, max(0.0, Double(cacheReadTokens) / Double(inputTokens))) : 0
+    }
+    public var thinkingShare: Double {
+        outputTokens > 0 ? min(1.0, max(0.0, Double(reasoningTokens) / Double(outputTokens))) : 0
     }
 }
 
@@ -534,6 +582,8 @@ public struct StatsSnapshot: Equatable, Sendable {
     public let efforts: [UsageEffortStat]
     public let accounts: [UsageCategoryStat]
     public let hourlyProfile: [HourlyActivityPoint]
+    public let recentEvents: [UsageEvent]
+    public let recentErrors: [UsageEvent]
 
     public static func empty(range: StatsTimeRange = .week7d, providerFilter: String? = nil, now: Date = Date()) -> StatsSnapshot {
         StatsSnapshot(
@@ -548,7 +598,9 @@ public struct StatsSnapshot: Equatable, Sendable {
             models: [],
             efforts: [],
             accounts: [],
-            hourlyProfile: (0..<24).map { HourlyActivityPoint(id: $0, hour: $0, requests: 0, totalTokens: 0) }
+            hourlyProfile: (0..<24).map { HourlyActivityPoint(id: $0, hour: $0, requests: 0, totalTokens: 0) },
+            recentEvents: [],
+            recentErrors: []
         )
     }
 }
@@ -585,7 +637,9 @@ public enum UsageAnalytics {
                 models: [],
                 efforts: [],
                 accounts: [],
-                hourlyProfile: (0..<24).map { HourlyActivityPoint(id: $0, hour: $0, requests: 0, totalTokens: 0) }
+                hourlyProfile: (0..<24).map { HourlyActivityPoint(id: $0, hour: $0, requests: 0, totalTokens: 0) },
+                recentEvents: [],
+                recentErrors: []
             )
         }
 
@@ -748,6 +802,13 @@ public enum UsageAnalytics {
             statusBreakdown: statusList
         )
 
+        let newestFirst = filtered.sorted { a, b in
+            if a.timestamp != b.timestamp { return a.timestamp > b.timestamp }
+            return a.id.uuidString > b.id.uuidString
+        }
+        let recentEvents = Array(newestFirst.prefix(25))
+        let recentErrors = Array(newestFirst.lazy.filter(\.isError).prefix(25))
+
         return StatsSnapshot(
             range: range,
             providerFilter: activeFilter,
@@ -760,7 +821,9 @@ public enum UsageAnalytics {
             models: models,
             efforts: efforts,
             accounts: accounts,
-            hourlyProfile: hourly
+            hourlyProfile: hourly,
+            recentEvents: recentEvents,
+            recentErrors: recentErrors
         )
     }
 
@@ -935,6 +998,7 @@ public enum UsageAnalytics {
             var requests = 0
             var successCount = 0
             var errorCount = 0
+            var cancelledCount = 0
             var inputTokens = 0
             var outputTokens = 0
             var cacheReadTokens = 0
@@ -954,6 +1018,7 @@ public enum UsageAnalytics {
             var a = map[key] ?? Acc(id: key, name: nameFn(e), subtitle: subtitleFn(e))
             a.requests += 1
             if e.isSuccess { a.successCount += 1 }
+            else if e.isCancelled { a.cancelledCount += 1 }
             else if e.isError { a.errorCount += 1 }
             a.inputTokens += e.inputTokens
             a.outputTokens += e.outputTokens
@@ -990,6 +1055,7 @@ public enum UsageAnalytics {
                     requests: a.requests,
                     successCount: a.successCount,
                     errorCount: a.errorCount,
+                    cancelledCount: a.cancelledCount,
                     inputTokens: a.inputTokens,
                     outputTokens: a.outputTokens,
                     cacheReadTokens: a.cacheReadTokens,
@@ -1139,6 +1205,19 @@ public enum UsageAnalytics {
             return "\(Int(tps.rounded())) t/s"
         }
         return String(format: "%.1f t/s", tps)
+    }
+
+    public static func formatRelativeTime(timestamp: Int64, now: Date = Date()) -> String {
+        let diff = Int64(now.timeIntervalSince1970) - timestamp
+        if diff < 10 { return "just now" }
+        if diff < 60 { return "\(diff)s ago" }
+        if diff < 3600 { return "\(diff / 60)m ago" }
+        if diff < 86_400 { return "\(diff / 3600)h ago" }
+        if diff < 7 * 86_400 { return "\(diff / 86_400)d ago" }
+        let fmt = DateFormatter()
+        fmt.locale = Locale(identifier: "en_US_POSIX")
+        fmt.dateFormat = "MMM d"
+        return fmt.string(from: Date(timeIntervalSince1970: TimeInterval(timestamp)))
     }
 
     public static func markdownSummary(for snapshot: StatsSnapshot) -> String {

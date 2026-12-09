@@ -58,6 +58,7 @@ struct ContentView: View {
                 case .stats:
                     StatsTabView(
                         engine: stats,
+                        managedAccounts: accounts.accounts,
                         isProxyRunning: proxy.isRunning,
                         onOpenProxy: { selectedTab = .proxy }
                     )

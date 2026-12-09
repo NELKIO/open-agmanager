@@ -13,6 +13,15 @@ private enum HeroChartMetric: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum DetailBreakdownTab: String, CaseIterable, Identifiable {
+    case sources = "Sources"
+    case models = "Models"
+    case accounts = "Accounts"
+    case recent = "Recent"
+
+    var id: String { rawValue }
+}
+
 private struct TokenSegment: Identifiable {
     let id: String
     let label: String
@@ -22,10 +31,15 @@ private struct TokenSegment: Identifiable {
 
 struct StatsTabView: View {
     @ObservedObject var engine: StatsEngine
+    var managedAccounts: [ManagedAccount] = []
     let isProxyRunning: Bool
     let onOpenProxy: () -> Void
 
     @State private var metric: HeroChartMetric = .tokens
+    @State private var detailTab: DetailBreakdownTab = .sources
+    @State private var recentErrorsOnly: Bool = false
+    @State private var showAllModels: Bool = false
+    @State private var showAllRecent: Bool = false
     @State private var hoveredBucketId: Int64? = nil
     @State private var showClearConfirm: Bool = false
 
@@ -65,9 +79,7 @@ struct StatsTabView: View {
                         heroChartCard
                         breakdownRow
                         insightsRow
-                        if !snapshot.accounts.isEmpty {
-                            accountPoolCard
-                        }
+                        detailBreakdownCard
                     }
                     .padding(16)
                 }
@@ -223,7 +235,7 @@ struct StatsTabView: View {
             if engine.events.isEmpty {
                 Text("No Usage Statistics Yet")
                     .font(.system(size: 15, weight: .semibold))
-                Text("Every request routed through the local proxy is automatically tracked here — tokens, cache hits, speed, latency, reasoning tokens, and effort levels.")
+                Text("Every request from agy CLI, Antigravity IDE, and the local proxy is automatically tracked here — tokens, cache hits, speed, latency, reasoning tokens, and effort levels.")
                     .font(.system(size: 12))
                     .foregroundStyle(.secondary)
                     .multilineTextAlignment(.center)
@@ -1193,67 +1205,30 @@ struct StatsTabView: View {
         )
     }
 
-    // MARK: - Account Pool Load Card
+    // MARK: - Detail Breakdown & Activity Card
 
-    private var accountPoolCard: some View {
-        let items = Array(snapshot.accounts.prefix(6))
-        let maxReqs = max(1, items.map(\.requests).max() ?? 1)
+    private var detailBreakdownCard: some View {
+        VStack(alignment: .leading, spacing: 11) {
+            detailCardHeader
 
-        return VStack(alignment: .leading, spacing: 10) {
-            HStack {
-                Label("Account Pool Load", systemImage: "person.2.fill")
-                    .font(.system(size: 12.5, weight: .semibold))
-                Spacer()
-                Text("\(snapshot.accounts.count) account\(snapshot.accounts.count == 1 ? "" : "s")")
-                    .font(.system(size: 10.5))
-                    .foregroundStyle(.secondary)
+            Divider()
+                .opacity(0.6)
+
+            switch detailTab {
+            case .sources:
+                sourcesBreakdownTable
+            case .models:
+                modelsBreakdownTable
+            case .accounts:
+                accountsBreakdownView
+            case .recent:
+                recentActivityTable
             }
 
-            VStack(spacing: 8) {
-                ForEach(items) { item in
-                    let prov = item.subtitle ?? "Antigravity"
-                    let tint = colorForProvider(prov)
-                    let ratio = Double(item.requests) / Double(maxReqs)
-
-                    HStack(spacing: 10) {
-                        Text(item.name)
-                            .font(.system(size: 11.5, weight: .medium, design: .monospaced))
-                            .lineLimit(1)
-                            .truncationMode(.middle)
-                            .frame(width: 210, alignment: .leading)
-
-                        Text(prov)
-                            .font(.system(size: 9.5, weight: .medium))
-                            .foregroundStyle(tint)
-                            .padding(.horizontal, 6)
-                            .padding(.vertical, 1.5)
-                            .frame(width: 72)
-                            .background(tint.opacity(0.14), in: Capsule())
-
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule()
-                                    .fill(Color.primary.opacity(0.08))
-                                Capsule()
-                                    .fill(tint.opacity(0.85))
-                                    .frame(width: max(6, geo.size.width * ratio))
-                            }
-                        }
-                        .frame(height: 6)
-
-                        Text("\(item.requests) req · \(UsageAnalytics.formatCompactNumber(item.totalTokens))")
-                            .font(.system(size: 10.5, design: .monospaced))
-                            .foregroundStyle(.secondary)
-                            .frame(width: 124, alignment: .trailing)
-
-                        if let ttft = item.avgTTFTMs {
-                            Text(UsageAnalytics.formatDurationMs(ttft))
-                                .font(.system(size: 10.5, design: .monospaced))
-                                .foregroundStyle(.tertiary)
-                                .frame(width: 48, alignment: .trailing)
-                        }
-                    }
-                }
+            if !summary.statusBreakdown.isEmpty || summary.p50TTFTMs != nil || summary.p50DurationMs != nil {
+                Divider()
+                    .opacity(0.6)
+                detailCardFooter
             }
         }
         .padding(14)
@@ -1266,6 +1241,871 @@ struct StatsTabView: View {
             RoundedRectangle(cornerRadius: 12, style: .continuous)
                 .strokeBorder(Color.primary.opacity(0.08), lineWidth: 1)
         )
+    }
+
+    private var detailCardHeader: some View {
+        HStack(spacing: 10) {
+            Label(detailTabTitle, systemImage: detailTabIcon)
+                .font(.system(size: 12.5, weight: .semibold))
+
+            if detailTab == .recent {
+                recentFilterPills
+            } else {
+                Text(detailTabSubtitle)
+                    .font(.system(size: 10.5))
+                    .foregroundStyle(.secondary)
+                    .lineLimit(1)
+            }
+
+            Spacer(minLength: 8)
+
+            Picker("", selection: $detailTab) {
+                ForEach(DetailBreakdownTab.allCases) { tab in
+                    Text(tab.rawValue).tag(tab)
+                }
+            }
+            .pickerStyle(.segmented)
+            .labelsHidden()
+            .frame(width: 284)
+        }
+    }
+
+    private var detailTabTitle: String {
+        switch detailTab {
+        case .sources: return "Sources & Routes"
+        case .models: return "Model Matrix"
+        case .accounts: return "Account Pool"
+        case .recent: return "Recent Activity"
+        }
+    }
+
+    private var detailTabIcon: String {
+        switch detailTab {
+        case .sources: return "point.3.connected.trianglepath.dotted"
+        case .models: return "cpu.fill"
+        case .accounts: return "person.2.fill"
+        case .recent: return "clock.arrow.circlepath"
+        }
+    }
+
+    private var detailTabSubtitle: String {
+        switch detailTab {
+        case .sources:
+            let count = snapshot.providers.count
+            return "\(count) source\(count == 1 ? "" : "s")"
+        case .models:
+            let count = snapshot.models.count
+            return "\(count) model\(count == 1 ? "" : "s")"
+        case .accounts:
+            let active = snapshot.accounts.count
+            if !managedAccounts.isEmpty {
+                return "\(active) active · \(managedAccounts.count) in pool"
+            }
+            return "\(active) account\(active == 1 ? "" : "s")"
+        case .recent:
+            return ""
+        }
+    }
+
+    private var recentFilterPills: some View {
+        HStack(spacing: 4) {
+            Button {
+                recentErrorsOnly = false
+                showAllRecent = false
+            } label: {
+                Text("All \(snapshot.recentEvents.count)")
+                    .font(.system(size: 10, weight: !recentErrorsOnly ? .semibold : .medium, design: .monospaced))
+                    .foregroundStyle(!recentErrorsOnly ? Color.indigo : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        (!recentErrorsOnly ? Color.indigo.opacity(0.15) : Color.secondary.opacity(0.1)),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.plain)
+
+            Button {
+                recentErrorsOnly = true
+                showAllRecent = false
+            } label: {
+                let errCount = summary.errorRequests
+                let hasErrors = errCount > 0
+                let active = recentErrorsOnly
+                Text("Errors \(UsageAnalytics.formatCompactNumber(errCount))")
+                    .font(.system(size: 10, weight: active ? .semibold : .medium, design: .monospaced))
+                    .foregroundStyle(active ? (hasErrors ? Color.red : .primary) : (hasErrors ? Color.orange : .secondary))
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 2)
+                    .background(
+                        (active
+                            ? (hasErrors ? Color.red.opacity(0.16) : Color.secondary.opacity(0.16))
+                            : (hasErrors ? Color.orange.opacity(0.12) : Color.secondary.opacity(0.08))),
+                        in: Capsule()
+                    )
+            }
+            .buttonStyle(.plain)
+        }
+    }
+
+    // MARK: - Sources Table
+
+    private var sourcesBreakdownTable: some View {
+        let items = snapshot.providers
+        let maxTokens = max(1, items.map(\.totalTokens).max() ?? 1)
+        let maxReqs = max(1, items.map(\.requests).max() ?? 1)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                tableHeader("SOURCE", alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                tableHeader("REQ", width: 54)
+                tableHeader("STATUS", width: 88)
+                tableHeader("TOKENS", width: 112)
+                tableHeader("CACHE", width: 54)
+                tableHeader("SPEED", width: 64)
+                tableHeader("TTFT", width: 52)
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 6)
+
+            VStack(spacing: 4) {
+                ForEach(items) { item in
+                    let tint = colorForProvider(item.name)
+                    let isSelected = engine.selectedProvider == item.name
+                    let isDimmed = engine.selectedProvider != nil && !isSelected
+                    let barRatio: Double = item.totalTokens > 0
+                        ? Double(item.totalTokens) / Double(maxTokens)
+                        : Double(item.requests) / Double(maxReqs)
+                    let barColor: Color = (item.successCount == 0 && item.errorCount > 0) ? .orange : tint
+
+                    Button {
+                        engine.toggleProviderFilter(item.name)
+                    } label: {
+                        HStack(spacing: 8) {
+                            VStack(alignment: .leading, spacing: 4) {
+                                HStack(spacing: 6) {
+                                    Circle()
+                                        .fill(tint)
+                                        .frame(width: 7, height: 7)
+                                    Text(item.name)
+                                        .font(.system(size: 11.5, weight: .semibold))
+                                        .foregroundStyle(.primary)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                    if isSelected {
+                                        Text("Filtered")
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                            .foregroundStyle(.indigo)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(Color.indigo.opacity(0.16), in: Capsule())
+                                    }
+                                    Spacer(minLength: 0)
+                                }
+
+                                GeometryReader { geo in
+                                    ZStack(alignment: .leading) {
+                                        Capsule()
+                                            .fill(Color.primary.opacity(0.07))
+                                        Capsule()
+                                            .fill(barColor.opacity(0.85))
+                                            .frame(width: max(5, geo.size.width * barRatio))
+                                    }
+                                }
+                                .frame(height: 3.5)
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            Text(UsageAnalytics.formatCompactNumber(item.requests))
+                                .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.primary)
+                                .frame(width: 54, alignment: .trailing)
+
+                            categoryStatusBadge(for: item, compact: false)
+                                .frame(width: 88, alignment: .trailing)
+
+                            tokenPairCell(
+                                total: item.totalTokens,
+                                input: item.inputTokens,
+                                output: item.outputTokens,
+                                width: 112
+                            )
+
+                            Text(item.cacheReadTokens > 0 ? UsageAnalytics.formatPercent(item.cacheHitRate) : "—")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(item.cacheReadTokens > 0 ? Color.mint : Color.secondary.opacity(0.55))
+                                .frame(width: 54, alignment: .trailing)
+
+                            Text(item.avgTokensPerSec.map(UsageAnalytics.formatTokensPerSec) ?? "—")
+                                .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                .foregroundStyle(item.avgTokensPerSec != nil ? Color.cyan : Color.secondary.opacity(0.55))
+                                .frame(width: 64, alignment: .trailing)
+
+                            Text(item.avgTTFTMs.map(UsageAnalytics.formatDurationMs) ?? "—")
+                                .font(.system(size: 10.5, design: .monospaced))
+                                .foregroundStyle(item.avgTTFTMs != nil ? Color.secondary : Color.secondary.opacity(0.55))
+                                .frame(width: 52, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 6)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(isSelected ? Color.indigo.opacity(0.11) : Color.primary.opacity(0.025))
+                        )
+                        .opacity(isDimmed ? 0.45 : 1.0)
+                    }
+                    .buttonStyle(.plain)
+                    .help("Click to filter stats by \(item.name)")
+                }
+            }
+        }
+    }
+
+    // MARK: - Models Matrix Table
+
+    private var modelsBreakdownTable: some View {
+        let allItems = snapshot.models
+        let limit = showAllModels ? allItems.count : min(allItems.count, 8)
+        let items = Array(allItems.prefix(limit))
+        let maxTokens = max(1, allItems.map(\.totalTokens).max() ?? 1)
+        let maxReqs = max(1, allItems.map(\.requests).max() ?? 1)
+
+        return VStack(spacing: 0) {
+            HStack(spacing: 8) {
+                tableHeader("MODEL", alignment: .leading)
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                tableHeader("REQ", width: 48)
+                tableHeader("OK", width: 66)
+                tableHeader("TOKENS", width: 104)
+                tableHeader("CACHE", width: 52)
+                tableHeader("THINK", width: 50)
+                tableHeader("SPEED", width: 62)
+                tableHeader("TTFT", width: 50)
+            }
+            .padding(.horizontal, 6)
+            .padding(.bottom, 6)
+
+            VStack(spacing: 4) {
+                ForEach(items) { item in
+                    let prov = item.subtitle ?? ""
+                    let tint = colorForProvider(prov)
+                    let barRatio: Double = item.totalTokens > 0
+                        ? Double(item.totalTokens) / Double(maxTokens)
+                        : Double(item.requests) / Double(maxReqs)
+                    let barColor: Color = (item.successCount == 0 && item.errorCount > 0) ? .orange : tint
+
+                    HStack(spacing: 8) {
+                        VStack(alignment: .leading, spacing: 4) {
+                            HStack(spacing: 5) {
+                                Text(item.name)
+                                    .font(.system(size: 11.5, weight: .semibold))
+                                    .lineLimit(1)
+                                    .truncationMode(.tail)
+                                if !prov.isEmpty {
+                                    Text(prov)
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(tint)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(tint.opacity(0.14), in: Capsule())
+                                        .lineLimit(1)
+                                }
+                                Spacer(minLength: 0)
+                            }
+
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule()
+                                        .fill(Color.primary.opacity(0.07))
+                                    Capsule()
+                                        .fill(barColor.opacity(0.85))
+                                        .frame(width: max(5, geo.size.width * barRatio))
+                                }
+                            }
+                            .frame(height: 3.5)
+                        }
+                        .frame(maxWidth: .infinity, alignment: .leading)
+
+                        Text(UsageAnalytics.formatCompactNumber(item.requests))
+                            .font(.system(size: 11, weight: .medium, design: .monospaced))
+                            .frame(width: 48, alignment: .trailing)
+
+                        categoryStatusBadge(for: item, compact: true)
+                            .frame(width: 66, alignment: .trailing)
+
+                        tokenPairCell(
+                            total: item.totalTokens,
+                            input: item.inputTokens,
+                            output: item.outputTokens,
+                            width: 104
+                        )
+
+                        Text(item.cacheReadTokens > 0 ? UsageAnalytics.formatPercent(item.cacheHitRate) : "—")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(item.cacheReadTokens > 0 ? Color.mint : Color.secondary.opacity(0.55))
+                            .frame(width: 52, alignment: .trailing)
+
+                        Text(item.reasoningTokens > 0 ? UsageAnalytics.formatPercent(item.thinkingShare) : "—")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(item.reasoningTokens > 0 ? Color.purple : Color.secondary.opacity(0.55))
+                            .frame(width: 50, alignment: .trailing)
+
+                        Text(item.avgTokensPerSec.map(UsageAnalytics.formatTokensPerSec) ?? "—")
+                            .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                            .foregroundStyle(item.avgTokensPerSec != nil ? Color.cyan : Color.secondary.opacity(0.55))
+                            .frame(width: 62, alignment: .trailing)
+
+                        Text(item.avgTTFTMs.map(UsageAnalytics.formatDurationMs) ?? "—")
+                            .font(.system(size: 10.5, design: .monospaced))
+                            .foregroundStyle(item.avgTTFTMs != nil ? Color.secondary : Color.secondary.opacity(0.55))
+                            .frame(width: 50, alignment: .trailing)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 6)
+                    .background(
+                        RoundedRectangle(cornerRadius: 7, style: .continuous)
+                            .fill(Color.primary.opacity(0.025))
+                    )
+                }
+            }
+
+            if allItems.count > 8 {
+                Button {
+                    showAllModels.toggle()
+                } label: {
+                    Text(showAllModels ? "Show top 8 models" : "Show all \(allItems.count) models")
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.indigo)
+                        .padding(.top, 8)
+                }
+                .buttonStyle(.plain)
+            }
+        }
+    }
+
+    // MARK: - Accounts Pool View
+
+    private var accountsBreakdownView: some View {
+        let managedMap = Dictionary(
+            managedAccounts.map { ($0.email.lowercased(), $0) },
+            uniquingKeysWith: { first, _ in first }
+        )
+        let activeItems = Array(snapshot.accounts.prefix(10))
+        let activeEmails = Set(snapshot.accounts.map { $0.name.lowercased() })
+        let showIdlePool = (engine.selectedProvider == nil || engine.selectedProvider == "Antigravity")
+        let idleAccounts: [ManagedAccount] = showIdlePool
+            ? managedAccounts.filter { !activeEmails.contains($0.email.lowercased()) }
+            : []
+        let maxTokens = max(1, activeItems.map(\.totalTokens).max() ?? 1)
+        let maxReqs = max(1, activeItems.map(\.requests).max() ?? 1)
+
+        return VStack(alignment: .leading, spacing: 10) {
+            if !activeItems.isEmpty {
+                VStack(spacing: 0) {
+                    HStack(spacing: 8) {
+                        tableHeader("ACCOUNT", alignment: .leading)
+                            .frame(maxWidth: .infinity, alignment: .leading)
+                        tableHeader("REQ", width: 48)
+                        tableHeader("STATUS", width: 88)
+                        tableHeader("TOKENS", width: 106)
+                        tableHeader("CACHE", width: 54)
+                        tableHeader("SPEED", width: 62)
+                        tableHeader("TTFT", width: 52)
+                    }
+                    .padding(.horizontal, 6)
+                    .padding(.bottom, 6)
+
+                    VStack(spacing: 4) {
+                        ForEach(activeItems) { item in
+                            let prov = item.subtitle ?? "Antigravity"
+                            let tint = colorForProvider(prov)
+                            let managed = managedMap[item.name.lowercased()]
+                            let barRatio: Double = item.totalTokens > 0
+                                ? Double(item.totalTokens) / Double(maxTokens)
+                                : Double(item.requests) / Double(maxReqs)
+                            let barColor: Color = (item.successCount == 0 && item.errorCount > 0) ? .orange : tint
+
+                            HStack(spacing: 8) {
+                                VStack(alignment: .leading, spacing: 3.5) {
+                                    HStack(spacing: 5) {
+                                        Text(item.name)
+                                            .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                            .lineLimit(1)
+                                            .truncationMode(.middle)
+
+                                        Text(prov)
+                                            .font(.system(size: 8.5, weight: .medium))
+                                            .foregroundStyle(tint)
+                                            .padding(.horizontal, 5)
+                                            .padding(.vertical, 1)
+                                            .background(tint.opacity(0.14), in: Capsule())
+                                            .fixedSize()
+
+                                        Spacer(minLength: 0)
+                                    }
+
+                                    HStack(spacing: 6) {
+                                        if let acct = managed {
+                                            accountLiveBadges(for: acct)
+                                        }
+                                        GeometryReader { geo in
+                                            ZStack(alignment: .leading) {
+                                                Capsule()
+                                                    .fill(Color.primary.opacity(0.07))
+                                                Capsule()
+                                                    .fill(barColor.opacity(0.85))
+                                                    .frame(width: max(5, geo.size.width * barRatio))
+                                            }
+                                        }
+                                        .frame(height: 3.5)
+                                    }
+                                }
+                                .frame(maxWidth: .infinity, alignment: .leading)
+
+                                Text(UsageAnalytics.formatCompactNumber(item.requests))
+                                    .font(.system(size: 11, weight: .medium, design: .monospaced))
+                                    .frame(width: 48, alignment: .trailing)
+
+                                categoryStatusBadge(for: item, compact: false)
+                                    .frame(width: 88, alignment: .trailing)
+
+                                tokenPairCell(
+                                    total: item.totalTokens,
+                                    input: item.inputTokens,
+                                    output: item.outputTokens,
+                                    width: 106
+                                )
+
+                                Text(item.cacheReadTokens > 0 ? UsageAnalytics.formatPercent(item.cacheHitRate) : "—")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(item.cacheReadTokens > 0 ? Color.mint : Color.secondary.opacity(0.55))
+                                    .frame(width: 54, alignment: .trailing)
+
+                                Text(item.avgTokensPerSec.map(UsageAnalytics.formatTokensPerSec) ?? "—")
+                                    .font(.system(size: 10.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(item.avgTokensPerSec != nil ? Color.cyan : Color.secondary.opacity(0.55))
+                                    .frame(width: 62, alignment: .trailing)
+
+                                Text(item.avgTTFTMs.map(UsageAnalytics.formatDurationMs) ?? "—")
+                                    .font(.system(size: 10.5, design: .monospaced))
+                                    .foregroundStyle(item.avgTTFTMs != nil ? Color.secondary : Color.secondary.opacity(0.55))
+                                    .frame(width: 52, alignment: .trailing)
+                            }
+                            .padding(.horizontal, 6)
+                            .padding(.vertical, 6)
+                            .background(
+                                RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                    .fill(Color.primary.opacity(0.025))
+                            )
+                        }
+                    }
+                }
+            } else if idleAccounts.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: "person.crop.circle.badge.questionmark")
+                        .foregroundStyle(.secondary)
+                    Text("No per-account OAuth proxy requests recorded in \(snapshot.range.displayTitle.lowercased()).")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .padding(.vertical, 8)
+            }
+
+            if !idleAccounts.isEmpty {
+                VStack(alignment: .leading, spacing: 6) {
+                    Text("Idle in Local Proxy Pool (\(idleAccounts.count))")
+                        .font(.system(size: 10, weight: .semibold))
+                        .foregroundStyle(.secondary)
+
+                    LazyVGrid(columns: [GridItem(.flexible(), spacing: 8), GridItem(.flexible(), spacing: 8)], spacing: 6) {
+                        ForEach(idleAccounts) { acct in
+                            idleAccountChip(acct)
+                        }
+                    }
+                }
+            }
+
+            if summary.agyCLIRequests > 0 || summary.agyIDERequests > 0 {
+                HStack(spacing: 6) {
+                    Image(systemName: "info.circle")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.tertiary)
+                    Text("Native agy CLI & Antigravity IDE conversation databases do not store account emails per request.")
+                        .font(.system(size: 10))
+                        .foregroundStyle(.tertiary)
+                }
+                .padding(.top, 2)
+            }
+        }
+    }
+
+    @ViewBuilder
+    private func accountLiveBadges(for acct: ManagedAccount) -> some View {
+        if let tier = acct.tierBadgeText {
+            let tierColor: Color = acct.isTrialSubscription ? .orange : (acct.normalizedTier == "ULTRA" ? .purple : .blue)
+            Text(tier)
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(tierColor)
+                .padding(.horizontal, 4.5)
+                .padding(.vertical, 1)
+                .background(tierColor.opacity(0.14), in: Capsule())
+        }
+        if acct.isDisabled {
+            Text("Paused")
+                .font(.system(size: 8.5, weight: .semibold))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 4.5)
+                .padding(.vertical, 1)
+                .background(Color.orange.opacity(0.16), in: Capsule())
+        } else if acct.quota != nil {
+            let pct = acct.effectiveQuotaPercentage()
+            let qColor: Color = pct >= 50 ? .green : (pct >= 20 ? .orange : .red)
+            Text("\(pct)% left")
+                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                .foregroundStyle(qColor)
+                .padding(.horizontal, 4.5)
+                .padding(.vertical, 1)
+                .background(qColor.opacity(0.13), in: Capsule())
+        }
+    }
+
+    private func idleAccountChip(_ acct: ManagedAccount) -> some View {
+        let dotColor: Color = {
+            if acct.isDisabled { return .orange }
+            if !acct.isHealthyForUse { return .red }
+            return .green
+        }()
+
+        return HStack(spacing: 6) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6, height: 6)
+
+            Text(acct.email)
+                .font(.system(size: 10.5, design: .monospaced))
+                .foregroundStyle(acct.isDisabled ? .secondary : .primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            Spacer(minLength: 4)
+
+            if let tier = acct.tierBadgeText {
+                let tierColor: Color = acct.isTrialSubscription ? .orange : (acct.normalizedTier == "ULTRA" ? .purple : .blue)
+                Text(tier)
+                    .font(.system(size: 8.5, weight: .semibold))
+                    .foregroundStyle(tierColor)
+                    .padding(.horizontal, 4.5)
+                    .padding(.vertical, 1)
+                    .background(tierColor.opacity(0.13), in: Capsule())
+            }
+
+            if acct.isDisabled {
+                Text("Paused")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.orange)
+            } else if acct.quota?.isForbidden == true {
+                Text("Forbidden")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.red)
+            } else if acct.quota?.needsVerification == true {
+                Text("Verify")
+                    .font(.system(size: 9, weight: .semibold))
+                    .foregroundStyle(.orange)
+            } else if acct.quota != nil {
+                let pct = acct.effectiveQuotaPercentage()
+                Text("\(pct)%")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(pct >= 50 ? .green : (pct >= 20 ? .orange : .red))
+            } else {
+                Text("0 req")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .padding(.horizontal, 8)
+        .padding(.vertical, 5.5)
+        .background(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .fill(Color.primary.opacity(0.03))
+        )
+        .overlay(
+            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                .strokeBorder(Color.primary.opacity(0.06), lineWidth: 1)
+        )
+    }
+
+    // MARK: - Recent Activity Table
+
+    private var recentActivityTable: some View {
+        let sourceList = recentErrorsOnly ? snapshot.recentErrors : snapshot.recentEvents
+        let limit = showAllRecent ? sourceList.count : min(sourceList.count, 10)
+        let items = Array(sourceList.prefix(limit))
+
+        return VStack(spacing: 0) {
+            if items.isEmpty {
+                HStack(spacing: 8) {
+                    Image(systemName: recentErrorsOnly ? "checkmark.seal.fill" : "clock")
+                        .foregroundStyle(recentErrorsOnly ? .green : .secondary)
+                    Text(recentErrorsOnly ? "No failed requests in \(snapshot.range.displayTitle.lowercased())." : "No recent activity in this range.")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, alignment: .leading)
+                .padding(.vertical, 10)
+            } else {
+                HStack(spacing: 8) {
+                    tableHeader("TIME", width: 56, alignment: .leading)
+                    tableHeader("CODE", width: 42, alignment: .center)
+                    tableHeader("MODEL & ROUTE", alignment: .leading)
+                        .frame(maxWidth: .infinity, alignment: .leading)
+                    tableHeader("TOKENS", width: 98)
+                    tableHeader("CACHE", width: 50)
+                    tableHeader("SPEED", width: 60)
+                    tableHeader("TTFT", width: 52)
+                }
+                .padding(.horizontal, 6)
+                .padding(.bottom, 6)
+
+                VStack(spacing: 4) {
+                    ForEach(items) { ev in
+                        let provTint = colorForProvider(ev.provider)
+                        let statusColor = colorForStatusCode(ev.statusCode)
+                        let cacheRatio: Double? = (ev.cacheReadTokens > 0 && ev.inputTokens > 0)
+                            ? min(1.0, Double(ev.cacheReadTokens) / Double(ev.inputTokens))
+                            : nil
+                        let timingMs = ev.ttftMs ?? (ev.durationMs > 0 ? ev.durationMs : nil)
+                        let cleanedError = ev.error?
+                            .replacingOccurrences(of: "\n", with: " ")
+                            .replacingOccurrences(of: "  ", with: " ")
+                            .trimmingCharacters(in: .whitespacesAndNewlines)
+
+                        HStack(spacing: 8) {
+                            Text(UsageAnalytics.formatRelativeTime(timestamp: ev.timestamp, now: snapshot.generatedAt))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                                .frame(width: 56, alignment: .leading)
+
+                            Text("\(ev.statusCode)")
+                                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(statusColor)
+                                .frame(width: 38)
+                                .padding(.vertical, 1.5)
+                                .background(statusColor.opacity(0.14), in: Capsule())
+                                .frame(width: 42, alignment: .center)
+
+                            VStack(alignment: .leading, spacing: 2) {
+                                HStack(spacing: 5) {
+                                    Text(ev.displayModelName)
+                                        .font(.system(size: 11, weight: .semibold))
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+
+                                    if let eff = ev.effort, !eff.isEmpty {
+                                        let effColor = colorForEffort(eff)
+                                        Text(eff.uppercased())
+                                            .font(.system(size: 8.5, weight: .semibold))
+                                            .foregroundStyle(effColor)
+                                            .padding(.horizontal, 4.5)
+                                            .padding(.vertical, 1)
+                                            .background(effColor.opacity(0.14), in: Capsule())
+                                    }
+
+                                    Text(ev.provider)
+                                        .font(.system(size: 9, weight: .medium))
+                                        .foregroundStyle(provTint)
+                                        .padding(.horizontal, 5)
+                                        .padding(.vertical, 1)
+                                        .background(provTint.opacity(0.13), in: Capsule())
+                                        .lineLimit(1)
+
+                                    Spacer(minLength: 0)
+                                }
+
+                                if let errText = cleanedError, !errText.isEmpty {
+                                    Text(errText)
+                                        .font(.system(size: 9.5))
+                                        .foregroundStyle(ev.isCancelled ? Color.secondary : Color.orange)
+                                        .lineLimit(1)
+                                        .truncationMode(.tail)
+                                } else if let acct = ev.account, !acct.isEmpty {
+                                    Text(acct)
+                                        .font(.system(size: 9.5, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                        .lineLimit(1)
+                                        .truncationMode(.middle)
+                                }
+                            }
+                            .frame(maxWidth: .infinity, alignment: .leading)
+
+                            tokenPairCell(
+                                total: ev.totalTokens,
+                                input: ev.inputTokens,
+                                output: ev.outputTokens,
+                                width: 98
+                            )
+
+                            Text(cacheRatio.map(UsageAnalytics.formatPercent) ?? "—")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(cacheRatio != nil ? Color.mint : Color.secondary.opacity(0.55))
+                                .frame(width: 50, alignment: .trailing)
+
+                            Text(ev.tokensPerSecond.map(UsageAnalytics.formatTokensPerSec) ?? "—")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(ev.tokensPerSecond != nil ? Color.cyan : Color.secondary.opacity(0.55))
+                                .frame(width: 60, alignment: .trailing)
+
+                            Text(timingMs.map(UsageAnalytics.formatDurationMs) ?? "—")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(timingMs != nil ? Color.secondary : Color.secondary.opacity(0.55))
+                                .frame(width: 52, alignment: .trailing)
+                        }
+                        .padding(.horizontal, 6)
+                        .padding(.vertical, 5.5)
+                        .background(
+                            RoundedRectangle(cornerRadius: 7, style: .continuous)
+                                .fill(ev.isError ? Color.orange.opacity(0.06) : Color.primary.opacity(0.025))
+                        )
+                        .help(cleanedError ?? "\(ev.model) · \(ev.provider)")
+                    }
+                }
+
+                if sourceList.count > 10 {
+                    Button {
+                        showAllRecent.toggle()
+                    } label: {
+                        Text(showAllRecent ? "Show latest 10" : "Show all \(sourceList.count) recent")
+                            .font(.system(size: 10.5, weight: .medium))
+                            .foregroundStyle(.indigo)
+                            .padding(.top, 8)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+        }
+    }
+
+    // MARK: - Detail Card Footer (HTTP Status & Latency Percentiles)
+
+    private var detailCardFooter: some View {
+        HStack(spacing: 8) {
+            HStack(spacing: 6) {
+                ForEach(summary.statusBreakdown) { st in
+                    let tint = colorForStatusBucket(st.id)
+                    let pill = HStack(spacing: 4) {
+                        Circle()
+                            .fill(tint)
+                            .frame(width: 5.5, height: 5.5)
+                        Text(st.label)
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.secondary)
+                        Text(UsageAnalytics.formatCompactNumber(st.count))
+                            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                            .foregroundStyle(st.isError ? tint : .primary)
+                    }
+                    .lineLimit(1)
+                    .fixedSize(horizontal: true, vertical: false)
+                    .padding(.horizontal, 6.5)
+                    .padding(.vertical, 2.5)
+                    .background(tint.opacity(st.isError ? 0.13 : 0.08), in: Capsule())
+
+                    if st.isError {
+                        Button {
+                            detailTab = .recent
+                            recentErrorsOnly = true
+                        } label: {
+                            pill
+                        }
+                        .buttonStyle(.plain)
+                        .help("Inspect recent error requests")
+                    } else {
+                        pill
+                    }
+                }
+            }
+
+            Spacer(minLength: 8)
+
+            if let p50 = summary.p50TTFTMs, let p95 = summary.p95TTFTMs {
+                Text("TTFT p50 \(UsageAnalytics.formatDurationMs(p50)) · p95 \(UsageAnalytics.formatDurationMs(p95))")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            } else if let p50 = summary.p50DurationMs, let p95 = summary.p95DurationMs {
+                Text("Dur p50 \(UsageAnalytics.formatDurationMs(p50)) · p95 \(UsageAnalytics.formatDurationMs(p95))")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+                    .lineLimit(1)
+            }
+        }
+    }
+
+    // MARK: - Shared Table Cell Helpers
+
+    private func tableHeader(_ title: String, width: CGFloat? = nil, alignment: Alignment = .trailing) -> some View {
+        Text(title)
+            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+            .foregroundStyle(.tertiary)
+            .frame(width: width, alignment: alignment)
+    }
+
+    private func tokenPairCell(total: Int, input: Int, output: Int, width: CGFloat) -> some View {
+        VStack(alignment: .trailing, spacing: 1) {
+            Text(total > 0 ? UsageAnalytics.formatCompactNumber(total) : "0 tok")
+                .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                .foregroundStyle(total > 0 ? Color.primary : Color.secondary.opacity(0.6))
+            if total > 0 {
+                Text("\(UsageAnalytics.formatCompactNumber(input)) · \(UsageAnalytics.formatCompactNumber(output))")
+                    .font(.system(size: 8.5, design: .monospaced))
+                    .foregroundStyle(.tertiary)
+            }
+        }
+        .frame(width: width, alignment: .trailing)
+    }
+
+    private func categoryStatusBadge(for item: UsageCategoryStat, compact: Bool) -> some View {
+        let text: String
+        let tint: Color
+
+        if item.completedRequests == 0 && item.cancelledCount > 0 {
+            text = "\(item.cancelledCount) stop"
+            tint = .secondary
+        } else if item.errorCount == 0 {
+            text = compact ? "100%" : "100% OK"
+            tint = .green
+        } else if item.successCount == 0 {
+            text = compact ? "0% · \(item.errorCount)e" : "0% · \(item.errorCount) err"
+            tint = .red
+        } else {
+            let pct = UsageAnalytics.formatPercent(item.successRate)
+            text = compact ? pct : "\(pct) · \(item.errorCount)e"
+            tint = item.successRate >= 0.98 ? .green : (item.successRate >= 0.7 ? .orange : .red)
+        }
+
+        return Text(text)
+            .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+            .foregroundStyle(tint)
+            .padding(.horizontal, 6)
+            .padding(.vertical, 2)
+            .background(tint.opacity(0.14), in: Capsule())
+            .lineLimit(1)
+    }
+
+    private func colorForStatusCode(_ code: Int) -> Color {
+        if (200..<300).contains(code) { return .green }
+        if code == 499 { return .secondary }
+        if code == 429 { return .orange }
+        return .red
+    }
+
+    private func colorForStatusBucket(_ id: String) -> Color {
+        switch id {
+        case "2xx": return .green
+        case "499": return .secondary
+        case "429": return .orange
+        case "401", "5xx", "4xx": return .red
+        default: return .secondary
+        }
     }
 
     // MARK: - Color Palette

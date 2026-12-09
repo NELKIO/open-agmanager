@@ -71,7 +71,7 @@ enum DemoScreenshotRenderer {
 
         renderView(
             ContentView(patcher: patcher, accounts: accounts, proxy: proxy, stats: stats, initialTab: .stats, showLog: false),
-            size: CGSize(width: 820, height: 1135),
+            size: CGSize(width: 820, height: 1345),
             to: outURL.appendingPathComponent("stats.png")
         )
 
@@ -482,7 +482,7 @@ enum DemoScreenshotRenderer {
         }
 
         let templates: [Template] = [
-            Template(model: "gemini-4-neon-high", base: "gemini-4-neon", effort: "high", provider: "Antigravity", account: "studio.ultra@gmail.com", inBase: 14_200, outBase: 1_950, cacheRatio: 0.62, ttft: 310, tps: 142),
+            Template(model: "gemini-4-neon-xhigh", base: "gemini-4-neon", effort: "xhigh", provider: "agy CLI", account: nil, inBase: 19_400, outBase: 2_350, cacheRatio: 0.78, ttft: 340, tps: 138),
             Template(model: "claude-opus-5-5-high", base: "claude-opus-5-5", effort: "high", provider: "Antigravity", account: "alex.dev@gmail.com", inBase: 18_600, outBase: 2_400, cacheRatio: 0.74, ttft: 390, tps: 118),
             Template(model: "gpt-6.2-sol (xhigh)", base: "gpt-6.2-sol", effort: "xhigh", provider: "Codex", account: "alex.dev@gmail.com", inBase: 12_800, outBase: 1_780, cacheRatio: 0.58, ttft: 440, tps: 94),
             Template(model: "claude-sonnet-5-5-medium", base: "claude-sonnet-5-5", effort: "medium", provider: "Antigravity", account: "studio.ultra@gmail.com", inBase: 9_400, outBase: 1_320, cacheRatio: 0.68, ttft: 280, tps: 134),
@@ -533,7 +533,7 @@ enum DemoScreenshotRenderer {
                     cacheReadTokens: isErr ? 0 : cacheTok,
                     cacheWriteTokens: isErr ? 0 : cacheWriteTok,
                     reasoningTokens: isErr ? 0 : reasoningTok,
-                    endpoint: (seq % 5 == 0) ? "openai" : "anthropic",
+                    endpoint: tpl.provider == "agy CLI" ? "agy-cli" : ((seq % 5 == 0) ? "openai" : "anthropic"),
                     isStream: true,
                     error: isErr ? "Upstream HTTP 429" : nil
                 ))

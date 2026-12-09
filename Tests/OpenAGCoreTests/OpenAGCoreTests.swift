@@ -1304,6 +1304,95 @@ struct OpenAGCoreTests {
         #expect(snap.summary.totalReasoningTokens == 506)
     }
 
+    @Test("StatsSnapshot computes recent events, buried errors, category success/thinking rates, and relative times")
+    func statsSnapshotDetailMetrics() {
+        let now = Date(timeIntervalSince1970: 1_796_800_000)
+        let nowSec = Int64(now.timeIntervalSince1970)
+        var events: [UsageEvent] = []
+
+        // 2 older errors buried behind 30 newer successful events
+        events.append(UsageEvent(
+            timestamp: nowSec - 7200,
+            model: "gemini-4-neon-xhigh",
+            provider: "Antigravity",
+            account: "trial@example.com",
+            statusCode: 404,
+            durationMs: 320,
+            error: "NOT_FOUND"
+        ))
+        events.append(UsageEvent(
+            timestamp: nowSec - 3600,
+            model: "gemini-4-neon-xhigh",
+            provider: "Antigravity",
+            account: "pro@example.com",
+            statusCode: 429,
+            durationMs: 410,
+            error: "RESOURCE_EXHAUSTED"
+        ))
+
+        // 1 cancelled turn (499) + 30 newer 200 OK turns
+        events.append(UsageEvent(
+            timestamp: nowSec - 1800,
+            model: "gemini-4-neon",
+            effort: "xhigh",
+            provider: "agy CLI",
+            statusCode: 499,
+            durationMs: 1200,
+            inputTokens: 5000,
+            outputTokens: 300,
+            cacheReadTokens: 4000,
+            reasoningTokens: 300,
+            endpoint: "agy-cli",
+            error: "context canceled"
+        ))
+
+        for i in 0..<30 {
+            events.append(UsageEvent(
+                timestamp: nowSec - Int64((30 - i) * 30),
+                model: "claude-opus-5-5-high",
+                provider: "agy CLI",
+                statusCode: 200,
+                durationMs: 2500,
+                ttftMs: 500,
+                inputTokens: 10_000,
+                outputTokens: 1_000,
+                cacheReadTokens: 8_000,
+                reasoningTokens: 400,
+                endpoint: "agy-cli"
+            ))
+        }
+
+        let snap = UsageAnalytics.compute(events: events, range: .day24h, now: now)
+        #expect(snap.recentEvents.count == 25)
+        #expect(snap.recentEvents.first?.timestamp == nowSec - 30)
+        // Buried errors MUST still surface in recentErrors even though >25 newer OK events exist
+        #expect(snap.recentErrors.count == 2)
+        #expect(snap.recentErrors.first?.statusCode == 429)
+        #expect(snap.recentErrors.last?.statusCode == 404)
+
+        let agyStat = snap.providers.first { $0.name == "agy CLI" }
+        #expect(agyStat != nil)
+        #expect(agyStat?.requests == 31)
+        #expect(agyStat?.successCount == 30)
+        #expect(agyStat?.cancelledCount == 1)
+        #expect(agyStat?.errorCount == 0)
+        #expect(agyStat?.completedRequests == 30)
+        #expect(agyStat?.successRate == 1.0)
+        #expect((agyStat?.thinkingShare ?? 0) > 0.40)
+
+        let agStat = snap.providers.first { $0.name == "Antigravity" }
+        #expect(agStat?.successCount == 0)
+        #expect(agStat?.errorCount == 2)
+        #expect(agStat?.successRate == 0.0)
+
+        // Relative time formatter checks
+        #expect(UsageAnalytics.formatRelativeTime(timestamp: nowSec - 5, now: now) == "just now")
+        #expect(UsageAnalytics.formatRelativeTime(timestamp: nowSec - 45, now: now) == "45s ago")
+        #expect(UsageAnalytics.formatRelativeTime(timestamp: nowSec - 300, now: now) == "5m ago")
+        #expect(UsageAnalytics.formatRelativeTime(timestamp: nowSec - 7200, now: now) == "2h ago")
+        #expect(UsageAnalytics.formatRelativeTime(timestamp: nowSec - 3 * 86_400, now: now) == "3d ago")
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {
