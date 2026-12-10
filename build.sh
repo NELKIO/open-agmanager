@@ -12,13 +12,20 @@ cd "$SCRIPT_DIR"
 package_app() {
     local bin_src="$1"
     local out_app="$2"
+    local pty_src="${3:-}"
 
     rm -rf "$out_app"
-    mkdir -p "$out_app/Contents/MacOS" "$out_app/Contents/Resources"
+    mkdir -p "$out_app/Contents/MacOS" "$out_app/Contents/Resources" "$out_app/Contents/Helpers"
 
     cp "$bin_src" "$out_app/Contents/MacOS/$BIN_NAME"
     chmod +x "$out_app/Contents/MacOS/$BIN_NAME"
     strip -x "$out_app/Contents/MacOS/$BIN_NAME" || true
+
+    if [[ -n "$pty_src" && -f "$pty_src" ]]; then
+        cp "$pty_src" "$out_app/Contents/Helpers/agy-pty"
+        chmod +x "$out_app/Contents/Helpers/agy-pty"
+        strip -x "$out_app/Contents/Helpers/agy-pty" || true
+    fi
 
     if [[ -f "$SCRIPT_DIR/icon.icns" ]]; then
         cp "$SCRIPT_DIR/icon.icns" "$out_app/Contents/Resources/icon.icns"
@@ -66,35 +73,42 @@ if [[ "${1:-}" == "--release-archives" ]]; then
     rm -rf "$DIST_DIR"
     mkdir -p "$DIST_DIR"
 
-    echo "[*] Building arm64 release binary..."
+    echo "[*] Building arm64 release binaries..."
     swift build -c release --triple arm64-apple-macosx13.0 --product OpenAGManager
+    swift build -c release --triple arm64-apple-macosx13.0 --product agy-pty
     ARM_BIN="$SCRIPT_DIR/.build/arm64-apple-macosx/release/OpenAGManager"
+    ARM_PTY="$SCRIPT_DIR/.build/arm64-apple-macosx/release/agy-pty"
 
-    echo "[*] Building x86_64 release binary..."
+    echo "[*] Building x86_64 release binaries..."
     swift build -c release --triple x86_64-apple-macosx13.0 --product OpenAGManager
+    swift build -c release --triple x86_64-apple-macosx13.0 --product agy-pty
     X64_BIN="$SCRIPT_DIR/.build/x86_64-apple-macosx/release/OpenAGManager"
+    X64_PTY="$SCRIPT_DIR/.build/x86_64-apple-macosx/release/agy-pty"
 
-    echo "[*] Creating universal binary via lipo..."
+    echo "[*] Creating universal binaries via lipo..."
     UNI_BIN="$DIST_DIR/OpenAGManager-universal"
+    UNI_PTY="$DIST_DIR/agy-pty-universal"
     lipo -create "$ARM_BIN" "$X64_BIN" -output "$UNI_BIN"
+    lipo -create "$ARM_PTY" "$X64_PTY" -output "$UNI_PTY"
     lipo -info "$UNI_BIN"
+    lipo -info "$UNI_PTY"
 
     for arch in arm64 x86_64 universal; do
         case "$arch" in
-            arm64) src="$ARM_BIN" ;;
-            x86_64) src="$X64_BIN" ;;
-            universal) src="$UNI_BIN" ;;
+            arm64) src="$ARM_BIN"; pty="$ARM_PTY" ;;
+            x86_64) src="$X64_BIN"; pty="$X64_PTY" ;;
+            universal) src="$UNI_BIN"; pty="$UNI_PTY" ;;
         esac
         stage="$DIST_DIR/stage-$arch"
         mkdir -p "$stage"
         app="$stage/Open AGManager.app"
         echo "[*] Packaging macOS $arch bundle..."
-        package_app "$src" "$app"
+        package_app "$src" "$app" "$pty"
         zip_name="Open-AGManager-v${VERSION}-macos-${arch}.zip"
         (cd "$stage" && ditto -c -k --sequesterRsrc --keepParent "Open AGManager.app" "$DIST_DIR/$zip_name")
         rm -rf "$stage"
     done
-    rm -f "$UNI_BIN"
+    rm -f "$UNI_BIN" "$UNI_PTY"
 
     (cd "$DIST_DIR" && shasum -a 256 Open-AGManager-v${VERSION}-macos-*.zip > SHA256SUMS.txt)
     echo "[+] Release archives ready in $DIST_DIR:"
@@ -103,12 +117,18 @@ if [[ "${1:-}" == "--release-archives" ]]; then
     exit 0
 fi
 
-echo "[*] Building release binary..."
+echo "[*] Building release binaries..."
 swift build -c release --product OpenAGManager
+swift build -c release --product agy-pty
 
 BUILT_BIN="$SCRIPT_DIR/.build/release/OpenAGManager"
+BUILT_PTY="$SCRIPT_DIR/.build/release/agy-pty"
 if [[ ! -f "$BUILT_BIN" ]]; then
     echo "[x] Built binary not found at $BUILT_BIN"
+    exit 1
+fi
+if [[ ! -f "$BUILT_PTY" ]]; then
+    echo "[x] Built helper binary not found at $BUILT_PTY"
     exit 1
 fi
 
@@ -118,7 +138,7 @@ if [[ ! -f "$SCRIPT_DIR/icon.icns" && -f "$APP_PATH/Contents/Resources/icon.icns
 fi
 
 echo "[*] Packaging $APP_PATH..."
-package_app "$BUILT_BIN" "$APP_PATH"
+package_app "$BUILT_BIN" "$APP_PATH" "$BUILT_PTY"
 
 echo "[+] Done! Bundle size:"
 du -sh "$APP_PATH"

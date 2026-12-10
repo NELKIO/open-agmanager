@@ -1471,6 +1471,139 @@ struct OpenAGCoreTests {
         #expect(!cmd.contains("-A\n"))
     }
 
+    @Test("CLIAutoRotate PTY wrapper arg builder, ANSI/quota error classifier, SQLite monitor, and shell installer")
+    func cliAutoRotateSupportEndToEnd() throws {
+        // 1. Passthrough rules
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: [], isTTY: true, env: [:]) == false)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["--model", "gemini-4-neon"], isTTY: true, env: [:]) == false)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: [], isTTY: false, env: [:]) == true)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: [], isTTY: true, env: ["OPENAG_RAW": "1"]) == true)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["usage"], isTTY: true, env: [:]) == true)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["conversations", "list"], isTTY: true, env: [:]) == true)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["-p", "hello"], isTTY: true, env: [:]) == true)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["--help"], isTTY: true, env: [:]) == true)
+
+        // 2. Explicit conversation ID extraction & resume arg builder
+        #expect(CLIWrapperArgBuilder.extractExplicitConversationId(from: ["--model", "gemini-4-neon", "-r", "conv-abc"]) == "conv-abc")
+        #expect(CLIWrapperArgBuilder.extractExplicitConversationId(from: ["--conversation=conv-xyz"]) == "conv-xyz")
+        #expect(CLIWrapperArgBuilder.extractExplicitConversationId(from: ["--continue"]) == nil)
+
+        let resumed = CLIWrapperArgBuilder.buildResumeArguments(
+            originalArgs: ["--model", "gemini-4-neon", "--effort", "xhigh", "-c", "-i", "initial prompt", "--add-dir", "/tmp/work"],
+            conversationId: "conv-123",
+            autoContinuePrompt: "Continue from where you left off."
+        )
+        #expect(resumed == [
+            "--model", "gemini-4-neon",
+            "--effort", "xhigh",
+            "--add-dir", "/tmp/work",
+            "--resume", "conv-123",
+            "-i", "Continue from where you left off."
+        ])
+
+        // Manual tray reload omits -i auto-continue
+        let reloaded = CLIWrapperArgBuilder.buildResumeArguments(
+            originalArgs: ["--resume=old-id", "--mode", "auto"],
+            conversationId: "conv-123",
+            autoContinuePrompt: nil
+        )
+        #expect(reloaded == ["--mode", "auto", "--resume", "conv-123"])
+
+        // 3. Error classifier & ANSI stripping
+        let real429 = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h24m37s."
+        #expect(CLIQuotaErrorClassifier.classifyGenMetadataError(real429) == .quotaExhausted(resetHint: "4h24m37s"))
+        let real403 = "transport error (PermissionDenied, HTTP 403): Verify your account to continue.: PERMISSION_DENIED (code 403): Verify your account to continue."
+        #expect(CLIQuotaErrorClassifier.classifyGenMetadataError(real403) == .verificationRequired)
+        #expect(CLIQuotaErrorClassifier.classifyGenMetadataError("context canceled by user") == nil)
+        #expect(CLIQuotaErrorClassifier.classifyGenMetadataError("UNAVAILABLE (code 503): No capacity available for model gemini-3.8-flash-high") == nil)
+
+        let ansiText = "\u{1B}[31mRESOURCE_EXHAUSTED (code 429)\u{1B}[0m: Individual quota reached. Resets in 3h10m."
+        let stripped = CLIQuotaErrorClassifier.stripANSI(ansiText)
+        #expect(stripped == "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 3h10m.")
+        #expect(CLIQuotaErrorClassifier.classifyPTYOutput(stripped) == .quotaExhausted(resetHint: "3h10m"))
+        #expect(CLIQuotaErrorClassifier.classifyPTYOutput("We fixed HTTP 429 handling in the proxy.") == nil)
+
+        // 4. SQLite CLIConversationMonitor (gen_metadata error + workspace path match)
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-pty-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        func encodeVarint(_ v: UInt64) -> Data {
+            var val = v; var d = Data()
+            repeat {
+                var b = UInt8(val & 0x7F); val >>= 7
+                if val != 0 { b |= 0x80 }
+                d.append(b)
+            } while val != 0
+            return d
+        }
+        func pbBytes(_ f: Int, _ bytes: Data) -> Data { encodeVarint(UInt64((f << 3) | 2)) + encodeVarint(UInt64(bytes.count)) + bytes }
+        func pbString(_ f: Int, _ s: String) -> Data { pbBytes(f, Data(s.utf8)) }
+
+        let dbURL = tmp.appendingPathComponent("conv-live-1.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(dbURL.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        #expect(sqlite3_exec(db, """
+        CREATE TABLE trajectory_metadata_blob (id INTEGER PRIMARY KEY, data BLOB);
+        CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);
+        """, nil, nil, nil) == SQLITE_OK)
+
+        func insertBlob(_ sql: String, idx: Int, blob: Data) {
+            var stmt: OpaquePointer?
+            #expect(sqlite3_prepare_v2(db, sql, -1, &stmt, nil) == SQLITE_OK)
+            defer { sqlite3_finalize(stmt) }
+            sqlite3_bind_int64(stmt, 1, Int64(idx))
+            _ = blob.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, 2, raw.baseAddress, Int32(blob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+        }
+
+        let wsBlob = Data("file:///Users/demo/my-project".utf8)
+        insertBlob("INSERT INTO trajectory_metadata_blob(id, data) VALUES (?, ?)", idx: 1, blob: wsBlob)
+        let f1 = pbString(19, "gemini-4-neon")
+        let genBlob = pbBytes(1, f1) + pbString(5, real429)
+        insertBlob("INSERT INTO gen_metadata(idx, data) VALUES (?, ?)", idx: 7, blob: genBlob)
+
+        #expect(CLIConversationMonitor.dbMatchesWorkspace(dbURL, cwd: "/Users/demo/my-project") == true)
+        #expect(CLIConversationMonitor.dbMatchesWorkspace(dbURL, cwd: "/Users/demo/other") == false)
+        let latest = CLIConversationMonitor.latestGenRow(in: dbURL)
+        #expect(latest?.rowIdx == 7)
+        #expect(latest?.model == "gemini-4-neon")
+        #expect(latest?.error == real429)
+
+        let detected = CLIConversationMonitor.detectActiveConversationId(
+            in: tmp,
+            baselineMtimes: [:],
+            sessionStart: Date().timeIntervalSince1970 - 5,
+            cwd: "/Users/demo/my-project"
+        )
+        #expect(detected == "conv-live-1")
+
+        // 5. Shell wrapper installer (install -> idempotent reinstall -> uninstall)
+        let rcURL = tmp.appendingPathComponent(".zshrc")
+        let binDir = tmp.appendingPathComponent("bin")
+        try "export FOO=bar\n".write(to: rcURL, atomically: true, encoding: .utf8)
+        #expect(CLIShellWrapperInstaller.isShellIntegrationInstalled(rcFile: rcURL) == false)
+
+        try CLIShellWrapperInstaller.install(helperPath: "/Applications/Open AGManager.app/Contents/Helpers/agy-pty", rcFile: rcURL, localBinDir: binDir)
+        #expect(CLIShellWrapperInstaller.isShellIntegrationInstalled(rcFile: rcURL) == true)
+        let afterFirst = try String(contentsOf: rcURL, encoding: .utf8)
+        #expect(afterFirst.contains("export FOO=bar"))
+        #expect(afterFirst.contains("agy() {"))
+
+        // Idempotent reinstall should not duplicate marker block
+        try CLIShellWrapperInstaller.install(helperPath: "/Applications/Open AGManager.app/Contents/Helpers/agy-pty", rcFile: rcURL, localBinDir: binDir)
+        let afterSecond = try String(contentsOf: rcURL, encoding: .utf8)
+        #expect(afterSecond == afterFirst)
+
+        try CLIShellWrapperInstaller.uninstall(rcFile: rcURL, localBinDir: binDir)
+        #expect(CLIShellWrapperInstaller.isShellIntegrationInstalled(rcFile: rcURL) == false)
+        let afterUninstall = try String(contentsOf: rcURL, encoding: .utf8)
+        #expect(afterUninstall.trimmingCharacters(in: .whitespacesAndNewlines) == "export FOO=bar")
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {

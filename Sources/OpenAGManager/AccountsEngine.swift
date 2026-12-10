@@ -15,6 +15,7 @@ final class AccountsEngine: ObservableObject {
     @Published var isSigningIn: Bool = false
     @Published var pendingOAuthURL: String? = nil
     @Published var pendingOAuthCopyOnly: Bool = false
+    @Published var isAutoRotateWrapperInstalled: Bool = CLIShellWrapperInstaller.isShellIntegrationInstalled()
 
     private let store: AccountStore
     private let autoRefreshEnabled: Bool
@@ -25,6 +26,7 @@ final class AccountsEngine: ObservableObject {
     private nonisolated(unsafe) var autoRefreshTask: Task<Void, Never>?
     private nonisolated(unsafe) var defaultCenterTokens: [NSObjectProtocol] = []
     private nonisolated(unsafe) var workspaceCenterTokens: [NSObjectProtocol] = []
+    private nonisolated(unsafe) var darwinObserverRegistered: Bool = false
     private var lastRefreshCompletedAt: Date?
     var onAccountsChanged: (([ManagedAccount]) -> Void)?
 
@@ -56,6 +58,15 @@ final class AccountsEngine: ObservableObject {
         }
         for token in workspaceCenterTokens {
             NSWorkspace.shared.notificationCenter.removeObserver(token)
+        }
+        if darwinObserverRegistered {
+            let center = CFNotificationCenterGetDarwinNotifyCenter()
+            CFNotificationCenterRemoveObserver(
+                center,
+                Unmanaged.passUnretained(self).toOpaque(),
+                CFNotificationName(CLIShellWrapperInstaller.darwinAccountChangedNotification as CFString),
+                nil
+            )
         }
     }
 
@@ -113,6 +124,52 @@ final class AccountsEngine: ObservableObject {
             }
         }
         workspaceCenterTokens.append(wakeToken)
+
+        // 4. Live sync when `agy-pty` auto-rotates accounts in a terminal window
+        let center = CFNotificationCenterGetDarwinNotifyCenter()
+        CFNotificationCenterAddObserver(
+            center,
+            Unmanaged.passUnretained(self).toOpaque(),
+            { _, observer, _, _, _ in
+                guard let observer else { return }
+                let engine = Unmanaged<AccountsEngine>.fromOpaque(observer).takeUnretainedValue()
+                Task { @MainActor [weak engine] in
+                    engine?.handleExternalCLIAccountRotation()
+                }
+            },
+            CLIShellWrapperInstaller.darwinAccountChangedNotification as CFString,
+            nil,
+            .deliverImmediately
+        )
+        darwinObserverRegistered = true
+    }
+
+    private func handleExternalCLIAccountRotation() {
+        let db = store.load()
+        setSortedAccounts(db.accounts)
+        refreshActiveCLIDetection()
+    }
+
+    func toggleAutoRotateWrapper() {
+        let currentlyInstalled = CLIShellWrapperInstaller.isShellIntegrationInstalled()
+        do {
+            if currentlyInstalled {
+                try CLIShellWrapperInstaller.uninstall()
+                isAutoRotateWrapperInstalled = false
+                logSink(.info, "Removed agy Auto-Rotate PTY wrapper from \(CLIShellWrapperInstaller.defaultRCFile.lastPathComponent)")
+            } else {
+                let bundled = Bundle.main.bundleURL
+                    .appendingPathComponent("Contents/Helpers/agy-pty").path
+                let helperPath = FileManager.default.isExecutableFile(atPath: bundled)
+                    ? bundled
+                    : CLIShellWrapperInstaller.defaultHelperPath
+                try CLIShellWrapperInstaller.install(helperPath: helperPath)
+                isAutoRotateWrapperInstalled = true
+                logSink(.success, "Installed agy Auto-Rotate PTY wrapper in \(CLIShellWrapperInstaller.defaultRCFile.lastPathComponent) & ~/.local/bin/agy-auto (open a new terminal or run `source ~/.zshrc`)")
+            }
+        } catch {
+            logSink(.error, "Failed to update agy Auto-Rotate wrapper: \(error.localizedDescription)")
+        }
     }
 
     func refreshAllQuotasIfStale(minInterval: TimeInterval = AccountsEngine.focusRefreshMinIntervalSeconds, reason: String = "auto") async {

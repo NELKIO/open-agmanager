@@ -485,6 +485,45 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         return 500
     }
 
+    // MARK: - Lightweight Gen Error Extractor (used by PTY auto-rotate monitor)
+
+    static func extractGenErrorAndModel(from blob: Data) -> (model: String?, error: String?) {
+        var f1Data: Data?
+        var topError: String?
+        for field in parseProtobufFields(blob) {
+            switch (field.number, field.wireType) {
+            case (1, 2): f1Data = field.bytes
+            case (5, 2):
+                if let s = String(data: field.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                    topError = s
+                }
+            default: break
+            }
+        }
+        var rawModel: String?
+        var nestedError: String?
+        if let f1 = f1Data {
+            for field in parseProtobufFields(f1) {
+                switch (field.number, field.wireType) {
+                case (17, 2):
+                    for cf in parseProtobufFields(field.bytes) {
+                        if cf.number == 3 && cf.wireType == 2,
+                           let s = String(data: cf.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
+                           !s.isEmpty {
+                            nestedError = s
+                        }
+                    }
+                case (19, 2):
+                    if let s = String(data: field.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                        rawModel = s
+                    }
+                default: break
+                }
+            }
+        }
+        return (rawModel, topError ?? nestedError)
+    }
+
     // MARK: - Low-Level Protobuf Primitives
 
     private struct ProtoField {

@@ -108,6 +108,29 @@ struct AccountsTabView: View {
                         .font(.system(size: 11.5))
                         .foregroundStyle(.secondary)
                 }
+
+                Button {
+                    engine.toggleAutoRotateWrapper()
+                } label: {
+                    HStack(spacing: 4) {
+                        Image(systemName: "arrow.triangle.2.circlepath")
+                            .font(.system(size: 9.5, weight: .semibold))
+                        Text(engine.isAutoRotateWrapperInstalled ? "Auto-Rotate" : "Auto-Rotate Off")
+                            .font(.system(size: 10, weight: .semibold))
+                    }
+                    .foregroundStyle(engine.isAutoRotateWrapperInstalled ? Color.green : .secondary)
+                    .padding(.horizontal, 7)
+                    .padding(.vertical, 3)
+                    .background(
+                        (engine.isAutoRotateWrapperInstalled ? Color.green.opacity(0.14) : Color.secondary.opacity(0.12)),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .fixedSize()
+                .help(engine.isAutoRotateWrapperInstalled
+                    ? "agy PTY Auto-Rotate wrapper is active in ~/.zshrc — automatically rotates accounts and resumes sessions in the same terminal on quota exhaustion or tray switch. Click to uninstall."
+                    : "Enable agy PTY Auto-Rotate wrapper in ~/.zshrc & ~/.local/bin/agy-auto so agy automatically switches accounts and resumes in-place when quota runs out.")
             }
 
             Spacer()
