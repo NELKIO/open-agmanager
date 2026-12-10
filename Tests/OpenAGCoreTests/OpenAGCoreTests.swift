@@ -1463,6 +1463,14 @@ struct OpenAGCoreTests {
         #expect(TrayQuotaDisplayMode.iconOnly.next == .window5h)
     }
 
+    @Test("CLICredentialStore.buildSecurityUpdateCommand omits -A to prevent repeated macOS Keychain ACL prompts")
+    func cliCredentialStoreSecurityCommandOmitsDashA() {
+        let cmd = CLICredentialStore.buildSecurityUpdateCommand(encodedValue: "go-keyring-base64:dGVzdA==")
+        #expect(cmd == "add-generic-password -U -s gemini -a antigravity -w go-keyring-base64:dGVzdA==\n")
+        #expect(!cmd.contains(" -A"))
+        #expect(!cmd.contains("-A\n"))
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {

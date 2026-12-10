@@ -1,5 +1,4 @@
 import Foundation
-import Security
 
 public enum CLICredentialError: LocalizedError, Sendable {
     case securityFailed(String)
@@ -175,31 +174,39 @@ public enum CLICredentialStore {
         return nil
     }
 
-    // MARK: - macOS Keychain Operations (native Security.framework — never passes secrets in argv)
+    // MARK: - macOS Keychain Operations (matches agy / go-keyring `/usr/bin/security` ACL — zero prompts, never passes secrets in argv)
+
+    public static func buildSecurityUpdateCommand(encodedValue: String) -> String {
+        // Match `agy` CLI (`go-keyring`)'s exact command WITHOUT `-A`:
+        // passing `-A` calls `SecKeychainItemSetAccess` and triggers a mandatory macOS Keychain
+        // password dialog on every single switch. Because `agy` itself reads the item via
+        // `/usr/bin/security find-generic-password`, keeping the item under `/usr/bin/security`'s
+        // default Apple-signed ACL avoids all prompts for both switching and `agy` CLI reads.
+        return "add-generic-password -U -s \(keychainService) -a \(keychainAccount) -w \(encodedValue)\n"
+    }
 
     public static func readCurrentCLICredentials(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> CLICredentialSnapshot? {
-        // Check local ~/.gemini credential files first to avoid triggering a macOS Keychain prompt on startup.
+        // Check local ~/.gemini credential files first to avoid spawning any process on startup.
         if let local = readLocalFileCredentials(homeDirectory: homeDirectory) {
             return local
         }
-        let query: [String: Any] = [
-            kSecClass as String: kSecClassGenericPassword,
-            kSecAttrService as String: keychainService,
-            kSecAttrAccount as String: keychainAccount,
-            kSecReturnData as String: true,
-            kSecMatchLimit as String: kSecMatchLimitOne
-        ]
-        var result: AnyObject?
-        let status = SecItemCopyMatching(query as CFDictionary, &result)
-        if status == errSecSuccess,
-           let data = result as? Data,
-           let secret = String(data: data, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           !secret.isEmpty,
-           let decoded = try? decodeGoKeyringValue(secret),
-           let snap = try? parseCredentialPayload(decoded) {
-            return snap
+        // Fallback: read via `/usr/bin/security` (same Apple-signed binary `agy` / `go-keyring` uses),
+        // passing only non-secret service/account identifiers so no ACL mismatch prompt is triggered.
+        let res = SystemOps.runProcess("/usr/bin/security", arguments: [
+            "find-generic-password",
+            "-s", keychainService,
+            "-a", keychainAccount,
+            "-w"
+        ], timeout: 4)
+        if res.exitCode == 0 {
+            let secret = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !secret.isEmpty,
+               let decoded = try? decodeGoKeyringValue(secret),
+               let snap = try? parseCredentialPayload(decoded) {
+                return snap
+            }
         }
         return nil
     }
@@ -211,11 +218,18 @@ public enum CLICredentialStore {
         let payload = try buildKeyringJSONPayload(token: account.token)
         let encoded = encodeGoKeyringValue(payload)
 
-        // Use `/usr/bin/security -i` via stdin so the secret never appears in process argv,
-        // `-U` updates atomically without deleting an existing working credential first,
-        // and `-A` allows ad-hoc patched `agy` CLI to read the Keychain item without prompts.
-        let cmd = "add-generic-password -U -a \(keychainAccount) -s \(keychainService) -w \(encoded) -A\n"
-        let res = SystemOps.runProcess("/usr/bin/security", arguments: ["-i"], stdin: Data(cmd.utf8), timeout: 15)
+        // Pass the secret via stdin to `/usr/bin/security -i` so it never appears in process argv,
+        // and omit `-A` so macOS never prompts to modify the Keychain item's ACL.
+        let cmd = buildSecurityUpdateCommand(encodedValue: encoded)
+        var res = SystemOps.runProcess("/usr/bin/security", arguments: ["-i"], stdin: Data(cmd.utf8), timeout: 15)
+        if res.exitCode != 0 {
+            // If a legacy item exists with a conflicting ACL owned by another binary, recreate cleanly
+            // under `/usr/bin/security` (still without `-A`) so future switches are prompt-free.
+            let recreateCmd =
+                "delete-generic-password -s \(keychainService) -a \(keychainAccount)\n"
+                + "add-generic-password -s \(keychainService) -a \(keychainAccount) -w \(encoded)\n"
+            res = SystemOps.runProcess("/usr/bin/security", arguments: ["-i"], stdin: Data(recreateCmd.utf8), timeout: 15)
+        }
         if res.exitCode != 0 {
             let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw CLICredentialError.securityFailed(errText.isEmpty ? "security -i exited with \(res.exitCode)" : errText)
