@@ -64,14 +64,62 @@ public enum CLIWrapperArgBuilder {
         return nil
     }
 
+    /// Extracts explicit `--model` and `--effort` values from CLI arguments (if provided).
+    public static func extractModelAndEffort(from args: [String]) -> (model: String?, effort: String?) {
+        var model: String? = nil
+        var effort: String? = nil
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            if a == "--model" {
+                if i + 1 < args.count {
+                    let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !v.isEmpty && !v.hasPrefix("-") { model = v }
+                }
+                i += 2; continue
+            }
+            if a.hasPrefix("--model=") {
+                let v = String(a.dropFirst("--model=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !v.isEmpty { model = v }
+                i += 1; continue
+            }
+            if a == "--effort" {
+                if i + 1 < args.count {
+                    let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !v.isEmpty && !v.hasPrefix("-") { effort = v }
+                }
+                i += 2; continue
+            }
+            if a.hasPrefix("--effort=") {
+                let v = String(a.dropFirst("--effort=".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !v.isEmpty { effort = v }
+                i += 1; continue
+            }
+            i += 1
+        }
+        if let m = model, effort == nil {
+            let parsed = UsageEvent.parseModelAndEffort(m)
+            if let eff = parsed.effort {
+                model = parsed.baseModel
+                effort = eff
+            }
+        }
+        return (model, effort)
+    }
+
     /// Builds arguments for seamlessly respawning `agy` inside the same PTY after an account switch.
-    /// Preserves session options (`--model`, `--effort`, `--mode`, `--add-dir`, etc.) while replacing
-    /// any previous resume/continue/initial-prompt flags cleanly.
+    /// Preserves session options (`--mode`, `--agent`, `--add-dir`, etc.), applies the live session's
+    /// active `--model` / `--effort` so mid-session `/model` changes are never lost on resume, and
+    /// replaces any previous resume/continue/initial-prompt flags cleanly.
     public static func buildResumeArguments(
         originalArgs: [String],
         conversationId: String?,
-        autoContinuePrompt: String?
+        autoContinuePrompt: String?,
+        overrideModel: String? = nil,
+        overrideEffort: String? = nil
     ) -> [String] {
+        let stripModel = (overrideModel?.isEmpty == false)
+        let stripEffort = stripModel || (overrideEffort?.isEmpty == false)
         var out: [String] = []
         var i = 0
         while i < originalArgs.count {
@@ -93,8 +141,38 @@ public enum CLIWrapperArgBuilder {
                 i += 1
                 continue
             }
+            if stripModel && a == "--model" {
+                i += (i + 1 < originalArgs.count ? 2 : 1)
+                continue
+            }
+            if stripModel && a.hasPrefix("--model=") {
+                i += 1
+                continue
+            }
+            if stripEffort && a == "--effort" {
+                i += (i + 1 < originalArgs.count ? 2 : 1)
+                continue
+            }
+            if stripEffort && a.hasPrefix("--effort=") {
+                i += 1
+                continue
+            }
             out.append(a)
             i += 1
+        }
+
+        if let m = overrideModel?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+            out.append("--model")
+            out.append(m)
+            if let eff = overrideEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+               !eff.isEmpty,
+               !m.lowercased().contains("orchestrator") {
+                out.append("--effort")
+                out.append(eff)
+            }
+        } else if let eff = overrideEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !eff.isEmpty {
+            out.append("--effort")
+            out.append(eff)
         }
 
         if let conv = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines), !conv.isEmpty {
@@ -222,6 +300,58 @@ public enum CLIQuotaErrorClassifier {
         let cleaned = token.trimmingCharacters(in: .whitespacesAndNewlines)
         return cleaned.isEmpty ? nil : cleaned
     }
+
+    /// Detects active model & effort from `agy`'s bottom TUI status line (e.g. `auto · Gemini 4 Hydrogen · low`
+    /// or `Claude Opus 5.5 · high`), catching in-session `/model` changes even before the next turn runs.
+    public static func parseTUIStatusBarModelAndEffort(from ansiStrippedChunk: String) -> (model: String, effort: String?)? {
+        let validEfforts = Set(["low", "medium", "high", "xhigh", "max"])
+        let knownLabels: [(needle: String, slug: String, supportsEffort: Bool)] = [
+            ("gemini 4 neon", "gemini-4-neon", true),
+            ("gemini 4 carbon", "gemini-4-carbon", true),
+            ("gemini 4 hydrogen", "gemini-4-hydrogen", true),
+            ("gemini 3 flash", "gemini-3-flash", true),
+            ("claude opus 5.5", "claude-opus-5-5", true),
+            ("claude sonnet 5.5", "claude-sonnet-5-5", true),
+            ("orchestrator (neon)", "gemini-pro-orchestrator-neon", false),
+            ("orchestrator (carbon)", "gemini-pro-orchestrator", false),
+            ("orchestrator (argon)", "gemini-pro-orchestrator-argon", false)
+        ]
+
+        // Scan lines bottom-up so the newest status bar wins
+        for rawLine in ansiStrippedChunk.split(whereSeparator: \.isNewline).reversed() {
+            let line = rawLine.trimmingCharacters(in: .whitespaces)
+            guard line.contains("·") else { continue }
+            // Split segments on middle dot `·`
+            let parts = line.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
+            guard parts.count >= 2 else { continue }
+            for idx in 0..<parts.count {
+                let lowerPart = parts[idx].lowercased()
+                for spec in knownLabels {
+                    let exactOrSuffix: Bool
+                    if lowerPart == spec.needle {
+                        exactOrSuffix = true
+                    } else if lowerPart.hasSuffix(spec.needle),
+                              let prefixEnd = lowerPart.index(lowerPart.endIndex, offsetBy: -spec.needle.count, limitedBy: lowerPart.startIndex),
+                              prefixEnd > lowerPart.startIndex,
+                              lowerPart[lowerPart.index(before: prefixEnd)].isWhitespace {
+                        exactOrSuffix = true
+                    } else {
+                        exactOrSuffix = false
+                    }
+                    guard exactOrSuffix else { continue }
+                    var eff: String? = nil
+                    if spec.supportsEffort, idx + 1 < parts.count {
+                        let nextWord = parts[idx + 1].split(whereSeparator: \.isWhitespace).first.map(String.init)?.lowercased() ?? ""
+                        if validEfforts.contains(nextWord) {
+                            eff = nextWord
+                        }
+                    }
+                    return (spec.slug, eff)
+                }
+            }
+        }
+        return nil
+    }
 }
 
 // MARK: - Live Conversation SQLite Monitor (Read-Only)
@@ -229,6 +359,7 @@ public enum CLIQuotaErrorClassifier {
 public struct CLILatestGenRow: Equatable, Sendable {
     public let rowIdx: Int
     public let model: String?
+    public let effort: String?
     public let error: String?
 }
 
@@ -376,15 +507,15 @@ public enum CLIConversationMonitor {
         guard sqlite3_step(s) == SQLITE_ROW else { return nil }
         let idx = Int(sqlite3_column_int64(s, 0))
         guard let ptr = sqlite3_column_blob(s, 1) else {
-            return CLILatestGenRow(rowIdx: idx, model: nil, error: nil)
+            return CLILatestGenRow(rowIdx: idx, model: nil, effort: nil, error: nil)
         }
         let len = Int(sqlite3_column_bytes(s, 1))
         guard len > 0 else {
-            return CLILatestGenRow(rowIdx: idx, model: nil, error: nil)
+            return CLILatestGenRow(rowIdx: idx, model: nil, effort: nil, error: nil)
         }
         let blob = Data(bytes: ptr, count: len)
-        let extracted = AntigravityCLIStatsReader.extractGenErrorAndModel(from: blob)
-        return CLILatestGenRow(rowIdx: idx, model: extracted.model, error: extracted.error)
+        let extracted = AntigravityCLIStatsReader.extractGenModelEffortAndError(from: blob)
+        return CLILatestGenRow(rowIdx: idx, model: extracted.baseModel, effort: extracted.effort, error: extracted.error)
     }
 }
 

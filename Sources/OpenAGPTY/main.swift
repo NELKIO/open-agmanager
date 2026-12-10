@@ -2,6 +2,9 @@ import Darwin
 import Foundation
 import OpenAGCore
 
+@_silgen_name("proc_listchildpids")
+private func c_proc_listchildpids(_ ppid: Int32, _ buffer: UnsafeMutableRawPointer?, _ buffersize: Int32) -> Int32
+
 // MARK: - Async-Signal-Safe Self-Pipes & Terminal Restore
 
 private nonisolated(unsafe) var gOrigTermios = termios()
@@ -37,8 +40,9 @@ private func installSignalHandlers() {
 
 // MARK: - Low-Level Helpers
 
-private func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int) {
+private func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int, maxWaitMs: Int = 1000) {
     var written = 0
+    let deadline = Date().timeIntervalSince1970 + Double(maxWaitMs) / 1000.0
     while written < count {
         let n = Darwin.write(fd, bytes.advanced(by: written), count - written)
         if n > 0 {
@@ -46,21 +50,55 @@ private func writeAll(fd: Int32, bytes: UnsafeRawPointer, count: Int) {
         } else if errno == EINTR {
             continue
         } else if errno == EAGAIN || errno == EWOULDBLOCK {
+            let remainingMs = Int((deadline - Date().timeIntervalSince1970) * 1000.0)
+            if remainingMs <= 0 { break }
             var pfd = pollfd(fd: fd, events: Int16(POLLOUT), revents: 0)
-            _ = poll(&pfd, 1, 50)
+            let rc = poll(&pfd, 1, Int32(min(50, remainingMs)))
+            if rc > 0 && (pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 {
+                break
+            }
         } else {
             break
         }
     }
 }
 
-private func writeStdout(_ string: String) {
+private func writeStdout(_ string: String, maxWaitMs: Int = 500) {
     let data = Data(string.utf8)
     data.withUnsafeBytes { raw in
         if let base = raw.baseAddress {
-            writeAll(fd: STDOUT_FILENO, bytes: base, count: data.count)
+            writeAll(fd: STDOUT_FILENO, bytes: base, count: data.count, maxWaitMs: maxWaitMs)
         }
     }
+}
+
+/// Recursively lists all live descendant PIDs of `rootPID` using macOS `proc_listchildpids` (zero subprocesses).
+private func collectDescendantPIDs(rootPID: pid_t) -> [pid_t] {
+    var visited = Set<pid_t>([rootPID])
+    var result: [pid_t] = []
+    var queue: [pid_t] = [rootPID]
+    var buf = [Int32](repeating: 0, count: 128)
+
+    while !queue.isEmpty {
+        let cur = queue.removeFirst()
+        let rawCount = c_proc_listchildpids(cur, &buf, Int32(buf.count * MemoryLayout<Int32>.size))
+        guard rawCount > 0 else { continue }
+        let count = Int(rawCount)
+        for i in 0..<min(count, buf.count) {
+            let child = pid_t(buf[i])
+            if child > 1 && visited.insert(child).inserted {
+                result.append(child)
+                queue.append(child)
+            }
+        }
+    }
+    return result
+}
+
+private func isProcessAlive(_ pid: pid_t) -> Bool {
+    guard pid > 1 else { return false }
+    if kill(pid, 0) == 0 { return true }
+    return errno == EPERM
 }
 
 private func setNonBlocking(_ fd: Int32) {
@@ -340,24 +378,32 @@ private func spawnInPTY(executablePath: String, args: [String]) -> SpawnedChild?
     return SpawnedChild(pid: pid, masterFD: masterFD)
 }
 
-/// Gracefully stops child `agy` so it flushes SQLite WAL and cleans up its TUI state before resume.
-private func stopChildGracefully(_ child: SpawnedChild) {
-    // Send SIGTERM to the child's process group (and pid)
+/// Gracefully stops child `agy` so it flushes SQLite WAL and cleans up its TUI state & workers before resume.
+/// Also collects all descendant PIDs (including background tool processes in separate process groups) so
+/// zero orphan processes survive even if `SIGKILL` fallback is needed.
+private func stopChildGracefully(_ child: SpawnedChild, flushStdout: Bool = true) {
+    var trackedDescendants = Set(collectDescendantPIDs(rootPID: child.pid))
+
+    // Send SIGTERM to the child's process group (and pid) so agy runs its graceful shutdown + WAL checkpoint
     _ = kill(-child.pid, SIGTERM)
     _ = kill(child.pid, SIGTERM)
 
-    let deadline = Date().timeIntervalSince1970 + 2.0
+    let deadline = Date().timeIntervalSince1970 + 3.0
     var status: Int32 = 0
     var exited = false
     var buf = [UInt8](repeating: 0, count: 4096)
 
     while Date().timeIntervalSince1970 < deadline {
-        // Drain any remaining terminal cleanup bytes from child
+        // Capture any newly spawned children while waiting
+        for d in collectDescendantPIDs(rootPID: child.pid) {
+            trackedDescendants.insert(d)
+        }
+        // Drain any remaining terminal cleanup bytes from child (strictly time-bounded so we never hang!)
         var pfd = pollfd(fd: child.masterFD, events: Int16(POLLIN), revents: 0)
         if poll(&pfd, 1, 50) > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
             let n = Darwin.read(child.masterFD, &buf, buf.count)
-            if n > 0 {
-                writeAll(fd: STDOUT_FILENO, bytes: buf, count: n)
+            if n > 0 && flushStdout {
+                writeAll(fd: STDOUT_FILENO, bytes: buf, count: n, maxWaitMs: 60)
             }
         }
         let w = waitpid(child.pid, &status, WNOHANG)
@@ -368,14 +414,44 @@ private func stopChildGracefully(_ child: SpawnedChild) {
     }
 
     if !exited {
+        for d in collectDescendantPIDs(rootPID: child.pid) {
+            trackedDescendants.insert(d)
+        }
         _ = kill(-child.pid, SIGKILL)
         _ = kill(child.pid, SIGKILL)
         _ = waitpid(child.pid, &status, 0)
     }
+
+    // Ensure no background / grandchild process (e.g. separate PGID tool worker) survived
+    let survivors = trackedDescendants.filter { isProcessAlive($0) }
+    if !survivors.isEmpty {
+        for pid in survivors {
+            let pgid = getpgid(pid)
+            if pgid == pid && pgid > 1 {
+                _ = kill(-pgid, SIGTERM)
+            }
+            _ = kill(pid, SIGTERM)
+        }
+        let graceEnd = Date().timeIntervalSince1970 + 0.4
+        while Date().timeIntervalSince1970 < graceEnd {
+            if survivors.allSatisfy({ !isProcessAlive($0) }) { break }
+            usleep(40_000)
+        }
+        for pid in survivors where isProcessAlive(pid) {
+            let pgid = getpgid(pid)
+            if pgid == pid && pgid > 1 {
+                _ = kill(-pgid, SIGKILL)
+            }
+            _ = kill(pid, SIGKILL)
+        }
+    }
+
     close(child.masterFD)
     gActiveChildPID = -1
-    // Reset mouse tracking, bracketed paste, alternate screen if stuck, and show cursor
-    writeStdout("\u{1B}[?1000l\u{1B}[?1002l\u{1B}[?1003l\u{1B}[?1006l\u{1B}[?2004l\u{1B}[?1049l\u{1B}[?25h\u{1B}[0m")
+    if flushStdout {
+        // Reset mouse tracking, bracketed paste, alternate screen if stuck, and show cursor
+        writeStdout("\u{1B}[?1000l\u{1B}[?1002l\u{1B}[?1003l\u{1B}[?1006l\u{1B}[?2004l\u{1B}[?1049l\u{1B}[?25h\u{1B}[0m", maxWaitMs: 120)
+    }
 }
 
 // MARK: - Wrapper Management Subcommands
@@ -463,9 +539,12 @@ private func runMain() -> Int32 {
     let credURL = FileManager.default.homeDirectoryForCurrentUser
         .appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token")
 
+    let initialModelEffort = CLIWrapperArgBuilder.extractModelAndEffort(from: userArgs)
+    var activeSessionModel: String? = initialModelEffort.model
+    var activeSessionEffort: String? = initialModelEffort.effort
     var trackedConversationId = CLIWrapperArgBuilder.extractExplicitConversationId(from: userArgs)
     var currentArgs = userArgs
-    var sessionRefreshToken = CLICredentialStore.readLocalFileCredentials()?.refreshToken
+    var sessionRefreshToken = CLICredentialStore.readCurrentCLICredentials()?.refreshToken
     var lastCredMtime: TimeInterval = ((try? FileManager.default.attributesOfItem(atPath: credURL.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
 
     // Exhausted account cooldown tracking & anti-loop rate limiter
@@ -482,11 +561,16 @@ private func runMain() -> Int32 {
         var lastHandledGenIdx = -1
 
         // If resuming an existing conversation, record its current highest gen_metadata idx
-        // so old historical errors from prior turns never re-trigger rotation!
+        // so old historical errors from prior turns never re-trigger rotation, and capture
+        // its last model/effort if none was set yet.
         if let convId = trackedConversationId {
             let dbURL = convDir.appendingPathComponent("\(convId).db")
             if let existing = CLIConversationMonitor.latestGenRow(in: dbURL) {
                 lastHandledGenIdx = existing.rowIdx
+                if activeSessionModel == nil, let m = existing.model {
+                    activeSessionModel = m
+                    activeSessionEffort = existing.effort
+                }
             }
             lastGenFingerprint = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
         }
@@ -498,6 +582,8 @@ private func runMain() -> Int32 {
         }
 
         var ptyOutputTail = ""
+        var ptyTriggerArmed = false
+        var userHasTypedInSession = false
         var pendingPTYTrigger: (trigger: CLIAutoRotateTrigger, detectedAt: TimeInterval)? = nil
         var lastMonitorCheck = spawnStart
         var finalExitCode: Int32 = 0
@@ -526,33 +612,51 @@ private func runMain() -> Int32 {
             // 2. External termination signal (SIGTERM / SIGHUP)
             if ready > 0 && (pollfds[3].revents & Int16(POLLIN)) != 0 {
                 let sig = drainPipe(termPipe.readFD) ?? UInt8(SIGTERM)
-                stopChildGracefully(child)
+                stopChildGracefully(child, flushStdout: false)
                 return 128 + Int32(sig)
             }
 
-            // 3. Forward user STDIN -> PTY master
+            // 3. Handle outer terminal close (STDIN POLLHUP/ERR/EOF) & forward STDIN -> PTY master
+            if ready > 0 && (pollfds[0].revents & Int16(POLLHUP | POLLERR | POLLNVAL)) != 0 && (pollfds[0].revents & Int16(POLLIN)) == 0 {
+                stopChildGracefully(child, flushStdout: false)
+                return 0
+            }
             if ready > 0 && (pollfds[0].revents & Int16(POLLIN)) != 0 {
                 let n = Darwin.read(STDIN_FILENO, &ioBuf, ioBuf.count)
                 if n > 0 {
-                    writeAll(fd: child.masterFD, bytes: ioBuf, count: n)
+                    userHasTypedInSession = true
+                    writeAll(fd: child.masterFD, bytes: ioBuf, count: n, maxWaitMs: 500)
+                } else if n == 0 {
+                    stopChildGracefully(child, flushStdout: false)
+                    return 0
                 }
             }
 
-            // 4. Forward PTY master -> STDOUT + feed secondary quota detector
+            // 4. Forward PTY master -> STDOUT + live status bar model/effort + secondary quota detector
             if ready > 0 && (pollfds[1].revents & Int16(POLLIN)) != 0 {
                 let n = Darwin.read(child.masterFD, &ioBuf, ioBuf.count)
                 if n > 0 {
-                    writeAll(fd: STDOUT_FILENO, bytes: ioBuf, count: n)
+                    writeAll(fd: STDOUT_FILENO, bytes: ioBuf, count: n, maxWaitMs: 1000)
                     if let chunk = String(bytes: ioBuf[0..<n], encoding: .utf8) {
                         let clean = CLIQuotaErrorClassifier.stripANSI(chunk)
                         if !clean.isEmpty {
-                            ptyOutputTail.append(clean)
-                            if ptyOutputTail.count > 4096 {
-                                ptyOutputTail = String(ptyOutputTail.suffix(2048))
+                            // Catch mid-session `/model` switches directly from agy's status line,
+                            // without letting a broken/Trial account's silent startup fallback overwrite
+                            // an explicit `--model` flag before the user has interacted!
+                            if (activeSessionModel == nil || userHasTypedInSession),
+                               let statusME = CLIQuotaErrorClassifier.parseTUIStatusBarModelAndEffort(from: clean) {
+                                activeSessionModel = statusME.model
+                                activeSessionEffort = statusME.effort
                             }
-                            if pendingPTYTrigger == nil,
-                               let trig = CLIQuotaErrorClassifier.classifyPTYOutput(ptyOutputTail) {
-                                pendingPTYTrigger = (trig, Date().timeIntervalSince1970)
+                            if ptyTriggerArmed {
+                                ptyOutputTail.append(clean)
+                                if ptyOutputTail.count > 4096 {
+                                    ptyOutputTail = String(ptyOutputTail.suffix(2048))
+                                }
+                                if pendingPTYTrigger == nil,
+                                   let trig = CLIQuotaErrorClassifier.classifyPTYOutput(ptyOutputTail) {
+                                    pendingPTYTrigger = (trig, Date().timeIntervalSince1970)
+                                }
                             }
                         }
                     }
@@ -569,11 +673,10 @@ private func runMain() -> Int32 {
 
             // Check if child exited (POLLHUP)
             if ready > 0 && (pollfds[1].revents & Int16(POLLHUP)) != 0 {
-                // Drain remaining bytes
                 while true {
                     let n = Darwin.read(child.masterFD, &ioBuf, ioBuf.count)
                     if n > 0 {
-                        writeAll(fd: STDOUT_FILENO, bytes: ioBuf, count: n)
+                        writeAll(fd: STDOUT_FILENO, bytes: ioBuf, count: n, maxWaitMs: 120)
                     } else {
                         break
                     }
@@ -591,13 +694,20 @@ private func runMain() -> Int32 {
             if now - lastMonitorCheck >= 0.35 {
                 lastMonitorCheck = now
 
+                // Arm secondary PTY output detector only after initial `--resume` history replay window (3.5s)
+                // so replayed historical quota errors on screen can never cause a false rotation loop!
+                if !ptyTriggerArmed && (now - spawnStart) >= 3.5 {
+                    ptyTriggerArmed = true
+                    ptyOutputTail = ""
+                }
+
                 // Reap child if already exited
                 var status: Int32 = 0
                 let w = waitpid(child.pid, &status, WNOHANG)
                 if w == child.pid {
                     while true {
                         let n = Darwin.read(child.masterFD, &ioBuf, ioBuf.count)
-                        if n > 0 { writeAll(fd: STDOUT_FILENO, bytes: ioBuf, count: n) } else { break }
+                        if n > 0 { writeAll(fd: STDOUT_FILENO, bytes: ioBuf, count: n, maxWaitMs: 120) } else { break }
                     }
                     close(child.masterFD)
                     gActiveChildPID = -1
@@ -624,24 +734,29 @@ private func runMain() -> Int32 {
                 if credMtime > lastCredMtime + 0.001 {
                     lastCredMtime = credMtime
                     if let snap = CLICredentialStore.readLocalFileCredentials(),
-                       !snap.refreshToken.isEmpty,
-                       snap.refreshToken != sessionRefreshToken {
-                        sessionRefreshToken = snap.refreshToken
-                        let switchedEmail = AccountStore().load().accounts
-                            .first(where: { $0.token.refreshToken == snap.refreshToken })?.email ?? "new account"
-                        stopChildGracefully(child)
-                        writeStdout("\r\n\u{1B}[38;5;141m↻ Open AGManager\u{1B}[0m · switched active account to \u{1B}[1;32m\(switchedEmail)\u{1B}[0m · reloading session in place…\r\n")
-                        currentArgs = CLIWrapperArgBuilder.buildResumeArguments(
-                            originalArgs: userArgs,
-                            conversationId: trackedConversationId,
-                            autoContinuePrompt: nil
-                        )
-                        shouldRespawn = true
-                        break childLoop
+                       !snap.refreshToken.isEmpty {
+                        if sessionRefreshToken == nil {
+                            sessionRefreshToken = snap.refreshToken
+                        } else if snap.refreshToken != sessionRefreshToken {
+                            sessionRefreshToken = snap.refreshToken
+                            let switchedEmail = AccountStore().load().accounts
+                                .first(where: { $0.token.refreshToken == snap.refreshToken })?.email ?? "new account"
+                            stopChildGracefully(child)
+                            writeStdout("\r\n\u{1B}[38;5;141m↻ Open AGManager\u{1B}[0m · switched active account to \u{1B}[1;32m\(switchedEmail)\u{1B}[0m · reloading session in place…\r\n")
+                            currentArgs = CLIWrapperArgBuilder.buildResumeArguments(
+                                originalArgs: userArgs,
+                                conversationId: trackedConversationId,
+                                autoContinuePrompt: nil,
+                                overrideModel: activeSessionModel,
+                                overrideEffort: activeSessionEffort
+                            )
+                            shouldRespawn = true
+                            break childLoop
+                        }
                     }
                 }
 
-                // 5c. Check SQLite gen_metadata for quota exhaustion / verification block
+                // 5c. Check SQLite gen_metadata for live model/effort + quota exhaustion / verification block
                 var triggerFound: (trigger: CLIAutoRotateTrigger, failedModel: String?)? = nil
                 if let convId = trackedConversationId {
                     let dbURL = convDir.appendingPathComponent("\(convId).db")
@@ -651,9 +766,14 @@ private func runMain() -> Int32 {
                         if let row = CLIConversationMonitor.latestGenRow(in: dbURL),
                            row.rowIdx > lastHandledGenIdx {
                             lastHandledGenIdx = row.rowIdx
+                            let isErrorRow = (row.error != nil && !(row.error?.isEmpty ?? true))
+                            if let m = row.model, !m.isEmpty, (!isErrorRow || activeSessionModel == nil) {
+                                activeSessionModel = m
+                                activeSessionEffort = row.effort
+                            }
                             if let errStr = row.error,
                                let trig = CLIQuotaErrorClassifier.classifyGenMetadataError(errStr) {
-                                triggerFound = (trig, row.model)
+                                triggerFound = (trig, activeSessionModel ?? row.model)
                                 pendingPTYTrigger = nil
                             }
                         }
@@ -662,14 +782,13 @@ private func runMain() -> Int32 {
 
                 // 5d. Secondary PTY output detector (after 0.65s debounce so agy finishes writing WAL)
                 if triggerFound == nil, let pending = pendingPTYTrigger, now - pending.detectedAt >= 0.65 {
-                    triggerFound = (pending.trigger, nil)
+                    triggerFound = (pending.trigger, activeSessionModel)
                     pendingPTYTrigger = nil
                     ptyOutputTail = ""
                 }
 
                 // 5e. Execute Smart Auto-Rotation if triggered!
                 if let hit = triggerFound {
-                    // Prune expired exhausted records (10 min TTL) & rate-limit window (5 min)
                     exhaustedExpiry = exhaustedExpiry.filter { $0.value > now }
                     rotationTimestamps = rotationTimestamps.filter { now - $0 < 300 }
 
@@ -692,9 +811,10 @@ private func runMain() -> Int32 {
                             exhaustedExpiry[activeId] = now + 600
                         }
 
+                        let effectiveModel = hit.failedModel ?? activeSessionModel
                         let (outcome, errMsg) = pickAndSwitchNextAccount(
                             currentRefreshToken: sessionRefreshToken,
-                            failedModel: hit.failedModel,
+                            failedModel: effectiveModel,
                             exhaustedIds: Set(exhaustedExpiry.keys)
                         )
 
@@ -707,8 +827,11 @@ private func runMain() -> Int32 {
                             stopChildGracefully(child)
                             let prevStr = outcome.previousEmail ?? "current account"
                             let pctStr = outcome.nextAccount.quota != nil ? " (\(outcome.quotaPercent)%)" : ""
+                            let modelDesc = activeSessionModel.map { m in
+                                activeSessionEffort.map { " · \(m) (\($0))" } ?? " · \(m)"
+                            } ?? ""
                             writeStdout(
-                                "\r\n\u{1B}[38;5;141m↻ Open AGManager\u{1B}[0m · \(reasonLabel) on \u{1B}[2m\(prevStr)\u{1B}[0m → switched to \u{1B}[1;32m\(outcome.nextAccount.email)\u{1B}[0m\u{1B}[32m\(pctStr)\u{1B}[0m · resuming…\r\n"
+                                "\r\n\u{1B}[38;5;141m↻ Open AGManager\u{1B}[0m · \(reasonLabel) on \u{1B}[2m\(prevStr)\u{1B}[0m → switched to \u{1B}[1;32m\(outcome.nextAccount.email)\u{1B}[0m\u{1B}[32m\(pctStr)\u{1B}[0m\(modelDesc) · resuming…\r\n"
                             )
                             let continuePrompt: String? = (trackedConversationId != nil && !autoContinueDisabled)
                                 ? "Continue from where you left off."
@@ -716,7 +839,9 @@ private func runMain() -> Int32 {
                             currentArgs = CLIWrapperArgBuilder.buildResumeArguments(
                                 originalArgs: userArgs,
                                 conversationId: trackedConversationId,
-                                autoContinuePrompt: continuePrompt
+                                autoContinuePrompt: continuePrompt,
+                                overrideModel: activeSessionModel,
+                                overrideEffort: activeSessionEffort
                             )
                             shouldRespawn = true
                             break childLoop

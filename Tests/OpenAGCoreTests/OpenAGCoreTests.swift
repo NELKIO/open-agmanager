@@ -1501,13 +1501,34 @@ struct OpenAGCoreTests {
             "-i", "Continue from where you left off."
         ])
 
-        // Manual tray reload omits -i auto-continue
+        // Manual tray reload omits -i auto-continue and preserves live model/effort overrides
         let reloaded = CLIWrapperArgBuilder.buildResumeArguments(
-            originalArgs: ["--resume=old-id", "--mode", "auto"],
+            originalArgs: ["--resume=old-id", "--model", "gemini-4-neon", "--effort", "medium", "--mode", "auto"],
             conversationId: "conv-123",
-            autoContinuePrompt: nil
+            autoContinuePrompt: nil,
+            overrideModel: "claude-opus-5-5",
+            overrideEffort: "high"
         )
-        #expect(reloaded == ["--mode", "auto", "--resume", "conv-123"])
+        #expect(reloaded == ["--mode", "auto", "--model", "claude-opus-5-5", "--effort", "high", "--resume", "conv-123"])
+
+        // Extract model/effort from both split flags and suffixed model ID
+        let me1 = CLIWrapperArgBuilder.extractModelAndEffort(from: ["--model", "gemini-4-hydrogen-low"])
+        #expect(me1.model == "gemini-4-hydrogen")
+        #expect(me1.effort == "low")
+        let me2 = CLIWrapperArgBuilder.extractModelAndEffort(from: ["--model=claude-sonnet-5-5", "--effort=medium"])
+        #expect(me2.model == "claude-sonnet-5-5")
+        #expect(me2.effort == "medium")
+
+        // TUI status line parser handles both `auto · Model · effort` and right-aligned `shortcuts   Model · effort`
+        let bar1 = CLIQuotaErrorClassifier.parseTUIStatusBarModelAndEffort(from: "? for shortcuts     auto · Gemini 4 Hydrogen · low\n")
+        #expect(bar1?.model == "gemini-4-hydrogen")
+        #expect(bar1?.effort == "low")
+        let bar2 = CLIQuotaErrorClassifier.parseTUIStatusBarModelAndEffort(from: "esc to cancel     Claude Opus 5.5 · high")
+        #expect(bar2?.model == "claude-opus-5-5")
+        #expect(bar2?.effort == "high")
+        let bar3 = CLIQuotaErrorClassifier.parseTUIStatusBarModelAndEffort(from: "auto · Orchestrator (Neon)")
+        #expect(bar3?.model == "gemini-pro-orchestrator-neon")
+        #expect(bar3?.effort == nil)
 
         // 3. Error classifier & ANSI stripping
         let real429 = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 4h24m37s."
@@ -1562,7 +1583,8 @@ struct OpenAGCoreTests {
 
         let wsBlob = Data("file:///Users/demo/my-project".utf8)
         insertBlob("INSERT INTO trajectory_metadata_blob(id, data) VALUES (?, ?)", idx: 1, blob: wsBlob)
-        let f1 = pbString(19, "gemini-4-neon")
+        // Simulate real agy 429 error row where f1.19 is empty and only f1.21 carries the model + effort label!
+        let f1 = pbString(21, "Gemini 4 Neon (XHigh)")
         let genBlob = pbBytes(1, f1) + pbString(5, real429)
         insertBlob("INSERT INTO gen_metadata(idx, data) VALUES (?, ?)", idx: 7, blob: genBlob)
 
@@ -1571,6 +1593,7 @@ struct OpenAGCoreTests {
         let latest = CLIConversationMonitor.latestGenRow(in: dbURL)
         #expect(latest?.rowIdx == 7)
         #expect(latest?.model == "gemini-4-neon")
+        #expect(latest?.effort == "xhigh")
         #expect(latest?.error == real429)
 
         let detected = CLIConversationMonitor.detectActiveConversationId(

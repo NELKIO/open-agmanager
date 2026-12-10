@@ -459,6 +459,11 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
 
     private static func normalizeDisplayLabelToSlug(_ label: String) -> String {
         let lower = label.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
+        if lower.contains("orchestrator") {
+            if lower.contains("neon") { return "gemini-pro-orchestrator-neon" }
+            if lower.contains("argon") { return "gemini-pro-orchestrator-argon" }
+            return "gemini-pro-orchestrator"
+        }
         if lower.contains("gemini 4 neon") { return "gemini-4-neon" }
         if lower.contains("gemini 4 carbon") { return "gemini-4-carbon" }
         if lower.contains("gemini 4 hydrogen") { return "gemini-4-hydrogen" }
@@ -487,7 +492,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
 
     // MARK: - Lightweight Gen Error Extractor (used by PTY auto-rotate monitor)
 
-    static func extractGenErrorAndModel(from blob: Data) -> (model: String?, error: String?) {
+    static func extractGenModelEffortAndError(from blob: Data) -> (baseModel: String?, effort: String?, error: String?) {
         var f1Data: Data?
         var topError: String?
         for field in parseProtobufFields(blob) {
@@ -500,7 +505,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             default: break
             }
         }
-        var rawModel: String?
+        var rawModel19: String?
+        var displayLabel21: String?
         var nestedError: String?
         if let f1 = f1Data {
             for field in parseProtobufFields(f1) {
@@ -515,13 +521,29 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                     }
                 case (19, 2):
                     if let s = String(data: field.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
-                        rawModel = s
+                        rawModel19 = s
+                    }
+                case (21, 2):
+                    if let s = String(data: field.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
+                        displayLabel21 = s
                     }
                 default: break
                 }
             }
         }
-        return (rawModel, topError ?? nestedError)
+        var resolvedModel: String? = nil
+        var resolvedEffort: String? = nil
+        if rawModel19 != nil || displayLabel21 != nil {
+            let resolved = resolveModelAndEffort(rawModel19: rawModel19, displayLabel21: displayLabel21)
+            if resolved.baseModel != "antigravity-unknown" && !resolved.baseModel.isEmpty {
+                resolvedModel = resolved.baseModel
+                // Orchestrator variants encode tier in their slug and do not take an --effort flag
+                if !resolved.baseModel.contains("orchestrator") {
+                    resolvedEffort = resolved.effort
+                }
+            }
+        }
+        return (resolvedModel, resolvedEffort, topError ?? nestedError)
     }
 
     // MARK: - Low-Level Protobuf Primitives
