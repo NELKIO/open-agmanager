@@ -298,6 +298,41 @@ public struct AccountQuota: Codable, Equatable, Sendable {
     }
 }
 
+public enum TrayQuotaDisplayMode: String, CaseIterable, Identifiable, Sendable {
+    public static let storageKey = "trayQuotaDisplayMode"
+
+    case window5h = "5h"
+    case effective = "min"
+    case dual = "dual"
+    case iconOnly = "off"
+
+    public var id: String { rawValue }
+
+    public var shortLabel: String {
+        switch self {
+        case .window5h: return "5h"
+        case .effective: return "Min"
+        case .dual: return "5h/7d"
+        case .iconOnly: return "Off"
+        }
+    }
+
+    public var helpDescription: String {
+        switch self {
+        case .window5h: return "Menu bar shows active account's 5h window remaining % (click to switch)"
+        case .effective: return "Menu bar shows effective remaining % — lowest of 5h & 7d (click to switch)"
+        case .dual: return "Menu bar shows both 5h / 7d remaining % (click to switch)"
+        case .iconOnly: return "Menu bar shows icon only (click to show remaining %)"
+        }
+    }
+
+    public var next: TrayQuotaDisplayMode {
+        let all = Self.allCases
+        guard let idx = all.firstIndex(of: self) else { return .window5h }
+        return all[(idx + 1) % all.count]
+    }
+}
+
 public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
     public var id: String
     public var email: String
@@ -431,6 +466,51 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
             return quota.models.map(\.percentage).max() ?? 0
         }
         return 0
+    }
+
+    /// Returns `(window5h, weekly7d, effective)` remaining percentages (0..100) for the primary quota group (preferring Gemini).
+    public var primaryWindowPercentages: (window5h: Int?, weekly7d: Int?, effective: Int?) {
+        guard let quota, !quota.isForbidden, !quota.needsVerification else { return (nil, nil, nil) }
+        if !quota.quotaGroups.isEmpty {
+            let primaryGroup = quota.quotaGroups.first(where: { $0.displayName.lowercased().contains("gemini") })
+                ?? quota.quotaGroups.first
+            guard let group = primaryGroup, !group.buckets.isEmpty else { return (nil, nil, nil) }
+            let ordered = group.orderedBuckets
+            let bucket5h = ordered.first(where: { $0.shortWindowLabel == "5h" }) ?? ordered.first
+            let bucket7d = ordered.first(where: { $0.shortWindowLabel == "7d" })
+            let effective = group.buckets.map(\.percentage).min()
+            return (bucket5h?.percentage, bucket7d?.percentage, effective)
+        }
+        if !quota.models.isEmpty {
+            let pct = quota.models.map(\.percentage).max()
+            return (pct, nil, pct)
+        }
+        return (nil, nil, nil)
+    }
+
+    /// Compact menu bar label text for the macOS tray (e.g. `"84%"`, `"84/67%"`, or `nil` when hidden/unavailable).
+    public func trayQuotaText(mode: TrayQuotaDisplayMode = .window5h) -> String? {
+        guard mode != .iconOnly else { return nil }
+        if let err = lastError, !err.isEmpty { return nil }
+        let w = primaryWindowPercentages
+        switch mode {
+        case .iconOnly:
+            return nil
+        case .window5h:
+            // If the weekly cap is completely exhausted (0%), avoid displaying a misleading 100% 5h window.
+            if let w7 = w.weekly7d, w7 == 0 { return "0%" }
+            guard let pct = w.window5h ?? w.effective else { return nil }
+            return "\(pct)%"
+        case .effective:
+            guard let pct = w.effective ?? w.window5h else { return nil }
+            return "\(pct)%"
+        case .dual:
+            if let w5 = w.window5h, let w7 = w.weekly7d {
+                return "\(w5)/\(w7)%"
+            }
+            guard let pct = w.window5h ?? w.effective else { return nil }
+            return "\(pct)%"
+        }
     }
 
     public var isHealthyForUse: Bool {

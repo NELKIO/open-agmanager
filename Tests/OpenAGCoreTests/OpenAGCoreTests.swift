@@ -1393,6 +1393,76 @@ struct OpenAGCoreTests {
         #expect(UsageAnalytics.formatRelativeTime(timestamp: nowSec - 3 * 86_400, now: now) == "3d ago")
     }
 
+    @Test("TrayQuotaDisplayMode and ManagedAccount.trayQuotaText handle 5h, effective min, dual, weekly depletion, and errors")
+    func trayQuotaFormatting() {
+        let tok = OAuthTokenData(accessToken: "at", refreshToken: "1//rt")
+        let activeQuota = AccountQuota(
+            quotaGroups: [
+                QuotaGroup(displayName: "Gemini Models", buckets: [
+                    QuotaBucket(bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.67, resetTime: ""),
+                    QuotaBucket(bucketId: "gemini-5h", window: "5h", remainingFraction: 0.84, resetTime: "")
+                ]),
+                QuotaGroup(displayName: "Claude and GPT models", buckets: [
+                    QuotaBucket(bucketId: "3p-5h", window: "5h", remainingFraction: 0.99, resetTime: "")
+                ])
+            ],
+            subscriptionTier: "PRO"
+        )
+        let acc = ManagedAccount(email: "user@example.com", token: tok, quota: activeQuota)
+        #expect(acc.primaryWindowPercentages.window5h == 84)
+        #expect(acc.primaryWindowPercentages.weekly7d == 67)
+        #expect(acc.primaryWindowPercentages.effective == 67)
+        #expect(acc.trayQuotaText(mode: .window5h) == "84%")
+        #expect(acc.trayQuotaText(mode: .effective) == "67%")
+        #expect(acc.trayQuotaText(mode: .dual) == "84/67%")
+        #expect(acc.trayQuotaText(mode: .iconOnly) == nil)
+
+        // When weekly cap is 0%, 5h mode must not mislead with 100%
+        let depletedWeekly = ManagedAccount(
+            email: "empty@example.com",
+            token: tok,
+            quota: AccountQuota(quotaGroups: [
+                QuotaGroup(displayName: "Gemini Models", buckets: [
+                    QuotaBucket(bucketId: "gemini-weekly", window: "weekly", remainingFraction: 0.0, resetTime: ""),
+                    QuotaBucket(bucketId: "gemini-5h", window: "5h", remainingFraction: 1.0, resetTime: "")
+                ])
+            ])
+        )
+        #expect(depletedWeekly.trayQuotaText(mode: .window5h) == "0%")
+        #expect(depletedWeekly.trayQuotaText(mode: .effective) == "0%")
+        #expect(depletedWeekly.trayQuotaText(mode: .dual) == "100/0%")
+
+        // Model-only fallback
+        let modelOnly = ManagedAccount(
+            email: "models@example.com",
+            token: tok,
+            quota: AccountQuota(models: [
+                ModelQuota(name: "gemini-4-hydrogen", percentage: 73),
+                ModelQuota(name: "gemini-3-flash", percentage: 50)
+            ])
+        )
+        #expect(modelOnly.trayQuotaText(mode: .window5h) == "73%")
+        #expect(modelOnly.trayQuotaText(mode: .dual) == "73%")
+
+        // Error / verification / forbidden return nil (icon only)
+        let verifyAcc = ManagedAccount(
+            email: "verify@example.com",
+            token: tok,
+            quota: AccountQuota(validationRequired: true)
+        )
+        #expect(verifyAcc.trayQuotaText(mode: .window5h) == nil)
+
+        var errAcc = acc
+        errAcc.lastError = "Network timeout"
+        #expect(errAcc.trayQuotaText(mode: .window5h) == nil)
+
+        // Mode cycling covers all cases and wraps around
+        #expect(TrayQuotaDisplayMode.window5h.next == .effective)
+        #expect(TrayQuotaDisplayMode.effective.next == .dual)
+        #expect(TrayQuotaDisplayMode.dual.next == .iconOnly)
+        #expect(TrayQuotaDisplayMode.iconOnly.next == .window5h)
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {

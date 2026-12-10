@@ -106,7 +106,7 @@ enum DemoScreenshotRenderer {
 
         renderView(
             menuCard,
-            size: CGSize(width: 364, height: 438),
+            size: CGSize(width: 364, height: 454),
             to: outURL.appendingPathComponent("menubar.png")
         )
 

@@ -8,6 +8,11 @@ struct MenuBarView: View {
     var launchAtLoginOverride: Bool? = nil
     @Environment(\.openWindow) private var openWindow
     @State private var launchAtLogin: Bool = SystemOps.isLaunchAtLoginEnabled()
+    @AppStorage(TrayQuotaDisplayMode.storageKey) private var trayDisplayModeRaw: String = TrayQuotaDisplayMode.window5h.rawValue
+
+    private var trayDisplayMode: TrayQuotaDisplayMode {
+        TrayQuotaDisplayMode(rawValue: trayDisplayModeRaw) ?? .window5h
+    }
 
     var body: some View {
         VStack(alignment: .leading, spacing: 10) {
@@ -82,6 +87,26 @@ struct MenuBarView: View {
                     .tracking(0.6)
                     .foregroundStyle(.secondary)
                 Spacer()
+                Button {
+                    trayDisplayModeRaw = trayDisplayMode.next.rawValue
+                } label: {
+                    HStack(spacing: 3) {
+                        Image(systemName: "menubar.rectangle")
+                            .font(.system(size: 8.5, weight: .semibold))
+                        Text(trayDisplayMode.shortLabel)
+                            .font(.system(size: 9, weight: .semibold, design: .monospaced))
+                    }
+                    .foregroundStyle(trayDisplayMode == .iconOnly ? .secondary : Color.accentColor)
+                    .padding(.horizontal, 5.5)
+                    .padding(.vertical, 2)
+                    .background(
+                        (trayDisplayMode == .iconOnly ? Color.primary.opacity(0.08) : Color.accentColor.opacity(0.14)),
+                        in: Capsule()
+                    )
+                }
+                .buttonStyle(.plain)
+                .help(trayDisplayMode.helpDescription)
+
                 if let active = accounts.activeCLIAccount, let badge = active.tierBadgeText {
                     TrayTierBadge(text: badge, isTrial: active.isTrialSubscription)
                 }
@@ -103,26 +128,48 @@ struct MenuBarView: View {
                 if let groups = active.quota?.quotaGroups, !groups.isEmpty {
                     HStack(spacing: 10) {
                         ForEach(groups) { g in
-                            let pct = g.buckets.map(\.percentage).min() ?? 0
+                            let ordered = g.orderedBuckets
+                            let primaryBucket = ordered.first(where: { $0.shortWindowLabel == "5h" }) ?? ordered.first
+                            let weeklyBucket = ordered.first(where: { $0.shortWindowLabel == "7d" })
+                            let mainPct = primaryBucket?.percentage ?? (g.buckets.map(\.percentage).min() ?? 0)
+                            let resetText = primaryBucket.map { QuotaFormatting.formatResetCountdown($0.resetTime) } ?? ""
                             VStack(alignment: .leading, spacing: 3) {
-                                HStack {
+                                HStack(spacing: 4) {
                                     Text(shortGroupName(g.displayName))
                                         .font(.system(size: 10, weight: .medium))
                                         .foregroundStyle(.secondary)
                                     Spacer()
-                                    Text("\(pct)%")
+                                    Text("\(mainPct)%")
                                         .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(quotaColor(pct))
+                                        .foregroundStyle(quotaColor(mainPct))
                                 }
                                 GeometryReader { geo in
                                     ZStack(alignment: .leading) {
                                         Capsule().fill(Color.primary.opacity(0.1))
                                         Capsule()
-                                            .fill(quotaColor(pct))
-                                            .frame(width: max(0, geo.size.width * CGFloat(pct) / 100.0))
+                                            .fill(quotaColor(mainPct))
+                                            .frame(width: max(0, geo.size.width * CGFloat(mainPct) / 100.0))
                                     }
                                 }
                                 .frame(height: 4)
+
+                                if primaryBucket != nil || weeklyBucket != nil {
+                                    HStack(spacing: 4) {
+                                        let winLabel = primaryBucket?.shortWindowLabel ?? "5h"
+                                        Text(resetText.isEmpty ? winLabel : "\(winLabel) · \(resetText)")
+                                            .font(.system(size: 8.5, design: .monospaced))
+                                            .foregroundStyle(.tertiary)
+                                            .lineLimit(1)
+                                            .truncationMode(.tail)
+                                        Spacer(minLength: 2)
+                                        if let w7 = weeklyBucket {
+                                            Text("7d \(w7.percentage)%")
+                                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                                .foregroundStyle(w7.percentage < 20 ? quotaColor(w7.percentage) : .secondary)
+                                                .lineLimit(1)
+                                        }
+                                    }
+                                }
                             }
                         }
                     }

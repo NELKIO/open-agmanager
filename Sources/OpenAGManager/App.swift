@@ -57,10 +57,20 @@ final class AppCoordinator: ObservableObject {
 }
 
 private struct MenuBarIconLabel: View {
+    @ObservedObject var accounts: AccountsEngine
     @ObservedObject var proxy: ProxyEngine
+    @AppStorage(TrayQuotaDisplayMode.storageKey) private var displayModeRaw: String = TrayQuotaDisplayMode.window5h.rawValue
 
     var body: some View {
-        Image(systemName: proxy.isRunning ? "bolt.shield.fill" : "bolt.shield")
+        let mode = TrayQuotaDisplayMode(rawValue: displayModeRaw) ?? .window5h
+        let quotaText = accounts.activeCLIAccount?.trayQuotaText(mode: mode)
+        HStack(spacing: 4) {
+            Image(systemName: proxy.isRunning ? "bolt.shield.fill" : "bolt.shield")
+            if let quotaText {
+                Text(quotaText)
+                    .monospacedDigit()
+            }
+        }
     }
 }
 
@@ -125,7 +135,7 @@ struct OpenAGManagerApp: App {
         MenuBarExtra {
             MenuBarView(accounts: coordinator.accounts, proxy: coordinator.proxy)
         } label: {
-            MenuBarIconLabel(proxy: coordinator.proxy)
+            MenuBarIconLabel(accounts: coordinator.accounts, proxy: coordinator.proxy)
         }
         .menuBarExtraStyle(.window)
     }

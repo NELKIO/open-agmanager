@@ -28,8 +28,10 @@ final class AccountsEngine: ObservableObject {
     private var lastRefreshCompletedAt: Date?
     var onAccountsChanged: (([ManagedAccount]) -> Void)?
 
-    /// Background periodic quota refresh interval (10 minutes).
+    /// Background periodic quota refresh interval for all accounts (10 minutes).
     static let periodicRefreshIntervalSeconds: TimeInterval = 600
+    /// Lightweight background refresh interval for only the active CLI account (keeps menu bar % fresh).
+    static let activeAccountRefreshIntervalSeconds: TimeInterval = 120
     /// Minimum age before foreground/window-focus triggers an automatic refresh.
     static let focusRefreshMinIntervalSeconds: TimeInterval = 45
 
@@ -58,20 +60,30 @@ final class AccountsEngine: ObservableObject {
     }
 
     private func startAutoRefresh() {
-        // 1. Immediate startup refresh + 10-minute periodic loop (weak self per iteration avoids retain cycle)
+        // 1. Immediate startup refresh + 2-minute active-account tick & 10-minute full pool refresh
         autoRefreshTask?.cancel()
         autoRefreshTask = Task { [weak self] in
             if let self, !self.accounts.isEmpty {
                 await self.refreshAllQuotas(reason: "startup")
             }
-            let intervalNs = UInt64(Self.periodicRefreshIntervalSeconds * 1_000_000_000)
+            let tickNs = UInt64(Self.activeAccountRefreshIntervalSeconds * 1_000_000_000)
             while !Task.isCancelled {
-                try? await Task.sleep(nanoseconds: intervalNs)
+                try? await Task.sleep(nanoseconds: tickNs)
                 guard !Task.isCancelled, let self else { break }
-                await self.refreshAllQuotasIfStale(
-                    minInterval: Self.periodicRefreshIntervalSeconds - 15,
-                    reason: "auto (10m)"
-                )
+                let fullRefreshDue: Bool = {
+                    guard let last = self.lastRefreshCompletedAt else { return true }
+                    return Date().timeIntervalSince(last) >= (Self.periodicRefreshIntervalSeconds - 15)
+                }()
+                if fullRefreshDue {
+                    await self.refreshAllQuotasIfStale(
+                        minInterval: Self.periodicRefreshIntervalSeconds - 15,
+                        reason: "auto (10m)"
+                    )
+                } else {
+                    await self.refreshActiveCLIAccountIfStale(
+                        minInterval: Self.activeAccountRefreshIntervalSeconds - 15
+                    )
+                }
             }
         }
 
@@ -111,6 +123,26 @@ final class AccountsEngine: ObservableObject {
             return
         }
         await refreshAllQuotas(reason: reason)
+    }
+
+    /// Quietly refreshes only the currently active CLI account if its quota timestamp is stale,
+    /// keeping the menu bar tray percentage up to date without polling idle accounts.
+    func refreshActiveCLIAccountIfStale(minInterval: TimeInterval = AccountsEngine.activeAccountRefreshIntervalSeconds - 15) async {
+        guard autoRefreshEnabled else { return }
+        refreshActiveCLIDetection()
+        guard !isRefreshingAll, !isWarmingUpAll, isSwitchingId == nil else { return }
+        guard let active = activeCLIAccount, !refreshingIds.contains(active.id) else { return }
+        if let lastUpdated = active.quota?.lastUpdated {
+            let age = Date().timeIntervalSince1970 - TimeInterval(lastUpdated)
+            if age < minInterval { return }
+        }
+        refreshingIds.insert(active.id)
+        defer { refreshingIds.remove(active.id) }
+
+        let updated = await Self.fetchFreshAccountState(active)
+        if let db = try? store.mergeExisting([updated]) {
+            setSortedAccounts(db.accounts)
+        }
     }
 
     private func setSortedAccounts(_ list: [ManagedAccount]) {
@@ -447,6 +479,9 @@ final class AccountsEngine: ObservableObject {
             activeCLIDetectionGeneration += 1
             self.activeCLIRefreshToken = account.token.refreshToken
             logSink(.success, "Switched agy CLI active account to \(account.email) (Keychain + ~/.gemini synced)")
+            Task { [weak self] in
+                await self?.refreshActiveCLIAccountIfStale(minInterval: 45)
+            }
         } catch {
             logSink(.error, "Switch failed: \(error.localizedDescription)")
         }
