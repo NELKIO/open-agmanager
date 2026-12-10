@@ -433,15 +433,19 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
-    /// Effective remaining percentage (0..100) for a given model family (`claude`, `gemini`, or general).
+    /// Effective remaining percentage (0..100) for a given model family (`claude`/`gpt`/`3p`, `gemini`, or general).
     public func effectiveQuotaPercentage(forModelHint modelHint: String? = nil) -> Int {
         guard let quota else { return 0 }
         let hint = modelHint?.lowercased() ?? ""
-        let wantsClaude = hint.contains("claude") || hint.contains("opus") || hint.contains("sonnet")
+        let wantsThirdParty = hint.contains("claude") || hint.contains("opus") || hint.contains("sonnet")
+            || hint.contains("gpt") || hint.contains("3p")
 
         if !quota.quotaGroups.isEmpty {
-            if wantsClaude {
-                if let g = quota.quotaGroups.first(where: { $0.displayName.lowercased().contains("claude") || $0.displayName.lowercased().contains("3p") }) {
+            if wantsThirdParty {
+                if let g = quota.quotaGroups.first(where: {
+                    let n = $0.displayName.lowercased()
+                    return n.contains("claude") || n.contains("gpt") || n.contains("3p")
+                }) {
                     return g.buckets.map(\.percentage).min() ?? 0
                 }
                 return 0
@@ -459,9 +463,12 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         }
 
         if !quota.models.isEmpty {
-            if wantsClaude {
-                let claudeModels = quota.models.filter { $0.name.lowercased().contains("claude") }
-                return claudeModels.map(\.percentage).max() ?? 0
+            if wantsThirdParty {
+                let thirdPartyModels = quota.models.filter {
+                    let n = $0.name.lowercased()
+                    return n.contains("claude") || n.contains("gpt")
+                }
+                return thirdPartyModels.map(\.percentage).max() ?? 0
             }
             return quota.models.map(\.percentage).max() ?? 0
         }
@@ -523,7 +530,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
     }
 
     /// Returns `true` if this account is eligible to serve `modelHint` (e.g. excludes Trial/Free accounts
-    /// that lack `gemini-4-neon`, `gemini-4-carbon`, or `claude-*` in their quota catalog).
+    /// that lack `gemini-4-neon`, `gemini-4-carbon`, `gemini-pro-orchestrator*`, or `claude-*` in their quota catalog).
     public func supportsModel(_ modelHint: String?) -> Bool {
         guard let raw = modelHint?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
             return true
@@ -533,12 +540,20 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         // 1. Trust the account's fetched available models list when populated (disabled models are already stripped).
         if let models = quota?.models, !models.isEmpty {
             let supported = Set(models.map { Self.normalizeModelFamily($0.name) })
-            return supported.contains(base)
+            if supported.contains(base) { return true }
+            // Orchestrator meta-models are not emitted with individual `quotaInfo` entries in `fetchAvailableModels`;
+            // verify eligibility via their underlying Gemini 4 family instead.
+            if base.contains("orchestrator") {
+                if base.contains("neon") { return supported.contains("gemini-4-neon") }
+                if base.contains("argon") { return supported.contains("gemini-4-carbon") || supported.contains("gemini-4-neon") }
+                return supported.contains("gemini-4-carbon")
+            }
+            return false
         }
 
         // 2. Fallback when quota.models is not yet populated: Trial and Free accounts do not have paid-only models.
         let requiresPaidNonTrial = base.contains("claude") || base.contains("opus") || base.contains("sonnet")
-            || base.contains("neon") || base.contains("carbon")
+            || base.contains("neon") || base.contains("carbon") || base.contains("orchestrator")
         if requiresPaidNonTrial && (isTrialSubscription || normalizedTier == "FREE") {
             return false
         }
@@ -571,7 +586,7 @@ public enum AccountRotation {
 
         let hint = modelHint?.lowercased() ?? ""
         let needsPaidNonTrial = hint.contains("claude") || hint.contains("opus") || hint.contains("sonnet")
-            || hint.contains("neon") || hint.contains("carbon")
+            || hint.contains("neon") || hint.contains("carbon") || hint.contains("orchestrator")
 
         let tierScore: Int
         switch (account.normalizedTier, account.isTrialSubscription) {

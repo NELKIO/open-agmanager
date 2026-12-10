@@ -15,6 +15,13 @@ public enum CLIWrapperArgBuilder {
         "--input-format", "--output-format", "--json-schema", "--print-timeout"
     ]
 
+    public static let valuedFlags: Set<String> = [
+        "--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort",
+        "-i", "--prompt-interactive", "--input-format", "--json-schema",
+        "--log-file", "--mode", "--model", "--output-format",
+        "--print-timeout", "--project", "--settings", "-p", "--print", "--prompt"
+    ]
+
     /// Returns `true` when `agy-pty` should exec the real `agy` directly with zero PTY wrapping.
     public static func shouldPassthrough(
         args: [String],
@@ -24,20 +31,75 @@ public enum CLIWrapperArgBuilder {
         if env["OPENAG_RAW"] == "1" || env["OPENAG_NO_PTY"] == "1" { return true }
         if !isTTY { return true }
 
-        // Check flags anywhere in argv
-        for arg in args {
+        var i = 0
+        var checkedFirstPositional = false
+        while i < args.count {
+            let arg = args[i]
+            if arg == "--" { break }
             if passthroughFlags.contains(arg) { return true }
-            if arg.hasPrefix("--print=") || arg.hasPrefix("--prompt=")
-                || arg.hasPrefix("--input-format=") || arg.hasPrefix("--output-format=") {
+            if arg.hasPrefix("-p=") || arg.hasPrefix("--print=") || arg.hasPrefix("--prompt=")
+                || arg.hasPrefix("--input-format=") || arg.hasPrefix("--output-format=")
+                || arg.hasPrefix("--print-timeout=") || arg.hasPrefix("--json-schema=") {
                 return true
             }
-        }
-
-        // First positional token that is a documented agy subcommand
-        if let first = args.first, !first.hasPrefix("-"), passthroughSubcommands.contains(first.lowercased()) {
-            return true
+            if valuedFlags.contains(arg) {
+                i += 2
+                continue
+            }
+            if !arg.hasPrefix("-") && !checkedFirstPositional {
+                checkedFirstPositional = true
+                if passthroughSubcommands.contains(arg.lowercased()) {
+                    return true
+                }
+            }
+            i += 1
         }
         return false
+    }
+
+    /// Extracts an explicit `--log-file` path from CLI arguments (if provided by the user).
+    public static func extractLogFilePath(from args: [String]) -> String? {
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            if a == "--" { break }
+            if a == "--log-file" {
+                if i + 1 < args.count {
+                    let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !v.isEmpty { return v }
+                }
+                i += 2; continue
+            }
+            if a.hasPrefix("--log-file=") {
+                let v = String(a.dropFirst("--log-file=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+                if !v.isEmpty { return v }
+            }
+            i += 1
+        }
+        return nil
+    }
+
+    /// Extracts an explicit `--mode` value (`auto`, `plan`, `accept-edits`) from CLI arguments (if provided).
+    public static func extractMode(from args: [String]) -> String? {
+        var mode: String? = nil
+        var i = 0
+        while i < args.count {
+            let a = args[i]
+            if a == "--" { break }
+            if a == "--mode" {
+                if i + 1 < args.count {
+                    let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    if !v.isEmpty && !v.hasPrefix("-") { mode = v }
+                }
+                i += 2; continue
+            }
+            if a.hasPrefix("--mode=") {
+                let v = String(a.dropFirst("--mode=".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                if !v.isEmpty { mode = v }
+            }
+            i += 1
+        }
+        return mode
     }
 
     /// Extracts an explicit conversation ID from `-r`, `--resume`, or `--conversation`.
@@ -109,35 +171,70 @@ public enum CLIWrapperArgBuilder {
 
     /// Builds arguments for seamlessly respawning `agy` inside the same PTY after an account switch.
     /// Preserves session options (`--mode`, `--agent`, `--add-dir`, etc.), applies the live session's
-    /// active `--model` / `--effort` so mid-session `/model` changes are never lost on resume, and
-    /// replaces any previous resume/continue/initial-prompt flags cleanly.
+    /// active `--model` / `--effort` / `--mode` so mid-session changes are never lost on resume, and
+    /// replaces any previous resume/continue/initial-prompt flags cleanly without dropping `-c` or `-i`
+    /// when `conversationId` is not yet known.
     public static func buildResumeArguments(
         originalArgs: [String],
         conversationId: String?,
         autoContinuePrompt: String?,
         overrideModel: String? = nil,
-        overrideEffort: String? = nil
+        overrideEffort: String? = nil,
+        overrideMode: String? = nil,
+        injectLogFilePath: String? = nil
     ) -> [String] {
-        let stripModel = (overrideModel?.isEmpty == false)
-        let stripEffort = stripModel || (overrideEffort?.isEmpty == false)
+        let cleanConv = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasConv = (cleanConv?.isEmpty == false)
+        let cleanPrompt = autoContinuePrompt?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let hasAutoPrompt = (cleanPrompt?.isEmpty == false)
+        let cleanModel = overrideModel?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let cleanEffort = overrideEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanMode = overrideMode?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        let cleanLog = injectLogFilePath?.trimmingCharacters(in: .whitespacesAndNewlines)
+
+        let stripContinue = hasConv
+        let stripInitialPrompt = hasConv || hasAutoPrompt
+        let stripModel = (cleanModel?.isEmpty == false)
+        let stripEffort = stripModel || (cleanEffort?.isEmpty == false)
+        let stripMode = (cleanMode?.isEmpty == false)
+        let userProvidedLogFile = extractLogFilePath(from: originalArgs) != nil
+
         var out: [String] = []
         var i = 0
+        var afterDoubleDash = false
         while i < originalArgs.count {
             let a = originalArgs[i]
-            // Strip standalone continue flags
-            if a == "-c" || a == "--continue" {
+            if afterDoubleDash {
+                out.append(a)
                 i += 1
                 continue
             }
-            // Strip valued resume / initial-prompt flags (separate token)
-            if a == "-r" || a == "--resume" || a == "--conversation"
-                || a == "-i" || a == "--prompt-interactive" {
+            if a == "--" {
+                afterDoubleDash = true
+                out.append(a)
+                i += 1
+                continue
+            }
+            // Strip standalone continue / new-project flags only once resuming a known conversation
+            if stripContinue && (a == "-c" || a == "--continue" || a == "--new-project") {
+                i += 1
+                continue
+            }
+            // Strip valued resume flags when replacing with tracked conversationId
+            if hasConv && (a == "-r" || a == "--resume" || a == "--conversation") {
                 i += (i + 1 < originalArgs.count ? 2 : 1)
                 continue
             }
-            // Strip valued resume / initial-prompt flags (`=` form)
-            if a.hasPrefix("--resume=") || a.hasPrefix("--conversation=") || a.hasPrefix("-r=")
-                || a.hasPrefix("--prompt-interactive=") || a.hasPrefix("-i=") {
+            if hasConv && (a.hasPrefix("--resume=") || a.hasPrefix("--conversation=") || a.hasPrefix("-r=")) {
+                i += 1
+                continue
+            }
+            // Strip initial interactive prompt only when resuming an existing conversation or injecting autoContinuePrompt
+            if stripInitialPrompt && (a == "-i" || a == "--prompt-interactive") {
+                i += (i + 1 < originalArgs.count ? 2 : 1)
+                continue
+            }
+            if stripInitialPrompt && (a.hasPrefix("--prompt-interactive=") || a.hasPrefix("-i=")) {
                 i += 1
                 continue
             }
@@ -157,31 +254,46 @@ public enum CLIWrapperArgBuilder {
                 i += 1
                 continue
             }
+            if stripMode && a == "--mode" {
+                i += (i + 1 < originalArgs.count ? 2 : 1)
+                continue
+            }
+            if stripMode && a.hasPrefix("--mode=") {
+                i += 1
+                continue
+            }
             out.append(a)
             i += 1
         }
 
-        if let m = overrideModel?.trimmingCharacters(in: .whitespacesAndNewlines), !m.isEmpty {
+        if let m = cleanModel, !m.isEmpty {
             out.append("--model")
             out.append(m)
-            if let eff = overrideEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
-               !eff.isEmpty,
-               !m.lowercased().contains("orchestrator") {
+            if let eff = cleanEffort, !eff.isEmpty, !m.lowercased().contains("orchestrator") {
                 out.append("--effort")
                 out.append(eff)
             }
-        } else if let eff = overrideEffort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(), !eff.isEmpty {
+        } else if let eff = cleanEffort, !eff.isEmpty {
             out.append("--effort")
             out.append(eff)
         }
 
-        if let conv = conversationId?.trimmingCharacters(in: .whitespacesAndNewlines), !conv.isEmpty {
+        if let mode = cleanMode, !mode.isEmpty {
+            out.append("--mode")
+            out.append(mode)
+        }
+
+        if let conv = cleanConv, !conv.isEmpty {
             out.append("--resume")
             out.append(conv)
         }
-        if let prompt = autoContinuePrompt?.trimmingCharacters(in: .whitespacesAndNewlines), !prompt.isEmpty {
+        if let prompt = cleanPrompt, !prompt.isEmpty {
             out.append("-i")
             out.append(prompt)
+        }
+        if !userProvidedLogFile, let logPath = cleanLog, !logPath.isEmpty {
+            out.append("--log-file")
+            out.append(logPath)
         }
         return out
     }
@@ -404,7 +516,8 @@ public enum CLIConversationMonitor {
         return "\(dM):\(dS):\(wM):\(wS)"
     }
 
-    /// Detects the active conversation UUID modified after `sessionStart` (preferring DBs matching `cwd`).
+    /// Detects the active conversation UUID modified after `sessionStart` (enforcing `cwd` workspace matching
+    /// even when only a single DB changed, so an idle terminal never hijacks another project's conversation).
     public static func detectActiveConversationId(
         in conversationsDir: URL = defaultConversationsDirectory,
         baselineMtimes: [String: TimeInterval],
@@ -423,30 +536,48 @@ public enum CLIConversationMonitor {
         guard !changed.isEmpty else { return nil }
         changed.sort { $0.mtime > $1.mtime }
 
-        // If multiple conversations were touched concurrently (e.g. two terminal windows),
-        // prefer the most recent one whose workspace metadata matches this terminal's `cwd`.
-        if changed.count > 1 && !cwd.isEmpty {
-            for item in changed.prefix(4) {
-                if dbMatchesWorkspace(item.url, cwd: cwd) {
-                    return item.id
+        guard !cwd.isEmpty else {
+            return changed.first?.id
+        }
+
+        var unknownFallback: String? = nil
+        for item in changed.prefix(6) {
+            switch dbWorkspaceMatch(item.url, cwd: cwd) {
+            case .matches:
+                return item.id
+            case .mismatches:
+                continue
+            case .unknown:
+                if unknownFallback == nil {
+                    unknownFallback = item.id
                 }
             }
         }
-        return changed.first?.id
+        return unknownFallback
+    }
+
+    public enum WorkspaceMatch: Equatable, Sendable {
+        case matches
+        case mismatches
+        case unknown
     }
 
     public static func dbMatchesWorkspace(_ dbURL: URL, cwd: String) -> Bool {
-        guard !cwd.isEmpty else { return false }
+        dbWorkspaceMatch(dbURL, cwd: cwd) == .matches
+    }
+
+    public static func dbWorkspaceMatch(_ dbURL: URL, cwd: String) -> WorkspaceMatch {
+        guard !cwd.isEmpty else { return .unknown }
         let needle = Data(cwd.utf8)
         for immutable in [false, true] {
-            if let found = queryMatchesWorkspace(dbURL, needle: needle, immutable: immutable) {
+            if let found = queryWorkspaceMatch(dbURL, needle: needle, immutable: immutable) {
                 return found
             }
         }
-        return false
+        return .unknown
     }
 
-    private static func queryMatchesWorkspace(_ dbURL: URL, needle: Data, immutable: Bool) -> Bool? {
+    private static func queryWorkspaceMatch(_ dbURL: URL, needle: Data, immutable: Bool) -> WorkspaceMatch? {
         var db: OpaquePointer?
         let escaped = dbURL.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dbURL.path
         let uri = immutable ? "file:\(escaped)?mode=ro&immutable=1" : "file:\(escaped)?mode=ro"
@@ -460,8 +591,18 @@ public enum CLIConversationMonitor {
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, "SELECT data FROM trajectory_metadata_blob LIMIT 2", -1, &stmt, nil) == SQLITE_OK,
-              let s = stmt else { return nil }
+              let s = stmt else { return .unknown }
         defer { sqlite3_finalize(s) }
+
+        var sawWorkspaceMetadata = false
+        let pathMarkers: [Data] = [
+            Data("file://".utf8),
+            Data("/Users/".utf8),
+            Data("/Volumes/".utf8),
+            Data("/private/".utf8),
+            Data("/tmp/".utf8),
+            Data("/var/".utf8)
+        ]
 
         while sqlite3_step(s) == SQLITE_ROW {
             if let ptr = sqlite3_column_blob(s, 0) {
@@ -469,12 +610,15 @@ public enum CLIConversationMonitor {
                 if len > 0 {
                     let blob = Data(bytes: ptr, count: len)
                     if blob.range(of: needle) != nil {
-                        return true
+                        return .matches
+                    }
+                    if pathMarkers.contains(where: { blob.range(of: $0) != nil }) {
+                        sawWorkspaceMetadata = true
                     }
                 }
             }
         }
-        return false
+        return sawWorkspaceMetadata ? .mismatches : .unknown
     }
 
     /// Reads ONLY the newest row of `gen_metadata` from `dbURL` (read-only, WAL-aware).
@@ -516,6 +660,233 @@ public enum CLIConversationMonitor {
         let blob = Data(bytes: ptr, count: len)
         let extracted = AntigravityCLIStatsReader.extractGenModelEffortAndError(from: blob)
         return CLILatestGenRow(rowIdx: idx, model: extracted.baseModel, effort: extracted.effort, error: extracted.error)
+    }
+}
+
+// MARK: - Streaming UTF-8 Boundary Decoder
+
+/// Decodes arbitrary byte chunks (e.g. fixed-size PTY reads) without dropping chunks when a
+/// multi-byte UTF-8 sequence (Cyrillic, box-drawing `─`, middle dot `·`, emoji) splits across reads.
+public struct UTF8ChunkAccumulator: Sendable {
+    private var pending: [UInt8] = []
+
+    public init() {}
+
+    public mutating func decode(_ bytes: ArraySlice<UInt8>) -> String {
+        guard !bytes.isEmpty || !pending.isEmpty else { return "" }
+        var combined: [UInt8]
+        if pending.isEmpty {
+            combined = Array(bytes)
+        } else {
+            combined = pending
+            combined.append(contentsOf: bytes)
+            pending.removeAll(keepingCapacity: true)
+        }
+        guard !combined.isEmpty else { return "" }
+
+        // Walk back across up to 3 trailing continuation bytes (10xxxxxx) to inspect the lead byte.
+        var idx = combined.count - 1
+        var continuations = 0
+        while idx > 0 && (combined[idx] & 0xC0) == 0x80 && continuations < 3 {
+            idx -= 1
+            continuations += 1
+        }
+
+        let lead = combined[idx]
+        let expectedLen: Int
+        if lead < 0x80 {
+            expectedLen = 1
+        } else if (lead & 0xE0) == 0xC0 {
+            expectedLen = 2
+        } else if (lead & 0xF0) == 0xE0 {
+            expectedLen = 3
+        } else if (lead & 0xF8) == 0xF0 {
+            expectedLen = 4
+        } else {
+            expectedLen = 1
+        }
+
+        let available = combined.count - idx
+        if available < expectedLen {
+            pending = Array(combined[idx...])
+            return idx > 0 ? String(decoding: combined[..<idx], as: UTF8.self) : ""
+        }
+        return String(decoding: combined, as: UTF8.self)
+    }
+
+    public mutating func flush() -> String {
+        guard !pending.isEmpty else { return "" }
+        let s = String(decoding: pending, as: UTF8.self)
+        pending.removeAll(keepingCapacity: false)
+        return s
+    }
+}
+
+// MARK: - Per-Process agy --log-file Monitor
+
+public struct CLILogSignals: Equatable, Sendable {
+    public var conversationId: String? = nil
+    public var authenticatedEmail: String? = nil
+    public var model: String? = nil
+    public var effort: String? = nil
+    public var cycleMode: String? = nil
+
+    public init(
+        conversationId: String? = nil,
+        authenticatedEmail: String? = nil,
+        model: String? = nil,
+        effort: String? = nil,
+        cycleMode: String? = nil
+    ) {
+        self.conversationId = conversationId
+        self.authenticatedEmail = authenticatedEmail
+        self.model = model
+        self.effort = effort
+        self.cycleMode = cycleMode
+    }
+}
+
+public enum CLILogMonitor {
+    private static let validCycleModes: Set<String> = ["auto", "plan", "accept-edits"]
+
+    /// Parses lines emitted by `agy --log-file` into isolated per-process session signals.
+    /// Captures root conversation IDs (`Streaming/Resuming/Created conversation <uuid>`), OAuth email,
+    /// live `/model` overrides, and `Shift+Tab` cycle-mode transitions without cross-talk from
+    /// subagents or other terminals.
+    public static func parseLogChunk(_ chunk: String) -> CLILogSignals {
+        var out = CLILogSignals()
+        for rawLine in chunk.split(whereSeparator: \.isNewline) {
+            let line = String(rawLine)
+
+            // 1. Root conversation ID
+            for marker in ["Streaming conversation ", "Resuming conversation ", "Created conversation "] {
+                if let r = line.range(of: marker) {
+                    let rest = line[r.upperBound...]
+                    if let token = rest.split(whereSeparator: \.isWhitespace).first {
+                        let cleaned = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)\"'"))
+                        if isUUID(cleaned) {
+                            out.conversationId = cleaned.lowercased()
+                        }
+                    }
+                }
+            }
+
+            // 2. Authenticated OAuth email
+            if let r = line.range(of: "authenticated successfully as ") {
+                let rest = line[r.upperBound...]
+                if let token = rest.split(whereSeparator: \.isWhitespace).first {
+                    let email = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)\"'"))
+                    if email.contains("@") && !email.contains(" ") {
+                        out.authenticatedEmail = email
+                    }
+                }
+            }
+
+            // 3. Live model/effort selection override
+            if line.contains("Propagating selected model override to backend"),
+               let r = line.range(of: "label=\"") {
+                let after = line[r.upperBound...]
+                if let endQuote = after.firstIndex(of: "\"") {
+                    let label = String(after[..<endQuote]).trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !label.isEmpty {
+                        let parsed = UsageEvent.parseModelAndEffort(label)
+                        let slug = AntigravityCLIStatsReader.normalizeDisplayLabelToSlug(parsed.baseModel)
+                        if !slug.isEmpty {
+                            out.model = slug
+                            out.effort = slug.contains("orchestrator") ? nil : parsed.effort
+                        }
+                    }
+                }
+            }
+
+            // 4. Live execution mode change (Shift+Tab)
+            if let r = line.range(of: "SetCycleMode called:") {
+                let rest = line[r.upperBound...].trimmingCharacters(in: .whitespaces)
+                if let token = rest.split(whereSeparator: \.isWhitespace).first {
+                    let mode = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)\"'")).lowercased()
+                    if validCycleModes.contains(mode) {
+                        out.cycleMode = mode
+                    }
+                }
+            }
+        }
+        return out
+    }
+
+    public static func isUUID(_ value: String) -> Bool {
+        guard value.count == 36 else { return false }
+        for (idx, ch) in value.enumerated() {
+            if idx == 8 || idx == 13 || idx == 18 || idx == 23 {
+                if ch != "-" { return false }
+            } else if !ch.isHexDigit {
+                return false
+            }
+        }
+        return true
+    }
+}
+
+/// Incremental read-only tailer for a single `agy --log-file` path.
+public final class CLILogFileTailer {
+    public let url: URL
+    private var offset: UInt64 = 0
+    private var remainder = Data()
+
+    public init(url: URL, startAtEnd: Bool = false) {
+        self.url = url
+        if startAtEnd,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
+           let size = (attrs[.size] as? NSNumber)?.uint64Value {
+            self.offset = size
+        }
+    }
+
+    public func poll() -> CLILogSignals? {
+        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
+        defer { try? fh.close() }
+
+        let fileSize: UInt64
+        do {
+            fileSize = try fh.seekToEnd()
+        } catch {
+            return nil
+        }
+        if fileSize < offset {
+            // File was truncated/rotated
+            offset = 0
+            remainder.removeAll(keepingCapacity: false)
+        }
+        guard fileSize > offset else { return nil }
+        do {
+            try fh.seek(toOffset: offset)
+        } catch {
+            return nil
+        }
+        let maxRead = min(Int(fileSize - offset), 512 * 1024)
+        guard maxRead > 0, let chunk = try? fh.read(upToCount: maxRead), !chunk.isEmpty else {
+            return nil
+        }
+        offset += UInt64(chunk.count)
+
+        var combined = remainder
+        combined.append(chunk)
+        remainder.removeAll(keepingCapacity: true)
+
+        guard let lastNL = combined.lastIndex(of: 0x0A) else {
+            // Cap partial line buffer to avoid unbounded growth
+            if combined.count < 64 * 1024 {
+                remainder = combined
+            }
+            return nil
+        }
+        let completeSlice = combined[...lastNL]
+        if combined.index(after: lastNL) < combined.endIndex {
+            remainder = Data(combined[combined.index(after: lastNL)...])
+        }
+        let text = String(decoding: completeSlice, as: UTF8.self)
+        let signals = CLILogMonitor.parseLogChunk(text)
+        if signals == CLILogSignals() { return nil }
+        return signals
     }
 }
 

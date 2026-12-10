@@ -457,7 +457,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         return (base, effort, modelStr)
     }
 
-    private static func normalizeDisplayLabelToSlug(_ label: String) -> String {
+    public static func normalizeDisplayLabelToSlug(_ label: String) -> String {
         let lower = label.lowercased().trimmingCharacters(in: .whitespacesAndNewlines)
         if lower.contains("orchestrator") {
             if lower.contains("neon") { return "gemini-pro-orchestrator-neon" }

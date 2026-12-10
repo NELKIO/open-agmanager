@@ -126,52 +126,76 @@ struct MenuBarView: View {
                 }
 
                 if let groups = active.quota?.quotaGroups, !groups.isEmpty {
-                    HStack(spacing: 10) {
-                        ForEach(groups) { g in
-                            let ordered = g.orderedBuckets
-                            let primaryBucket = ordered.first(where: { $0.shortWindowLabel == "5h" }) ?? ordered.first
-                            let weeklyBucket = ordered.first(where: { $0.shortWindowLabel == "7d" })
-                            let mainPct = primaryBucket?.percentage ?? (g.buckets.map(\.percentage).min() ?? 0)
-                            let resetText = primaryBucket.map { QuotaFormatting.formatResetCountdown($0.resetTime) } ?? ""
-                            VStack(alignment: .leading, spacing: 3) {
-                                HStack(spacing: 4) {
-                                    Text(shortGroupName(g.displayName))
-                                        .font(.system(size: 10, weight: .medium))
-                                        .foregroundStyle(.secondary)
-                                    Spacer()
-                                    Text("\(mainPct)%")
-                                        .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                        .foregroundStyle(quotaColor(mainPct))
-                                }
-                                GeometryReader { geo in
-                                    ZStack(alignment: .leading) {
-                                        Capsule().fill(Color.primary.opacity(0.1))
-                                        Capsule()
-                                            .fill(quotaColor(mainPct))
-                                            .frame(width: max(0, geo.size.width * CGFloat(mainPct) / 100.0))
-                                    }
-                                }
-                                .frame(height: 4)
-
-                                if primaryBucket != nil || weeklyBucket != nil {
+                    TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                        HStack(spacing: 10) {
+                            ForEach(groups) { g in
+                                let ordered = g.orderedBuckets
+                                let primaryBucket = ordered.first(where: { $0.shortWindowLabel == "5h" }) ?? ordered.first
+                                let weeklyBucket = ordered.first(where: { $0.shortWindowLabel == "7d" })
+                                let mainPct = primaryBucket?.percentage ?? (g.buckets.map(\.percentage).min() ?? 0)
+                                let resetText = primaryBucket.map { QuotaFormatting.formatResetCountdown($0.resetTime, now: ctx.date) } ?? ""
+                                VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 4) {
-                                        let winLabel = primaryBucket?.shortWindowLabel ?? "5h"
-                                        Text(resetText.isEmpty ? winLabel : "\(winLabel) · \(resetText)")
-                                            .font(.system(size: 8.5, design: .monospaced))
-                                            .foregroundStyle(.tertiary)
-                                            .lineLimit(1)
-                                            .truncationMode(.tail)
-                                        Spacer(minLength: 2)
-                                        if let w7 = weeklyBucket {
-                                            Text("7d \(w7.percentage)%")
-                                                .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                                                .foregroundStyle(w7.percentage < 20 ? quotaColor(w7.percentage) : .secondary)
+                                        Text(shortGroupName(g.displayName))
+                                            .font(.system(size: 10, weight: .medium))
+                                            .foregroundStyle(.secondary)
+                                        Spacer()
+                                        Text("\(mainPct)%")
+                                            .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                            .foregroundStyle(quotaColor(mainPct))
+                                    }
+                                    GeometryReader { geo in
+                                        ZStack(alignment: .leading) {
+                                            Capsule().fill(Color.primary.opacity(0.1))
+                                            Capsule()
+                                                .fill(quotaColor(mainPct))
+                                                .frame(width: max(0, geo.size.width * CGFloat(mainPct) / 100.0))
+                                        }
+                                    }
+                                    .frame(height: 4)
+
+                                    if primaryBucket != nil || weeklyBucket != nil {
+                                        HStack(spacing: 4) {
+                                            let winLabel = primaryBucket?.shortWindowLabel ?? "5h"
+                                            Text(resetText.isEmpty ? winLabel : "\(winLabel) · \(resetText)")
+                                                .font(.system(size: 8.5, design: .monospaced))
+                                                .foregroundStyle(.tertiary)
                                                 .lineLimit(1)
+                                                .truncationMode(.tail)
+                                            Spacer(minLength: 2)
+                                            if let w7 = weeklyBucket {
+                                                Text("7d \(w7.percentage)%")
+                                                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                                    .foregroundStyle(w7.percentage < 20 ? quotaColor(w7.percentage) : .secondary)
+                                                    .lineLimit(1)
+                                            }
                                         }
                                     }
                                 }
                             }
                         }
+                    }
+                } else if let models = active.quota?.models, !models.isEmpty {
+                    let pct = models.map(\.percentage).max() ?? 0
+                    VStack(alignment: .leading, spacing: 3) {
+                        HStack(spacing: 4) {
+                            Text("Available Models (\(models.count))")
+                                .font(.system(size: 10, weight: .medium))
+                                .foregroundStyle(.secondary)
+                            Spacer()
+                            Text("\(pct)%")
+                                .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                .foregroundStyle(quotaColor(pct))
+                        }
+                        GeometryReader { geo in
+                            ZStack(alignment: .leading) {
+                                Capsule().fill(Color.primary.opacity(0.1))
+                                Capsule()
+                                    .fill(quotaColor(pct))
+                                    .frame(width: max(0, geo.size.width * CGFloat(pct) / 100.0))
+                            }
+                        }
+                        .frame(height: 4)
                     }
                 }
             } else {

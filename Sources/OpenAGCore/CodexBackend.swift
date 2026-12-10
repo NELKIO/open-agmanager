@@ -343,20 +343,38 @@ public enum CodexTranslators {
     }
 
     public static func anthropicToCodexResponses(_ body: [String: Any], resolvedModel: String) -> [String: Any] {
-        var instructions = ""
-        if let sysStr = body["system"] as? String, !sysStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            instructions = sysStr
+        var systemParts: [String] = []
+        if let sysStr = body["system"] as? String {
+            let trimmed = sysStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty { systemParts.append(trimmed) }
         } else if let sysBlocks = body["system"] as? [[String: Any]] {
-            instructions = sysBlocks.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
-        }
-        if instructions.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-            instructions = "You are a helpful coding assistant."
+            let joined = sysBlocks.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
+            if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                systemParts.append(joined)
+            }
         }
 
         var inputItems: [[String: Any]] = []
         let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
         for msg in rawMessages {
-            let role = (msg["role"] as? String) ?? "user"
+            let rawRole = ((msg["role"] as? String) ?? "user").lowercased()
+            // ChatGPT Codex Responses API strictly rejects `role: "system"` / `"developer"` in `input`
+            // (returns HTTP 400 `{"detail":"System messages are not allowed"}`). Lift any in-band
+            // system/developer messages (e.g. Claude Code SessionStart hook context) into `instructions`.
+            if rawRole == "system" || rawRole == "developer" {
+                if let text = msg["content"] as? String {
+                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+                    if !trimmed.isEmpty { systemParts.append(trimmed) }
+                } else if let blocks = msg["content"] as? [[String: Any]] {
+                    let joined = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
+                    if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        systemParts.append(joined)
+                    }
+                }
+                continue
+            }
+
+            let role = (rawRole == "assistant") ? "assistant" : "user"
             if let text = msg["content"] as? String {
                 let cType = (role == "assistant") ? "output_text" : "input_text"
                 inputItems.append([
@@ -430,6 +448,10 @@ public enum CodexTranslators {
             inputItems.append(["type": "message", "role": "user", "content": [["type": "input_text", "text": " "]]])
         }
 
+        let instructions = systemParts.isEmpty
+            ? "You are a helpful coding assistant."
+            : systemParts.joined(separator: "\n\n")
+
         var payload: [String: Any] = [
             "model": resolvedModel,
             "instructions": instructions,
@@ -447,10 +469,16 @@ public enum CodexTranslators {
         if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
             let codexTools: [[String: Any]] = tools.compactMap { t in
                 guard let name = t["name"] as? String, !name.isEmpty else { return nil }
+                var params: Any = t["input_schema"] ?? ["type": "object", "properties": [String: Any]()]
+                if var schemaDict = params as? [String: Any], schemaDict["type"] == nil {
+                    schemaDict["type"] = "object"
+                    if schemaDict["properties"] == nil { schemaDict["properties"] = [String: Any]() }
+                    params = schemaDict
+                }
                 var out: [String: Any] = [
                     "type": "function",
                     "name": name,
-                    "parameters": t["input_schema"] ?? ["type": "object", "properties": [String: Any]()]
+                    "parameters": params
                 ]
                 if let desc = t["description"] as? String { out["description"] = desc }
                 return out

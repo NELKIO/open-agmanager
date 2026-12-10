@@ -204,9 +204,13 @@ private func pickAndSwitchNextAccount(
         excluded.insert(cur.id)
     }
 
-    // Filter to healthy, enabled, non-exhausted accounts that support the failed model family
+    // Filter to enabled, non-revoked, non-exhausted accounts that support the failed model family.
+    // Allow accounts with a stale transient `lastError` to be re-probed live below; `rankedHealthyAccounts`
+    // will still filter them out if the live probe fails.
     let preliminary = allAccounts.filter { acc in
-        guard acc.isHealthyForUse else { return false }
+        guard !acc.isDisabled else { return false }
+        guard !acc.token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return false }
+        guard acc.quota?.isForbidden != true, acc.quota?.needsVerification != true else { return false }
         guard !excluded.contains(acc.id) else { return false }
         if let rt = currentRefreshToken, !rt.isEmpty, acc.token.refreshToken == rt { return false }
         return acc.supportsModel(failedModel)
@@ -296,7 +300,14 @@ private func fetchFreshQuotaReadOnly(_ account: ManagedAccount) async -> Managed
             token = try await GoogleAPIClient.refreshAccessToken(refreshToken: token.refreshToken)
             acc.token = token
         }
-        let quota = try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken)
+        let quota: AccountQuota
+        do {
+            quota = try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken)
+        } catch GoogleAPIError.unauthorized {
+            token = try await GoogleAPIClient.refreshAccessToken(refreshToken: token.refreshToken)
+            acc.token = token
+            quota = try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken)
+        }
         var mergedQuota = quota
         if mergedQuota.subscriptionTier == nil {
             mergedQuota.subscriptionTier = acc.quota?.subscriptionTier
@@ -534,31 +545,102 @@ private func runMain() -> Int32 {
     gTermWriteFD = termPipe.writeFD
     installSignalHandlers()
 
+    let env = ProcessInfo.processInfo.environment
+    let effectiveHomeURL: URL = {
+        if let h = env["HOME"]?.trimmingCharacters(in: .whitespacesAndNewlines), !h.isEmpty {
+            return URL(fileURLWithPath: h, isDirectory: true)
+        }
+        return FileManager.default.homeDirectoryForCurrentUser
+    }()
     let cwd = FileManager.default.currentDirectoryPath
-    let convDir = CLIConversationMonitor.defaultConversationsDirectory
-    let credURL = FileManager.default.homeDirectoryForCurrentUser
-        .appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token")
+    let convDir = effectiveHomeURL.appendingPathComponent(".gemini/antigravity-cli/conversations", isDirectory: true)
+    let credURL = effectiveHomeURL.appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token")
+
+    func credentialFileFingerprint() -> String {
+        guard let attrs = try? FileManager.default.attributesOfItem(atPath: credURL.path) else { return "" }
+        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
+        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
+        return "\(mtime):\(size):\(inode)"
+    }
 
     let initialModelEffort = CLIWrapperArgBuilder.extractModelAndEffort(from: userArgs)
     var activeSessionModel: String? = initialModelEffort.model
     var activeSessionEffort: String? = initialModelEffort.effort
+    var activeSessionMode: String? = CLIWrapperArgBuilder.extractMode(from: userArgs)
     var trackedConversationId = CLIWrapperArgBuilder.extractExplicitConversationId(from: userArgs)
     var currentArgs = userArgs
-    var sessionRefreshToken = CLICredentialStore.readCurrentCLICredentials()?.refreshToken
-    var lastCredMtime: TimeInterval = ((try? FileManager.default.attributesOfItem(atPath: credURL.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+    var sessionRefreshToken = CLICredentialStore.readCurrentCLICredentials(homeDirectory: effectiveHomeURL)?.refreshToken
+    var lastCredFingerprint = credentialFileFingerprint()
+
+    // Per-process `agy --log-file` monitoring (isolates root conversation UUID, OAuth email, `/model`, and
+    // `Shift+Tab` mode per terminal window — prevents multi-terminal cross-talk and subagent DB hijacking).
+    let userLogFilePath = CLIWrapperArgBuilder.extractLogFilePath(from: userArgs)
+    let isCustomAgyOverride = !(env["OPENAG_AGY_PATH"] ?? "").isEmpty
+    let logMonitorAllowed = (env["OPENAG_DISABLE_LOG_MONITOR"] != "1")
+        && (!isCustomAgyOverride || env["OPENAG_ENABLE_LOG_MONITOR"] == "1" || userLogFilePath != nil)
+    var activeTempLogPath: String? = nil
+    defer {
+        if let p = activeTempLogPath {
+            try? FileManager.default.removeItem(atPath: p)
+        }
+    }
+
+    func argsContainInteractivePrompt(_ args: [String]) -> Bool {
+        for a in args {
+            if a == "--" { break }
+            if a == "-i" || a == "--prompt-interactive"
+                || a.hasPrefix("-i=") || a.hasPrefix("--prompt-interactive=") {
+                return true
+            }
+        }
+        return false
+    }
 
     // Exhausted account cooldown tracking & anti-loop rate limiter
     var exhaustedExpiry: [String: TimeInterval] = [:]
     var rotationTimestamps: [TimeInterval] = []
     var lastAutoRotateAt: TimeInterval = 0
     var lastAllExhaustedNoticeAt: TimeInterval = 0
-    let autoContinueDisabled = ProcessInfo.processInfo.environment["OPENAG_NO_AUTO_CONTINUE"] == "1"
+    let autoContinueDisabled = env["OPENAG_NO_AUTO_CONTINUE"] == "1"
+    var spawnGeneration = 0
 
     while true {
+        spawnGeneration += 1
         let spawnStart = Date().timeIntervalSince1970
         let baselineMtimes = CLIConversationMonitor.snapshotMtimes(in: convDir)
         var lastGenFingerprint = ""
         var lastHandledGenIdx = -1
+
+        // Clean up any previous private temp log file and configure per-spawn log tailer
+        if let prevTemp = activeTempLogPath {
+            try? FileManager.default.removeItem(atPath: prevTemp)
+            activeTempLogPath = nil
+        }
+
+        var spawnArgs = currentArgs
+        var logTailer: CLILogFileTailer? = nil
+        if logMonitorAllowed {
+            if let userLog = userLogFilePath {
+                logTailer = CLILogFileTailer(url: URL(fileURLWithPath: userLog), startAtEnd: true)
+            } else {
+                let tmpURL = FileManager.default.temporaryDirectory
+                    .appendingPathComponent("openag-agy-\(getpid())-\(spawnGeneration).log")
+                try? FileManager.default.removeItem(at: tmpURL)
+                FileManager.default.createFile(
+                    atPath: tmpURL.path,
+                    contents: nil,
+                    attributes: [.posixPermissions: 0o600]
+                )
+                activeTempLogPath = tmpURL.path
+                if CLIWrapperArgBuilder.extractLogFilePath(from: spawnArgs) == nil {
+                    spawnArgs.append("--log-file")
+                    spawnArgs.append(tmpURL.path)
+                }
+                logTailer = CLILogFileTailer(url: tmpURL, startAtEnd: false)
+            }
+        }
+        let hasInteractivePromptInSpawn = argsContainInteractivePrompt(currentArgs)
 
         // If resuming an existing conversation, record its current highest gen_metadata idx
         // so old historical errors from prior turns never re-trigger rotation, and capture
@@ -575,19 +657,49 @@ private func runMain() -> Int32 {
             lastGenFingerprint = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
         }
 
-        guard let child = spawnInPTY(executablePath: realAgyPath, args: currentArgs) else {
+        guard let child = spawnInPTY(executablePath: realAgyPath, args: spawnArgs) else {
             restoreTerminal()
             fputs("agy-pty: failed to launch \(realAgyPath) in PTY\n", stderr)
             return 1
         }
 
+        var utf8Decoder = UTF8ChunkAccumulator()
         var ptyOutputTail = ""
         var ptyTriggerArmed = false
         var userHasTypedInSession = false
+        var logIdentifiedConversation = false
         var pendingPTYTrigger: (trigger: CLIAutoRotateTrigger, detectedAt: TimeInterval)? = nil
         var lastMonitorCheck = spawnStart
         var finalExitCode: Int32 = 0
         var shouldRespawn = false
+
+        func adoptConversationId(_ newId: String, fromLog: Bool) {
+            guard newId != trackedConversationId else { return }
+            trackedConversationId = newId
+            let dbURL = convDir.appendingPathComponent("\(newId).db")
+            let prevMtime = baselineMtimes[newId]
+            let currentMtime = CLIConversationMonitor.latestMtime(forDB: dbURL)
+            let canHaveNewTurn = userHasTypedInSession || hasInteractivePromptInSpawn
+
+            // If this conversation DB already existed before this spawn (e.g. `agy -c` or `/resume` in TUI)
+            // and either no new turn can have run yet or the DB has not been written since spawnStart,
+            // baseline `lastHandledGenIdx` so yesterday's 429/403 row never false-triggers rotation!
+            if prevMtime != nil && (!canHaveNewTurn || currentMtime <= (prevMtime ?? 0) + 0.001 || (fromLog && !hasInteractivePromptInSpawn)) {
+                if let existing = CLIConversationMonitor.latestGenRow(in: dbURL) {
+                    lastHandledGenIdx = existing.rowIdx
+                    if activeSessionModel == nil, let m = existing.model {
+                        activeSessionModel = m
+                        activeSessionEffort = existing.effort
+                    }
+                } else {
+                    lastHandledGenIdx = -1
+                }
+                lastGenFingerprint = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
+            } else {
+                lastHandledGenIdx = -1
+                lastGenFingerprint = ""
+            }
+        }
 
         var ioBuf = [UInt8](repeating: 0, count: 8192)
         var pollfds = [
@@ -637,7 +749,8 @@ private func runMain() -> Int32 {
                 let n = Darwin.read(child.masterFD, &ioBuf, ioBuf.count)
                 if n > 0 {
                     writeAll(fd: STDOUT_FILENO, bytes: ioBuf, count: n, maxWaitMs: 1000)
-                    if let chunk = String(bytes: ioBuf[0..<n], encoding: .utf8) {
+                    let chunk = utf8Decoder.decode(ioBuf[0..<n])
+                    if !chunk.isEmpty {
                         let clean = CLIQuotaErrorClassifier.stripANSI(chunk)
                         if !clean.isEmpty {
                             // Catch mid-session `/model` switches directly from agy's status line,
@@ -689,7 +802,7 @@ private func runMain() -> Int32 {
                 break childLoop
             }
 
-            // 5. Periodic monitor tick (~350ms): conversation ID, SQLite gen_metadata error, external tray switch
+            // 5. Periodic monitor tick (~350ms): per-process log, conversation ID, SQLite gen_metadata error, external tray switch
             let now = Date().timeIntervalSince1970
             if now - lastMonitorCheck >= 0.35 {
                 lastMonitorCheck = now
@@ -715,25 +828,46 @@ private func runMain() -> Int32 {
                     break childLoop
                 }
 
-                // 5a. Track live active conversation UUID
-                if let detected = CLIConversationMonitor.detectActiveConversationId(
-                    in: convDir,
-                    baselineMtimes: baselineMtimes,
-                    sessionStart: spawnStart,
-                    cwd: cwd
-                ) {
-                    if detected != trackedConversationId {
-                        trackedConversationId = detected
-                        lastHandledGenIdx = -1
-                        lastGenFingerprint = ""
+                // 5a. Poll per-process `agy --log-file` for authoritative root conversation ID,
+                // real OAuth account, live `/model` overrides, and `Shift+Tab` execution mode.
+                if let signals = logTailer?.poll() {
+                    if let conv = signals.conversationId {
+                        logIdentifiedConversation = true
+                        adoptConversationId(conv, fromLog: true)
+                    }
+                    if let authEmail = signals.authenticatedEmail {
+                        if let matched = AccountStore().load().accounts.first(where: {
+                            $0.email.caseInsensitiveCompare(authEmail) == .orderedSame
+                        }) {
+                            sessionRefreshToken = matched.token.refreshToken
+                        }
+                    }
+                    if let m = signals.model, (activeSessionModel == nil || userHasTypedInSession) {
+                        activeSessionModel = m
+                        activeSessionEffort = signals.effort
+                    }
+                    if let mode = signals.cycleMode {
+                        activeSessionMode = mode
                     }
                 }
 
+                // Fallback conversation directory scan ONLY when per-process log has not yet identified
+                // this process's root conversation (prevents subagent DBs or sibling terminals from hijacking).
+                if !logIdentifiedConversation,
+                   let detected = CLIConversationMonitor.detectActiveConversationId(
+                       in: convDir,
+                       baselineMtimes: baselineMtimes,
+                       sessionStart: spawnStart,
+                       cwd: cwd
+                   ) {
+                    adoptConversationId(detected, fromLog: false)
+                }
+
                 // 5b. Check for manual account switch from Open AGManager Tray / GUI
-                let credMtime = ((try? FileManager.default.attributesOfItem(atPath: credURL.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-                if credMtime > lastCredMtime + 0.001 {
-                    lastCredMtime = credMtime
-                    if let snap = CLICredentialStore.readLocalFileCredentials(),
+                let credFP = credentialFileFingerprint()
+                if !credFP.isEmpty && credFP != lastCredFingerprint {
+                    lastCredFingerprint = credFP
+                    if let snap = CLICredentialStore.readLocalFileCredentials(homeDirectory: effectiveHomeURL),
                        !snap.refreshToken.isEmpty {
                         if sessionRefreshToken == nil {
                             sessionRefreshToken = snap.refreshToken
@@ -748,7 +882,8 @@ private func runMain() -> Int32 {
                                 conversationId: trackedConversationId,
                                 autoContinuePrompt: nil,
                                 overrideModel: activeSessionModel,
-                                overrideEffort: activeSessionEffort
+                                overrideEffort: activeSessionEffort,
+                                overrideMode: activeSessionMode
                             )
                             shouldRespawn = true
                             break childLoop
@@ -822,7 +957,7 @@ private func runMain() -> Int32 {
                             lastAutoRotateAt = now
                             rotationTimestamps.append(now)
                             sessionRefreshToken = outcome.nextAccount.token.refreshToken
-                            lastCredMtime = ((try? FileManager.default.attributesOfItem(atPath: credURL.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? now
+                            lastCredFingerprint = credentialFileFingerprint()
 
                             stopChildGracefully(child)
                             let prevStr = outcome.previousEmail ?? "current account"
@@ -841,7 +976,8 @@ private func runMain() -> Int32 {
                                 conversationId: trackedConversationId,
                                 autoContinuePrompt: continuePrompt,
                                 overrideModel: activeSessionModel,
-                                overrideEffort: activeSessionEffort
+                                overrideEffort: activeSessionEffort,
+                                overrideMode: activeSessionMode
                             )
                             shouldRespawn = true
                             break childLoop

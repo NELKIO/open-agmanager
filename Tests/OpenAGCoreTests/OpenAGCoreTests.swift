@@ -1627,6 +1627,235 @@ struct OpenAGCoreTests {
         #expect(afterUninstall.trimmingCharacters(in: .whitespacesAndNewlines) == "export FOO=bar")
     }
 
+    @Test("Codex, Antigravity, and OpenAI translators lift in-band system/developer messages out of Anthropic messages[]")
+    func codexAndTranslatorsLiftInBandSystemMessages() {
+        // Exact shape sent by Claude Code when SessionStart hooks (e.g. superpowers) inject context
+        let body: [String: Any] = [
+            "model": "gpt-6.2-astra",
+            "max_tokens": 1024,
+            "system": [
+                ["type": "text", "text": "Base system prompt."]
+            ],
+            "messages": [
+                ["role": "user", "content": [["type": "text", "text": "hi"]]],
+                ["role": "system", "content": [["type": "text", "text": "SessionStart hook context."]]],
+                ["role": "developer", "content": "Developer guidance."],
+                ["role": "assistant", "content": [["type": "text", "text": "Hello!"]]],
+                ["role": "user", "content": "Next question"]
+            ],
+            "tools": [
+                ["name": "ping", "description": "Ping tool", "input_schema": [String: Any]()]
+            ]
+        ]
+
+        // 1. Codex Responses API strictly rejects role=system/developer inside `input`
+        let codex = CodexTranslators.anthropicToCodexResponses(body, resolvedModel: "gpt-6.2-astra")
+        let instructions = (codex["instructions"] as? String) ?? ""
+        #expect(instructions.contains("Base system prompt."))
+        #expect(instructions.contains("SessionStart hook context."))
+        #expect(instructions.contains("Developer guidance."))
+
+        let inputItems = (codex["input"] as? [[String: Any]]) ?? []
+        let inputRoles = inputItems.compactMap { $0["role"] as? String }
+        #expect(inputRoles == ["user", "assistant", "user"])
+        #expect(!inputRoles.contains("system"))
+        #expect(!inputRoles.contains("developer"))
+
+        // Empty tool schema gets type: "object"
+        let codexTools = (codex["tools"] as? [[String: Any]]) ?? []
+        let toolParams = codexTools.first?["parameters"] as? [String: Any]
+        #expect((toolParams?["type"] as? String) == "object")
+
+        // 2. Antigravity v1internal lifts in-band system into systemInstruction
+        let ag = ProxyTranslators.anthropicToAntigravity(body: body, resolvedModel: "gemini-4-neon-high", projectId: "p1")
+        let req = (ag["request"] as? [String: Any]) ?? [:]
+        let sysParts = ((req["systemInstruction"] as? [String: Any])?["parts"] as? [[String: Any]]) ?? []
+        let sysJoined = sysParts.compactMap { $0["text"] as? String }.joined(separator: "\n")
+        #expect(sysJoined.contains("Base system prompt."))
+        #expect(sysJoined.contains("SessionStart hook context."))
+        #expect(sysJoined.contains("Developer guidance."))
+        let agContents = (req["contents"] as? [[String: Any]]) ?? []
+        #expect(agContents.compactMap { $0["role"] as? String } == ["user", "model", "user"])
+
+        // 3. OpenAI cross-translator merges all system messages into single leading role=system
+        let oai = ProxyTranslators.anthropicRequestToOpenAI(body, model: "deepseek-v4-pro", stream: true)
+        let oaiMsgs = (oai["messages"] as? [[String: Any]]) ?? []
+        let oaiRoles = oaiMsgs.compactMap { $0["role"] as? String }
+        #expect(oaiRoles == ["system", "user", "assistant", "user"])
+        let firstSys = (oaiMsgs.first?["content"] as? String) ?? ""
+        #expect(firstSys.contains("SessionStart hook context."))
+        #expect(firstSys.contains("Developer guidance."))
+    }
+
+    @Test("Orchestrator meta-models and GPT 3P quota eligibility work across Pro and Trial accounts")
+    func orchestratorAndGptQuotaEligibility() {
+        let tok = OAuthTokenData(accessToken: "a", refreshToken: "r", expiresIn: 3600, expiryTimestamp: 9_999_999_999)
+        let proAcc = ManagedAccount(
+            id: "pro",
+            email: "pro@example.com",
+            token: tok,
+            quota: AccountQuota(
+                models: [
+                    ModelQuota(name: "gemini-4-neon", percentage: 90),
+                    ModelQuota(name: "gemini-4-carbon", percentage: 90),
+                    ModelQuota(name: "gemini-4-hydrogen", percentage: 90),
+                    ModelQuota(name: "claude-opus-5-5", percentage: 40)
+                ],
+                quotaGroups: [
+                    QuotaGroup(displayName: "Gemini Models", buckets: [QuotaBucket(bucketId: "g5", window: "5h", remainingFraction: 0.90, resetTime: "")]),
+                    QuotaGroup(displayName: "Claude and GPT models", buckets: [QuotaBucket(bucketId: "c5", window: "5h", remainingFraction: 0.40, resetTime: "")])
+                ],
+                subscriptionTier: "g1-pro-tier",
+                isTrial: false
+            )
+        )
+        let trialAcc = ManagedAccount(
+            id: "trial",
+            email: "trial@example.com",
+            token: tok,
+            quota: AccountQuota(
+                models: [
+                    ModelQuota(name: "gemini-4-hydrogen", percentage: 100),
+                    ModelQuota(name: "gemini-3-flash", percentage: 100)
+                ],
+                quotaGroups: [
+                    QuotaGroup(displayName: "Gemini Models", buckets: [QuotaBucket(bucketId: "g5", window: "5h", remainingFraction: 1.0, resetTime: "")])
+                ],
+                subscriptionTier: "g1-pro-tier",
+                isTrial: true
+            )
+        )
+
+        #expect(proAcc.supportsModel("gemini-pro-orchestrator-neon") == true)
+        #expect(proAcc.supportsModel("gemini-pro-orchestrator") == true)
+        #expect(proAcc.supportsModel("gemini-pro-orchestrator-argon") == true)
+        #expect(trialAcc.supportsModel("gemini-pro-orchestrator-neon") == false)
+        #expect(trialAcc.supportsModel("gemini-pro-orchestrator") == false)
+        #expect(trialAcc.supportsModel("gemini-pro-orchestrator-argon") == false)
+
+        // GPT models share the Claude and GPT models (3P) quota group
+        #expect(proAcc.effectiveQuotaPercentage(forModelHint: "gpt-oss-120b") == 40)
+        #expect(trialAcc.effectiveQuotaPercentage(forModelHint: "gpt-oss-120b") == 0)
+
+        // Ranking for orchestrator selects Pro, never Trial
+        #expect(AccountRotation.rankedHealthyAccounts([trialAcc, proAcc], modelHint: "gemini-pro-orchestrator-neon").map(\.id) == ["pro"])
+    }
+
+    @Test("CLIAutoRotate hardening: flag values, -c/-i preservation, UTF-8 chunk boundaries, CLILogMonitor, and single-DB workspace rejection")
+    func cliAutoRotateHardeningEdgeCases() throws {
+        // 1. Valued-flag passthrough edge cases
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["-i", "-p"], isTTY: true, env: [:]) == false)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["--agent", "-h"], isTTY: true, env: [:]) == false)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["--add-dir", "usage"], isTTY: true, env: [:]) == false)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["--model", "gemini-4-neon", "usage"], isTTY: true, env: [:]) == true)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["--print-timeout=30"], isTTY: true, env: [:]) == true)
+        #expect(CLIWrapperArgBuilder.shouldPassthrough(args: ["--", "-p"], isTTY: true, env: [:]) == false)
+
+        // 2. Preserve `-c` & `-i` when conversationId is nil; strip them + `--new-project` once conversationId is known
+        let earlyReload = CLIWrapperArgBuilder.buildResumeArguments(
+            originalArgs: ["-c", "-i", "keep me", "--mode", "plan"],
+            conversationId: nil,
+            autoContinuePrompt: nil,
+            overrideModel: "gemini-4-neon",
+            overrideEffort: "medium",
+            overrideMode: "auto",
+            injectLogFilePath: "/tmp/private.log"
+        )
+        #expect(earlyReload == ["-c", "-i", "keep me", "--model", "gemini-4-neon", "--effort", "medium", "--mode", "auto", "--log-file", "/tmp/private.log"])
+
+        // Respect user's explicit --log-file and strip --new-project when resuming
+        let withUserLog = CLIWrapperArgBuilder.buildResumeArguments(
+            originalArgs: ["--new-project", "-c", "--log-file", "/tmp/user.log", "--mode", "plan"],
+            conversationId: "conv-77",
+            autoContinuePrompt: nil,
+            overrideMode: "accept-edits",
+            injectLogFilePath: "/tmp/should-not-inject.log"
+        )
+        #expect(withUserLog == ["--log-file", "/tmp/user.log", "--mode", "accept-edits", "--resume", "conv-77"])
+        #expect(CLIWrapperArgBuilder.extractLogFilePath(from: ["--log-file=/tmp/custom.log"]) == "/tmp/custom.log")
+        #expect(CLIWrapperArgBuilder.extractMode(from: ["--mode", "plan"]) == "plan")
+
+        // 3. UTF-8 multi-byte chunk boundary accumulator
+        var acc = UTF8ChunkAccumulator()
+        let sample = "Привет · ─── 🚀 Gemini 4 Neon"
+        let rawBytes = Array(sample.utf8)
+        var rebuilt = ""
+        // Feed 1 byte at a time to split every single multi-byte sequence!
+        for i in 0..<rawBytes.count {
+            rebuilt.append(acc.decode(rawBytes[i...i]))
+        }
+        rebuilt.append(acc.flush())
+        #expect(rebuilt == sample)
+
+        // 4. CLILogMonitor & CLILogFileTailer
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-log-test-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let logURL = tmp.appendingPathComponent("agy.log")
+        try "".write(to: logURL, atomically: true, encoding: .utf8)
+        let tailer = CLILogFileTailer(url: logURL)
+        #expect(tailer.poll() == nil)
+
+        let batch1 = """
+        I1210 14:00:01.000 server_oauth.go:226] OAuth: authenticated successfully as tester@example.com
+        I1210 14:00:01.050 conversation_manager.go:1283] Streaming conversation 11111111-2222-3333-4444-555555555555
+        I1210 14:00:01.100 model_config_manager.go:375] Propagating selected model override to backend: label="Gemini 4 Neon (Medium)"
+        I1210 14:00:01.120 manager.go:1801] SetCycleMode called: plan
+        """ + "\n"
+        try batch1.write(to: logURL, atomically: false, encoding: .utf8)
+
+        let sig1 = tailer.poll()
+        #expect(sig1?.authenticatedEmail == "tester@example.com")
+        #expect(sig1?.conversationId == "11111111-2222-3333-4444-555555555555")
+        #expect(sig1?.model == "gemini-4-neon")
+        #expect(sig1?.effort == "medium")
+        #expect(sig1?.cycleMode == "plan")
+        #expect(tailer.poll() == nil)
+
+        // Incremental write with partial line split across polls
+        let fh = try FileHandle(forWritingTo: logURL)
+        try fh.seekToEnd()
+        fh.write(Data("I1210 14:00:05.000 model_config_manager.go:375] Propagating selected model override to backend: label=\"Orchestrator".utf8))
+        #expect(tailer.poll() == nil)
+        fh.write(Data(" (Neon)\"\nI1210 14:00:05.050 manager.go:1801] SetCycleMode called: auto\n".utf8))
+        try fh.close()
+
+        let sig2 = tailer.poll()
+        #expect(sig2?.model == "gemini-pro-orchestrator-neon")
+        #expect(sig2?.effort == nil)
+        #expect(sig2?.cycleMode == "auto")
+
+        // 5. Single changed DB belonging to another workspace must NOT be hijacked
+        let otherDB = tmp.appendingPathComponent("other-term.db")
+        var db: OpaquePointer?
+        #expect(sqlite3_open(otherDB.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        #expect(sqlite3_exec(db, "CREATE TABLE trajectory_metadata_blob (id INTEGER PRIMARY KEY, data BLOB);", nil, nil, nil) == SQLITE_OK)
+        var stmt: OpaquePointer?
+        #expect(sqlite3_prepare_v2(db, "INSERT INTO trajectory_metadata_blob(id, data) VALUES (1, ?)", -1, &stmt, nil) == SQLITE_OK)
+        let foreignPath = Data("file:///Users/demo/project-B".utf8)
+        _ = foreignPath.withUnsafeBytes { raw in
+            sqlite3_bind_blob(stmt, 1, raw.baseAddress, Int32(foreignPath.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+        }
+        #expect(sqlite3_step(stmt) == SQLITE_DONE)
+        sqlite3_finalize(stmt)
+
+        #expect(CLIConversationMonitor.dbWorkspaceMatch(otherDB, cwd: "/Users/demo/project-A") == .mismatches)
+        #expect(CLIConversationMonitor.detectActiveConversationId(
+            in: tmp,
+            baselineMtimes: [:],
+            sessionStart: Date().timeIntervalSince1970 - 5,
+            cwd: "/Users/demo/project-A"
+        ) == nil)
+        #expect(CLIConversationMonitor.detectActiveConversationId(
+            in: tmp,
+            baselineMtimes: [:],
+            sessionStart: Date().timeIntervalSince1970 - 5,
+            cwd: "/Users/demo/project-B"
+        ) == "other-term")
+    }
+
     // MARK: - Socket Test Helpers
 
     private func connectLoopback(port: UInt16) -> Int32 {

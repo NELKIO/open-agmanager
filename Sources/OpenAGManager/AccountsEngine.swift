@@ -174,7 +174,7 @@ final class AccountsEngine: ObservableObject {
 
     func refreshAllQuotasIfStale(minInterval: TimeInterval = AccountsEngine.focusRefreshMinIntervalSeconds, reason: String = "auto") async {
         guard autoRefreshEnabled else { return }
-        refreshActiveCLIDetection()
+        await refreshActiveCLIDetectionAsync()
         guard !accounts.isEmpty, !isRefreshingAll else { return }
         if let last = lastRefreshCompletedAt, Date().timeIntervalSince(last) < minInterval {
             return
@@ -186,7 +186,7 @@ final class AccountsEngine: ObservableObject {
     /// keeping the menu bar tray percentage up to date without polling idle accounts.
     func refreshActiveCLIAccountIfStale(minInterval: TimeInterval = AccountsEngine.activeAccountRefreshIntervalSeconds - 15) async {
         guard autoRefreshEnabled else { return }
-        refreshActiveCLIDetection()
+        await refreshActiveCLIDetectionAsync()
         guard !isRefreshingAll, !isWarmingUpAll, isSwitchingId == nil else { return }
         guard let active = activeCLIAccount, !refreshingIds.contains(active.id) else { return }
         if let lastUpdated = active.quota?.lastUpdated {
@@ -241,15 +241,19 @@ final class AccountsEngine: ObservableObject {
     }
 
     func refreshActiveCLIDetection() {
+        Task { @MainActor [weak self] in
+            await self?.refreshActiveCLIDetectionAsync()
+        }
+    }
+
+    func refreshActiveCLIDetectionAsync() async {
         activeCLIDetectionGeneration += 1
         let gen = activeCLIDetectionGeneration
-        Task.detached(priority: .utility) {
-            let snap = CLICredentialStore.readCurrentCLICredentials()
-            await MainActor.run { [weak self] in
-                guard let self, self.activeCLIDetectionGeneration == gen else { return }
-                self.activeCLIRefreshToken = snap?.refreshToken
-            }
-        }
+        let snap = await Task.detached(priority: .utility) {
+            CLICredentialStore.readCurrentCLICredentials()
+        }.value
+        guard self.activeCLIDetectionGeneration == gen else { return }
+        self.activeCLIRefreshToken = snap?.refreshToken
     }
 
     // MARK: - Refresh Quota

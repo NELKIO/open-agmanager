@@ -282,7 +282,7 @@ public enum ProxyTranslators {
     ) -> [String: Any] {
         var inner: [String: Any] = [:]
 
-        // 1. System prompt
+        // 1. System prompt (additional in-band system/developer messages from `messages` are appended below)
         var systemParts: [[String: Any]] = []
         if let sysStr = body["system"] as? String, !sysStr.isEmpty {
             systemParts.append(["text": sysStr])
@@ -292,9 +292,6 @@ public enum ProxyTranslators {
                     systemParts.append(["text": text])
                 }
             }
-        }
-        if !systemParts.isEmpty {
-            inner["systemInstruction"] = ["parts": systemParts]
         }
 
         // 2. Build tool_use id -> name lookup for tool_result association
@@ -312,10 +309,22 @@ public enum ProxyTranslators {
             }
         }
 
-        // 3. Convert messages to Gemini contents
+        // 3. Convert messages to Gemini contents (lift any in-band system/developer messages into systemInstruction)
         var contents: [[String: Any]] = []
         for msg in rawMessages {
-            let roleRaw = (msg["role"] as? String) ?? "user"
+            let roleRaw = ((msg["role"] as? String) ?? "user").lowercased()
+            if roleRaw == "system" || roleRaw == "developer" {
+                if let text = msg["content"] as? String, !text.isEmpty {
+                    systemParts.append(["text": text])
+                } else if let blocks = msg["content"] as? [[String: Any]] {
+                    for b in blocks {
+                        if let t = b["text"] as? String, !t.isEmpty {
+                            systemParts.append(["text": t])
+                        }
+                    }
+                }
+                continue
+            }
             let role = (roleRaw == "assistant") ? "model" : "user"
             var parts: [[String: Any]] = []
 
@@ -369,6 +378,9 @@ public enum ProxyTranslators {
                     contents.append(["role": role, "parts": parts])
                 }
             }
+        }
+        if !systemParts.isEmpty {
+            inner["systemInstruction"] = ["parts": systemParts]
         }
         if contents.isEmpty {
             contents.append(["role": "user", "parts": [["text": " "]]])
@@ -953,15 +965,16 @@ public enum ProxyTranslators {
 
     /// Translates an Anthropic `/v1/messages` request into an OpenAI `/v1/chat/completions` request.
     public static func anthropicRequestToOpenAI(_ body: [String: Any], model: String, stream: Bool) -> [String: Any] {
+        var systemParts: [String] = []
         var outMessages: [[String: Any]] = []
 
         // System prompt
         if let sysStr = body["system"] as? String, !sysStr.isEmpty {
-            outMessages.append(["role": "system", "content": sysStr])
+            systemParts.append(sysStr)
         } else if let sysBlocks = body["system"] as? [[String: Any]] {
             let joined = sysBlocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
             if !joined.isEmpty {
-                outMessages.append(["role": "system", "content": joined])
+                systemParts.append(joined)
             }
         }
 
@@ -970,14 +983,25 @@ public enum ProxyTranslators {
 
         let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
         for msg in rawMessages {
-            let role = (msg["role"] as? String) ?? "user"
+            let role = ((msg["role"] as? String) ?? "user").lowercased()
+            // Lift any in-band system/developer messages (e.g. Claude Code hooks) into the single leading system message
+            if role == "system" || role == "developer" {
+                if let text = msg["content"] as? String, !text.isEmpty {
+                    systemParts.append(text)
+                } else if let blocks = msg["content"] as? [[String: Any]] {
+                    let joined = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                    if !joined.isEmpty { systemParts.append(joined) }
+                }
+                continue
+            }
+            let targetRole = (role == "assistant") ? "assistant" : "user"
             if let text = msg["content"] as? String {
-                outMessages.append(["role": role, "content": text])
+                outMessages.append(["role": targetRole, "content": text])
                 continue
             }
             guard let blocks = msg["content"] as? [[String: Any]] else { continue }
 
-            if role == "assistant" {
+            if targetRole == "assistant" {
                 var textParts: [String] = []
                 var thinkingParts: [String] = []
                 var toolCalls: [[String: Any]] = []
@@ -1037,6 +1061,10 @@ public enum ProxyTranslators {
                     }
                 }
             }
+        }
+
+        if !systemParts.isEmpty {
+            outMessages.insert(["role": "system", "content": systemParts.joined(separator: "\n\n")], at: 0)
         }
 
         var req: [String: Any] = [
