@@ -56,20 +56,104 @@ final class AppCoordinator: ObservableObject {
     }
 }
 
+private enum MenuBarTrayImageRenderer {
+    private static let barHeight: CGFloat = 22
+
+    static func renderStacked(symbolName: String, text: String) -> NSImage {
+        let font = NSFont.monospacedDigitSystemFont(ofSize: 9.5, weight: .medium)
+        let attrs: [NSAttributedString.Key: Any] = [
+            .font: font,
+            .foregroundColor: NSColor.black
+        ]
+        let attrText = NSAttributedString(string: text, attributes: attrs)
+        let textSize = attrText.size()
+
+        let symCfg = NSImage.SymbolConfiguration(pointSize: 9.0, weight: .semibold)
+        let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(symCfg)
+        let symSize = sym?.size ?? NSSize(width: 9, height: 10)
+
+        let width = max(24, ceil(max(textSize.width, symSize.width)) + 2)
+        let image = NSImage(size: NSSize(width: width, height: barHeight), flipped: false) { _ in
+            if let sym {
+                let iconX = ((width - symSize.width) / 2.0).rounded()
+                let iconRect = NSRect(x: iconX, y: 11.0, width: symSize.width, height: symSize.height)
+                sym.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            }
+            let textX = ((width - textSize.width) / 2.0).rounded()
+            attrText.draw(at: NSPoint(x: textX, y: 0.5))
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+
+    static func renderDualStacked(symbolName: String, topText: String, bottomText: String) -> NSImage {
+        let topFont = NSFont.monospacedDigitSystemFont(ofSize: 9.0, weight: .medium)
+        let bottomFont = NSFont.monospacedDigitSystemFont(ofSize: 8.5, weight: .regular)
+        let topAttr = NSAttributedString(string: topText, attributes: [
+            .font: topFont,
+            .foregroundColor: NSColor.black
+        ])
+        let bottomAttr = NSAttributedString(string: bottomText, attributes: [
+            .font: bottomFont,
+            .foregroundColor: NSColor.black.withAlphaComponent(0.76)
+        ])
+        let topSize = topAttr.size()
+        let bottomSize = bottomAttr.size()
+        let colW = ceil(max(topSize.width, bottomSize.width))
+
+        let symCfg = NSImage.SymbolConfiguration(pointSize: 11.5, weight: .medium)
+        let sym = NSImage(systemSymbolName: symbolName, accessibilityDescription: nil)?
+            .withSymbolConfiguration(symCfg)
+        let symSize = sym?.size ?? NSSize(width: 11, height: 12)
+
+        let gap: CGFloat = 2.0
+        let width = ceil(symSize.width + gap + colW + 2)
+        let image = NSImage(size: NSSize(width: width, height: barHeight), flipped: false) { _ in
+            if let sym {
+                let iconY = ((barHeight - symSize.height) / 2.0).rounded()
+                let iconRect = NSRect(x: 1, y: iconY, width: symSize.width, height: symSize.height)
+                sym.draw(in: iconRect, from: .zero, operation: .sourceOver, fraction: 1.0)
+            }
+            let colX = symSize.width + gap + 1
+            let topX = colX + ((colW - topSize.width) / 2.0).rounded()
+            let bottomX = colX + ((colW - bottomSize.width) / 2.0).rounded()
+            topAttr.draw(at: NSPoint(x: topX, y: 10.5))
+            bottomAttr.draw(at: NSPoint(x: bottomX, y: 0.5))
+            return true
+        }
+        image.isTemplate = true
+        return image
+    }
+}
+
 private struct MenuBarIconLabel: View {
     @ObservedObject var accounts: AccountsEngine
     @ObservedObject var proxy: ProxyEngine
     @AppStorage(TrayQuotaDisplayMode.storageKey) private var displayModeRaw: String = TrayQuotaDisplayMode.window5h.rawValue
 
     var body: some View {
+        let symbolName = proxy.isRunning ? "bolt.shield.fill" : "bolt.shield"
         let mode = TrayQuotaDisplayMode(rawValue: displayModeRaw) ?? .window5h
-        let quotaText = accounts.activeCLIAccount?.trayQuotaText(mode: mode)
-        HStack(spacing: 4) {
-            Image(systemName: proxy.isRunning ? "bolt.shield.fill" : "bolt.shield")
-            if let quotaText {
-                Text(quotaText)
-                    .monospacedDigit()
+        if let active = accounts.activeCLIAccount,
+           let quotaText = active.trayQuotaText(mode: mode) {
+            if mode == .dual,
+               let w5 = active.primaryWindowPercentages.window5h,
+               let w7 = active.primaryWindowPercentages.weekly7d {
+                Image(nsImage: MenuBarTrayImageRenderer.renderDualStacked(
+                    symbolName: symbolName,
+                    topText: "\(w5)%",
+                    bottomText: "\(w7)%"
+                ))
+            } else {
+                Image(nsImage: MenuBarTrayImageRenderer.renderStacked(
+                    symbolName: symbolName,
+                    text: quotaText
+                ))
             }
+        } else {
+            Image(systemName: symbolName)
         }
     }
 }
