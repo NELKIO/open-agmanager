@@ -245,14 +245,7 @@ private func pickAndSwitchNextAccount(
     _ = try? store.mergeExisting(freshCandidates)
 
     let ranked = AccountRotation.rankedHealthyAccounts(freshCandidates, modelHint: failedModel)
-        .filter { acc in
-            if acc.quota == nil { return true }
-            return acc.effectiveQuotaPercentage(forModelHint: failedModel) > 0
-        }
-
-    // Prefer accounts with >= 5% remaining quota, fall back to any > 0%
-    let chosen = ranked.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: failedModel) >= 5 })
-        ?? ranked.first
+    let chosen = AccountRotation.pickBestReplacement(from: ranked, modelHint: failedModel)
 
     guard var target = chosen else {
         return (nil, "all other enabled accounts currently have 0% remaining quota")

@@ -1741,6 +1741,58 @@ struct OpenAGCoreTests {
         #expect(AccountRotation.rankedHealthyAccounts([trialAcc, proAcc], modelHint: "gemini-pro-orchestrator-neon").map(\.id) == ["pro"])
     }
 
+    @Test("AccountRotation burns normal PRO/ULTRA accounts down to 0% before touching PRO Trial or FREE")
+    func accountRotationStrictPaidBeforeTrialAndFree() {
+        func makeAcc(id: String, tier: String, isTrial: Bool, pct: Double) -> ManagedAccount {
+            ManagedAccount(
+                id: id,
+                email: "\(id)@example.com",
+                token: OAuthTokenData(accessToken: "at-\(id)", refreshToken: "rt-\(id)", expiresIn: 3600, expiryTimestamp: 9_999_999_999),
+                quota: AccountQuota(
+                    quotaGroups: [
+                        QuotaGroup(displayName: "Gemini Models", buckets: [
+                            QuotaBucket(bucketId: "g5", window: "5h", remainingFraction: pct, resetTime: "")
+                        ])
+                    ],
+                    subscriptionTier: tier,
+                    isTrial: isTrial
+                )
+            )
+        }
+
+        let ultra1 = makeAcc(id: "ultra-1pct", tier: "g1-ultra-tier", isTrial: false, pct: 0.01)
+        let pro60 = makeAcc(id: "pro-60pct", tier: "g1-pro-tier", isTrial: false, pct: 0.60)
+        let pro1 = makeAcc(id: "pro-1pct", tier: "g1-pro-tier", isTrial: false, pct: 0.01)
+        let pro0 = makeAcc(id: "pro-0pct", tier: "g1-pro-tier", isTrial: false, pct: 0.0)
+        let trial100 = makeAcc(id: "trial-100pct", tier: "g1-pro-tier", isTrial: true, pct: 1.0)
+        let trial1 = makeAcc(id: "trial-1pct", tier: "g1-pro-tier", isTrial: true, pct: 0.01)
+        let free100 = makeAcc(id: "free-100pct", tier: "FREE", isTrial: false, pct: 1.0)
+
+        let ranked = AccountRotation.rankedHealthyAccounts([pro0, free100, trial1, trial100, pro1, ultra1, pro60])
+        #expect(ranked.map(\.id) == ["pro-60pct", "ultra-1pct", "pro-1pct", "trial-100pct", "trial-1pct", "free-100pct", "pro-0pct"])
+
+        // Auto-rotate replacement strictly picks 1% normal PRO over 100% PRO Trial
+        let replPaidFirst = AccountRotation.pickBestReplacement(from: AccountRotation.rankedHealthyAccounts([pro0, free100, trial100, pro1]))
+        #expect(replPaidFirst?.id == "pro-1pct")
+
+        // Only when ALL normal PRO are 0% does Trial get picked (and Trial 1% beats Free 100%)
+        let replTrial = AccountRotation.pickBestReplacement(from: AccountRotation.rankedHealthyAccounts([pro0, free100, trial1]))
+        #expect(replTrial?.id == "trial-1pct")
+
+        // Only when ALL Pro & Trial are 0% does Free get picked
+        let trial0 = makeAcc(id: "trial-0pct", tier: "g1-pro-tier", isTrial: true, pct: 0.0)
+        let replFree = AccountRotation.pickBestReplacement(from: AccountRotation.rankedHealthyAccounts([pro0, trial0, free100]))
+        #expect(replFree?.id == "free-100pct")
+
+        // Smart Rotate stays on live paid PRO rather than jumping off onto Trial/Free when no other paid PRO has quota
+        let stayOnPro = AccountRotation.pickNextForRotation(accounts: [pro60, pro0, trial100, free100], currentRefreshToken: "rt-pro-60pct")
+        #expect(stayOnPro?.id == "pro-60pct")
+
+        // Once paid PRO hits 0%, Smart Rotate immediately falls back to Trial
+        let fallbackToTrial = AccountRotation.pickNextForRotation(accounts: [pro0, trial100, free100], currentRefreshToken: "rt-pro-0pct")
+        #expect(fallbackToTrial?.id == "trial-100pct")
+    }
+
     @Test("CLIAutoRotate hardening: flag values, -c/-i preservation, UTF-8 chunk boundaries, CLILogMonitor, and single-DB workspace rejection")
     func cliAutoRotateHardeningEdgeCases() throws {
         // 1. Valued-flag passthrough edge cases

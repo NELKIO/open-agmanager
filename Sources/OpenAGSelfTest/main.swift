@@ -324,12 +324,24 @@ struct SelfTestRunner {
                         isTrial: false
                     )
                 )
-                let proDepleted = ManagedAccount(
+                let proLow = ManagedAccount(
                     email: "pro-low@gmail.com",
                     token: OAuthTokenData(accessToken: "a2", refreshToken: "rt-pro-low"),
                     quota: AccountQuota(
                         quotaGroups: [
-                            QuotaGroup(displayName: "Gemini Models", buckets: [QuotaBucket(bucketId: "g-5h", window: "5h", remainingFraction: 0.01, resetTime: "")])
+                            QuotaGroup(displayName: "Gemini Models", buckets: [QuotaBucket(bucketId: "g-5h", window: "5h", remainingFraction: 0.02, resetTime: "")])
+                        ],
+                        subscriptionTier: "g1-pro-tier",
+                        tierDisplayName: "Google AI Pro",
+                        isTrial: false
+                    )
+                )
+                let proZero = ManagedAccount(
+                    email: "pro-zero@gmail.com",
+                    token: OAuthTokenData(accessToken: "a5", refreshToken: "rt-pro-zero"),
+                    quota: AccountQuota(
+                        quotaGroups: [
+                            QuotaGroup(displayName: "Gemini Models", buckets: [QuotaBucket(bucketId: "g-5h", window: "5h", remainingFraction: 0.0, resetTime: "")])
                         ],
                         subscriptionTier: "g1-pro-tier",
                         tierDisplayName: "Google AI Pro",
@@ -348,23 +360,43 @@ struct SelfTestRunner {
                         isTrial: true
                     )
                 )
+                let freeFull = ManagedAccount(
+                    email: "free-full@gmail.com",
+                    token: OAuthTokenData(accessToken: "a6", refreshToken: "rt-free"),
+                    quota: AccountQuota(
+                        quotaGroups: [
+                            QuotaGroup(displayName: "Gemini Models", buckets: [QuotaBucket(bucketId: "g-5h", window: "5h", remainingFraction: 1.0, resetTime: "")])
+                        ],
+                        subscriptionTier: "FREE",
+                        isTrial: false
+                    )
+                )
                 let needsVerif = ManagedAccount(
                     email: "verif@gmail.com",
                     token: OAuthTokenData(accessToken: "a4", refreshToken: "rt-verif"),
                     quota: AccountQuota(subscriptionTier: "g1-pro-tier", isTrial: false, validationRequired: true, validationURL: "https://accounts.google.com/v3/signin/continue")
                 )
 
-                let all = [proDepleted, needsVerif, trialFull, proFull]
+                // Paid Pro accounts with >0% (even 2%) strictly beat 99% Trial and 100% Free; only 0% Pro falls below them
+                let all = [proZero, freeFull, proLow, needsVerif, trialFull, proFull]
                 let ranked = AccountRotation.rankedHealthyAccounts(all)
-                try check(ranked.map(\.email) == ["pro-full@gmail.com", "trial-full@gmail.com", "pro-low@gmail.com"], "Unexpected ranking: \(ranked.map(\.email))")
+                try check(
+                    ranked.map(\.email) == ["pro-full@gmail.com", "pro-low@gmail.com", "trial-full@gmail.com", "free-full@gmail.com", "pro-zero@gmail.com"],
+                    "Unexpected ranking: \(ranked.map(\.email))"
+                )
 
-                // Rotating away from depleted Pro picks full Pro
-                let pick1 = AccountRotation.pickNextForRotation(accounts: all, currentRefreshToken: "rt-pro-low")
+                // Rotating away from 0% Pro picks full Pro
+                let pick1 = AccountRotation.pickNextForRotation(accounts: all, currentRefreshToken: "rt-pro-zero")
                 try check(pick1?.email == "pro-full@gmail.com", "Expected pro-full, got \(String(describing: pick1?.email))")
 
-                // Rotating when already on #1 picks next healthy with >=10% (trial-full)
+                // Rotating when on #1 Pro rotates to another usable paid Pro (pro-low 2%), NEVER jumping to Trial
                 let pick2 = AccountRotation.pickNextForRotation(accounts: all, currentRefreshToken: "rt-pro-full")
-                try check(pick2?.email == "trial-full@gmail.com", "Expected trial-full when rotating off #1, got \(String(describing: pick2?.email))")
+                try check(pick2?.email == "pro-low@gmail.com", "Expected pro-low before trial, got \(String(describing: pick2?.email))")
+
+                // When ALL paid Pro accounts are at 0%, Trial is finally selected over Free
+                let onlyZeroPro = [proZero, freeFull, trialFull]
+                let pick3 = AccountRotation.pickNextForRotation(accounts: onlyZeroPro, currentRefreshToken: "rt-pro-zero")
+                try check(pick3?.email == "trial-full@gmail.com", "Expected trial-full once all Pro hit 0%, got \(String(describing: pick3?.email))")
             }),
 
             ("Proxy translators (Anthropic/OpenAI <-> Antigravity, schema sanitizer, SSE)", {

@@ -529,6 +529,11 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         return true
     }
 
+    /// `true` for paid non-trial subscriptions (`PRO` / `ULTRA`), strictly prioritized over Trial and Free tiers.
+    public var isPaidNonTrial: Bool {
+        !isTrialSubscription && (normalizedTier == "PRO" || normalizedTier == "ULTRA")
+    }
+
     /// Returns `true` if this account is eligible to serve `modelHint` (e.g. excludes Trial/Free accounts
     /// that lack `gemini-4-neon`, `gemini-4-carbon`, `gemini-pro-orchestrator*`, or `claude-*` in their quota catalog).
     public func supportsModel(_ modelHint: String?) -> Bool {
@@ -580,7 +585,8 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
 // MARK: - Smart Account Rotation
 
 public enum AccountRotation {
-    /// Scores a healthy account combining subscription tier (non-trial paid > trial > free) and remaining quota.
+    /// Scores a healthy account with strict tier separation so normal paid `ULTRA`/`PRO` accounts
+    /// are burned down to 0% before ever touching `Trial` accounts, and `Trial` before `FREE`.
     public static func score(_ account: ManagedAccount, modelHint: String? = nil) -> Int {
         guard account.isHealthyForUse else { return -10_000 }
 
@@ -590,12 +596,12 @@ public enum AccountRotation {
 
         let tierScore: Int
         switch (account.normalizedTier, account.isTrialSubscription) {
-        case ("ULTRA", false): tierScore = 400
-        case ("PRO", false): tierScore = 300
-        case ("ULTRA", true): tierScore = 180
-        case ("PRO", true): tierScore = 140
-        case ("FREE", _): tierScore = 60
-        default: tierScore = 50
+        case ("ULTRA", false): tierScore = 1200
+        case ("PRO", false): tierScore = 1000
+        case ("ULTRA", true): tierScore = 450
+        case ("PRO", true): tierScore = 400
+        case ("FREE", _): tierScore = 0
+        default: tierScore = -20
         }
 
         let primaryPct = account.effectiveQuotaPercentage(forModelHint: modelHint)
@@ -611,14 +617,19 @@ public enum AccountRotation {
 
         var total = tierScore + primaryPct * 2 + claudeBonus
 
-        // Heavily penalize depleted accounts (<= 5% left) so a full Trial beats an exhausted Pro.
-        if account.quota != nil && primaryPct <= 5 {
-            total -= 380
-        } else if account.quota != nil && primaryPct < 15 {
-            total -= 120
+        // Only 0% (completely exhausted) drops below lower tiers; 1..5% paid Pro still beats 100% Trial
+        // so normal Pro accounts are burned to zero first, while fuller Pro accounts win over nearly-empty Pro.
+        if account.quota != nil {
+            if primaryPct == 0 {
+                total -= 1500
+            } else if primaryPct <= 5 {
+                total -= 120
+            } else if primaryPct < 15 {
+                total -= 40
+            }
         }
 
-        // If the requested model requires paid non-trial (e.g. Claude / Neon / Carbon), deprioritize trial accounts.
+        // Extra defense-in-depth penalty if a paid-only model is requested on a trial account.
         if needsPaidNonTrial && account.isTrialSubscription {
             total -= 500
         }
@@ -637,9 +648,32 @@ public enum AccountRotation {
             }
     }
 
+    /// Picks the best replacement from already-ranked healthy candidates (with `> 0%` quota):
+    /// strictly exhausts paid non-trial accounts (preferring `>= 5%`, falling back to `1..4%`)
+    /// before touching Trial accounts, and Trial before Free.
+    public static func pickBestReplacement(
+        from ranked: [ManagedAccount],
+        modelHint: String? = nil
+    ) -> ManagedAccount? {
+        let usable = ranked.filter { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0 }
+        let paid = usable.filter(\.isPaidNonTrial)
+        if !paid.isEmpty {
+            return paid.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 5 })
+                ?? paid.first
+        }
+        let trial = usable.filter(\.isTrialSubscription)
+        if !trial.isEmpty {
+            return trial.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 5 })
+                ?? trial.first
+        }
+        return usable.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 5 })
+            ?? usable.first
+    }
+
     /// Picks the best account to rotate CLI to:
     /// - Always picks the #1 scored healthy account if it differs from the currently active account.
-    /// - If the #1 account is already active, rotates to the next best healthy account with >= 10% quota.
+    /// - If the #1 account is already active and still has quota, rotates only within the same tier band
+    ///   (never leaves a healthy paid Pro/Ultra for Trial/Free while paid quota remains).
     public static func pickNextForRotation(
         accounts: [ManagedAccount],
         currentRefreshToken: String?,
@@ -648,8 +682,26 @@ public enum AccountRotation {
         let ranked = rankedHealthyAccounts(accounts, modelHint: modelHint)
         guard let top = ranked.first else { return nil }
         if let cur = currentRefreshToken, !cur.isEmpty, top.token.refreshToken == cur {
-            // Already on #1 — try rotating to next best healthy account with usable quota (>= 10%)
-            if let alt = ranked.dropFirst().first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 }) {
+            let rest = Array(ranked.dropFirst())
+            let topHasQuota = top.quota == nil || top.effectiveQuotaPercentage(forModelHint: modelHint) > 0
+
+            if top.isPaidNonTrial && topHasQuota {
+                let otherPaid = rest.filter { $0.isPaidNonTrial && ($0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0) }
+                if let alt = otherPaid.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 }) ?? otherPaid.first {
+                    return alt
+                }
+                return top
+            }
+
+            if top.isTrialSubscription && topHasQuota {
+                let otherTrial = rest.filter { $0.isTrialSubscription && ($0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0) }
+                if let alt = otherTrial.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 }) ?? otherTrial.first {
+                    return alt
+                }
+                return top
+            }
+
+            if let alt = rest.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 }) {
                 return alt
             }
             return top
