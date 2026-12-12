@@ -467,20 +467,52 @@ struct OpenAGCoreTests {
         #expect((mergedBlocks[0]["type"] as? String) == "tool_result")
         #expect((mergedBlocks[1]["type"] as? String) == "tool_result")
 
-        // 3. sanitizeAnthropicHistoryForPassthrough preserves redacted_thinking with data, strips unsigned thinking
+        // 3. sanitizeAnthropicHistoryForPassthrough preserves redacted_thinking with data, strips unsigned thinking,
+        //    and NEVER injects whitespace text blocks into Claude Code's empty system `output_config` messages.
         let cleaned = ProxyTranslators.sanitizeAnthropicHistoryForPassthrough([
-            "messages": [[
-                "role": "assistant",
-                "content": [
-                    ["type": "thinking", "thinking": "unsigned"],
-                    ["type": "redacted_thinking", "data": "opaque_redacted_blob"],
-                    ["type": "text", "text": "ok"]
+            "messages": [
+                [
+                    "role": "assistant",
+                    "content": [
+                        ["type": "thinking", "thinking": "unsigned"],
+                        ["type": "redacted_thinking", "data": "opaque_redacted_blob"],
+                        ["type": "text", "text": "ok"]
+                    ]
+                ],
+                [
+                    "role": "system",
+                    "content": [[String: Any]](),
+                    "output_config": ["effort": "high"]
+                ],
+                [
+                    "role": "system",
+                    "content": [["type": "text", "text": "   \n  "]],
+                    "output_config": ["effort": "medium"]
+                ],
+                [
+                    "role": "system",
+                    "content": [["type": "text", "text": "   "]]
+                ],
+                [
+                    "role": "assistant",
+                    "content": [["type": "thinking", "thinking": "only unsigned thinking"]]
                 ]
-            ]]
+            ]
         ])
-        let keptBlocks = ((cleaned["messages"] as? [[String: Any]])?.first?["content"] as? [[String: Any]]) ?? []
+        let cleanedMsgs = (cleaned["messages"] as? [[String: Any]]) ?? []
+        #expect(cleanedMsgs.count == 4) // bare whitespace-only system message dropped
+        let keptBlocks = (cleanedMsgs[0]["content"] as? [[String: Any]]) ?? []
         #expect(keptBlocks.count == 2)
         #expect((keptBlocks[0]["type"] as? String) == "redacted_thinking")
+        // Empty system output_config stays `content: []` (zero whitespace text blocks!)
+        #expect(((cleanedMsgs[1]["content"] as? [[String: Any]])?.isEmpty) == true)
+        #expect(((cleanedMsgs[1]["output_config"] as? [String: Any])?["effort"] as? String) == "high")
+        // System message with whitespace-only text + output_config strips whitespace text and keeps `content: []`
+        #expect(((cleanedMsgs[2]["content"] as? [[String: Any]])?.isEmpty) == true)
+        #expect(((cleanedMsgs[2]["output_config"] as? [String: Any])?["effort"] as? String) == "medium")
+        // Assistant message whose only unsigned thinking was stripped gets non-whitespace fallback
+        let fallbackBlocks = (cleanedMsgs[3]["content"] as? [[String: Any]]) ?? []
+        #expect((fallbackBlocks.first?["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false)
 
         // 4. OpenAIToAnthropicSSEConverter handles interleaved multi-tool chunks + captures input_tokens
         let conv = ProxyTranslators.OpenAIToAnthropicSSEConverter(requestedModel: "deepseek-v4-pro")

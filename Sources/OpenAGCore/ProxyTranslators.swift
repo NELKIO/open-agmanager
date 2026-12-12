@@ -690,11 +690,22 @@ public enum ProxyTranslators {
 
     /// Strips unsigned thinking blocks from Anthropic message history so switching mid-chat from
     /// Gemini/Codex/DeepSeek to a real Anthropic upstream (e.g. SKD API) never fails signature validation.
+    /// Preserves intentionally empty `role: "system"` metadata messages (e.g. Claude Code's
+    /// `{"role": "system", "content": [], "output_config": {"effort": "high"}}`) verbatim without
+    /// injecting whitespace text blocks that Anthropic rejects with HTTP 400.
     public static func sanitizeAnthropicHistoryForPassthrough(_ body: [String: Any]) -> [String: Any] {
         guard let rawMessages = body["messages"] as? [[String: Any]] else { return body }
         var cleanedMessages: [[String: Any]] = []
+        cleanedMessages.reserveCapacity(rawMessages.count)
+
         for var msg in rawMessages {
+            let role = ((msg["role"] as? String) ?? "").lowercased()
             if let blocks = msg["content"] as? [[String: Any]] {
+                // Leave intentionally empty content arrays (such as system `output_config` markers) untouched.
+                if blocks.isEmpty {
+                    cleanedMessages.append(msg)
+                    continue
+                }
                 let kept = blocks.filter { b in
                     let t = (b["type"] as? String) ?? ""
                     if t == "thinking" {
@@ -705,10 +716,25 @@ public enum ProxyTranslators {
                         let data = (b["data"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
                         return !data.isEmpty
                     }
+                    // Anthropic rejects whitespace-only text blocks inside in-band `role: "system"` messages.
+                    if role == "system" && t == "text" {
+                        let txt = (b["text"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                        return !txt.isEmpty
+                    }
                     return true
                 }
                 if kept.isEmpty {
-                    msg["content"] = [["type": "text", "text": " "]]
+                    if role == "system" {
+                        // Keep metadata-carrying system messages (e.g. `output_config`) with empty `content: []`;
+                        // drop bare system messages that have no metadata left.
+                        let hasExtraMetadata = msg.keys.contains { $0 != "role" && $0 != "content" }
+                        if hasExtraMetadata {
+                            msg["content"] = [[String: Any]]()
+                            cleanedMessages.append(msg)
+                        }
+                        continue
+                    }
+                    msg["content"] = [["type": "text", "text": "..."]]
                 } else {
                     msg["content"] = kept
                 }
