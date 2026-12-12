@@ -20,13 +20,28 @@ private enum TokenChartMode: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private struct ModelPaletteColor {
+    let top: Color
+    let bottom: Color
+    var swatch: Color { top }
+}
+
 private struct StackedModelBar: Identifiable {
     let id: String
+    let bucketId: Int64
     let bucketStart: Date
     let modelName: String
     let yStart: Double
     let yEnd: Double
     let tokens: Int
+}
+
+private struct BucketBarTotal: Identifiable {
+    let id: Int64
+    let bucketStart: Date
+    let yTop: Double
+    let tokens: Int
+    let label: String
 }
 
 private enum DetailBreakdownTab: String, CaseIterable, Identifiable {
@@ -540,8 +555,12 @@ struct StatsTabView: View {
         return name
     }
 
+    private var activeModelPalette: [String: ModelPaletteColor] {
+        modelPaletteMap(for: snapshot.topTimeSeriesModels)
+    }
+
     private var activeModelColors: [String: Color] {
-        modelColorMap(for: snapshot.topTimeSeriesModels)
+        activeModelPalette.mapValues(\.swatch)
     }
 
     private var periodTokensByTimeSeriesModel: [String: Int] {
@@ -603,7 +622,7 @@ struct StatsTabView: View {
             }
 
             heroChart
-                .frame(height: 184)
+                .frame(height: showModelBreakdown && tokenChartMode == .byModel ? 204 : 184)
         }
         .padding(14)
         .background(
@@ -829,9 +848,32 @@ struct StatsTabView: View {
         }
     }
 
-    private func buildStackedModelBars(from buckets: [UsageTimeBucket]) -> [StackedModelBar] {
-        var bars: [StackedModelBar] = []
+    private func buildStackedHistogramData(
+        from buckets: [UsageTimeBucket]
+    ) -> (bars: [StackedModelBar], totals: [BucketBarTotal], yCeiling: Double) {
         let focused = activeFocusedModel
+
+        // Pass 1: determine un-gapped peak height so segment gaps & floating top labels scale cleanly
+        var rawPeak: Double = 0
+        for b in buckets {
+            if let focused {
+                let tok = b.modelSlices.first(where: { $0.modelName == focused })?.tokens ?? 0
+                let val = normalizeModelShare
+                    ? (b.totalTokens > 0 ? (Double(tok) / Double(b.totalTokens)) * 100.0 : 0.0)
+                    : Double(tok)
+                rawPeak = max(rawPeak, val)
+            } else {
+                let val = normalizeModelShare ? (b.totalTokens > 0 ? 100.0 : 0.0) : Double(b.totalTokens)
+                rawPeak = max(rawPeak, val)
+            }
+        }
+        let yCeiling = normalizeModelShare ? 112.0 : max(10.0, rawPeak * 1.16)
+        let segGap = yCeiling * 0.015
+
+        // Pass 2: build sleek separated pill segments + per-column top totals
+        var bars: [StackedModelBar] = []
+        var totals: [BucketBarTotal] = []
+
         for b in buckets {
             if let focused {
                 let tok = b.modelSlices.first(where: { $0.modelName == focused })?.tokens ?? 0
@@ -841,73 +883,160 @@ struct StatsTabView: View {
                         : Double(tok)
                     bars.append(StackedModelBar(
                         id: "\(b.id)|\(focused)",
+                        bucketId: b.id,
                         bucketStart: b.bucketStart,
                         modelName: focused,
                         yStart: 0,
                         yEnd: yVal,
                         tokens: tok
                     ))
+                    let lbl = normalizeModelShare
+                        ? "\(Int(yVal.rounded()))%"
+                        : UsageAnalytics.formatCompactNumber(tok)
+                    totals.append(BucketBarTotal(id: b.id, bucketStart: b.bucketStart, yTop: yVal, tokens: tok, label: lbl))
                 }
             } else {
-                var running: Double = 0
+                let activeSlices = b.modelSlices.filter { $0.tokens > 0 }
+                guard !activeSlices.isEmpty else { continue }
                 let total = Double(max(1, b.totalTokens))
-                for s in b.modelSlices where s.tokens > 0 {
+                var running: Double = 0
+
+                for (idx, s) in activeSlices.enumerated() {
                     let delta = normalizeModelShare ? (Double(s.tokens) / total) * 100.0 : Double(s.tokens)
+                    let rawStart = running
+                    let rawEnd = running + delta
+                    running = rawEnd
+
+                    var insetBottom = idx > 0 ? segGap * 0.5 : 0
+                    var insetTop = idx < activeSlices.count - 1 ? segGap * 0.5 : 0
+                    let maxAllowedInset = delta * 0.28
+                    if insetBottom + insetTop > maxAllowedInset {
+                        let scale = maxAllowedInset / max(0.0001, insetBottom + insetTop)
+                        insetBottom *= scale
+                        insetTop *= scale
+                    }
+
                     bars.append(StackedModelBar(
                         id: "\(b.id)|\(s.modelName)",
+                        bucketId: b.id,
                         bucketStart: b.bucketStart,
                         modelName: s.modelName,
-                        yStart: running,
-                        yEnd: running + delta,
+                        yStart: rawStart + insetBottom,
+                        yEnd: max(rawStart + insetBottom + 0.001, rawEnd - insetTop),
                         tokens: s.tokens
                     ))
-                    running += delta
                 }
+
+                let topLabel = normalizeModelShare
+                    ? UsageAnalytics.formatCompactNumber(b.totalTokens)
+                    : UsageAnalytics.formatCompactNumber(b.totalTokens)
+                totals.append(BucketBarTotal(id: b.id, bucketStart: b.bucketStart, yTop: running, tokens: b.totalTokens, label: topLabel))
             }
         }
-        return bars
+        return (bars, totals, yCeiling)
     }
 
-    private func barMarkWidth(for bucketCount: Int) -> MarkDimension {
-        if bucketCount <= 7 { return .fixed(32) }
-        if bucketCount <= 14 { return .fixed(20) }
-        if bucketCount <= 24 { return .fixed(14) }
-        if bucketCount <= 31 { return .fixed(11) }
-        return .fixed(8)
+    private func barMarkWidth(for bucketCount: Int) -> CGFloat {
+        if bucketCount <= 7 { return 38 }
+        if bucketCount <= 14 { return 24 }
+        if bucketCount <= 24 { return 14 }
+        if bucketCount <= 31 { return 11 }
+        return 8
+    }
+
+    private func barCornerRadius(for bucketCount: Int) -> CGFloat {
+        if bucketCount <= 7 { return 5.5 }
+        if bucketCount <= 14 { return 4.0 }
+        if bucketCount <= 24 { return 3.0 }
+        return 2.5
+    }
+
+    private func paddedXDomain(for buckets: [UsageTimeBucket]) -> ClosedRange<Date>? {
+        guard let first = buckets.first, let last = buckets.last else { return nil }
+        let step: TimeInterval
+        if buckets.count >= 2 {
+            step = max(3600, buckets[1].bucketStart.timeIntervalSince(first.bucketStart))
+        } else {
+            step = max(3600, first.bucketEnd.timeIntervalSince(first.bucketStart))
+        }
+        let pad = step * 0.56
+        return first.bucketStart.addingTimeInterval(-pad)...last.bucketStart.addingTimeInterval(pad)
     }
 
     private var heroChart: some View {
         let buckets = snapshot.timeBuckets
         let interpolation: InterpolationMethod = buckets.count >= 3 ? .catmullRom : .linear
         let isByModelTokens = (metric == .tokens && tokenChartMode == .byModel && !snapshot.topTimeSeriesModels.isEmpty)
-        let stackedBars = isByModelTokens ? buildStackedModelBars(from: buckets) : []
-        let modelColors = isByModelTokens ? activeModelColors : [:]
-        let barWidth = barMarkWidth(for: buckets.count)
+        let histData = isByModelTokens ? buildStackedHistogramData(from: buckets) : (bars: [], totals: [], yCeiling: 100.0)
+        let palette = isByModelTokens ? activeModelPalette : [:]
+        let barW = barMarkWidth(for: buckets.count)
+        let barR = barCornerRadius(for: buckets.count)
+        let showStaticTopLabels = isByModelTokens && buckets.count <= 14
+        let trackCeiling = normalizeModelShare ? 100.0 : max(1.0, histData.yCeiling / 1.16)
+        let xDomain = isByModelTokens ? paddedXDomain(for: buckets) : nil
 
         let baseChart = Chart {
             switch metric {
             case .tokens:
                 if isByModelTokens {
-                    // Anchor full timeline so X-axis spans the complete 24H / 7D / 30D range even when isolating one model
+                    // Soft subtle column tracks behind each bucket (lights up smoothly on hover)
                     ForEach(buckets) { b in
-                        PointMark(
+                        let isHovered = (hoveredBucketId == b.id)
+                        BarMark(
                             x: .value("Time", b.bucketStart),
-                            y: .value("Tokens", 0.0)
+                            yStart: .value("TrackStart", 0.0),
+                            yEnd: .value("TrackEnd", trackCeiling),
+                            width: .fixed(barW + (isHovered ? 8 : 0))
                         )
-                        .opacity(0)
+                        .foregroundStyle(
+                            isHovered
+                                ? Color.primary.opacity(0.085)
+                                : Color.primary.opacity(0.03)
+                        )
+                        .cornerRadius(barR + (isHovered ? 2.5 : 1.0))
                     }
 
-                    ForEach(stackedBars) { bar in
-                        let c = modelColors[bar.modelName] ?? .indigo
-                        let isDimmed = (hoveredBucketId != nil && hoveredBucket?.bucketStart != bar.bucketStart)
+                    // Stacked rounded pill segments with lush vertical luminosity gradients
+                    ForEach(histData.bars) { bar in
+                        let pal = palette[bar.modelName] ?? ModelPaletteColor(top: .indigo, bottom: .indigo.opacity(0.72))
+                        let isHoveredCol = (hoveredBucketId == bar.bucketId)
+                        let isDimmed = (hoveredBucketId != nil && !isHoveredCol)
                         BarMark(
                             x: .value("Time", bar.bucketStart),
                             yStart: .value("Start", bar.yStart),
                             yEnd: .value("End", bar.yEnd),
-                            width: barWidth
+                            width: .fixed(barW)
                         )
-                        .foregroundStyle(c.opacity(isDimmed ? 0.5 : 0.92))
-                        .cornerRadius(2.5)
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [
+                                    pal.top.opacity(isDimmed ? 0.36 : 0.98),
+                                    pal.bottom.opacity(isDimmed ? 0.28 : 0.86)
+                                ],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+                        .cornerRadius(barR)
+                    }
+
+                    // Crisp floating total labels above columns (all columns on <=14 buckets, or hovered column on 24H/30D)
+                    ForEach(histData.totals) { tot in
+                        let isHovered = (hoveredBucketId == tot.id)
+                        if showStaticTopLabels || isHovered {
+                            PointMark(
+                                x: .value("Time", tot.bucketStart),
+                                y: .value("TotalTop", tot.yTop)
+                            )
+                            .opacity(0)
+                            .annotation(position: .top, spacing: 4) {
+                                Text(tot.label)
+                                    .font(.system(size: isHovered ? 10 : 9.5, weight: isHovered ? .bold : .semibold, design: .monospaced))
+                                    .foregroundStyle(isHovered ? Color.primary : Color.secondary.opacity(0.85))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                        }
                     }
                 } else {
                     ForEach(buckets) { b in
@@ -1057,7 +1186,7 @@ struct StatsTabView: View {
                 }
             }
 
-            if let hovered = hoveredBucket {
+            if !isByModelTokens, let hovered = hoveredBucket {
                 RuleMark(x: .value("Hover", hovered.bucketStart))
                     .foregroundStyle(Color.primary.opacity(0.28))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
@@ -1067,20 +1196,19 @@ struct StatsTabView: View {
         .chartXAxis {
             if buckets.count <= 7 {
                 AxisMarks(values: buckets.map(\.bucketStart)) { value in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                        .foregroundStyle(Color.primary.opacity(0.08))
                     AxisValueLabel {
                         if let dt = value.as(Date.self) {
+                            let isHovered = (hoveredBucket?.bucketStart == dt)
                             Text(formatAxisDate(dt))
-                                .font(.system(size: 10, design: .monospaced))
-                                .foregroundStyle(.secondary)
+                                .font(.system(size: 10, weight: isHovered ? .semibold : .regular, design: .monospaced))
+                                .foregroundStyle(isHovered ? Color.primary : Color.secondary)
                         }
                     }
                 }
             } else {
                 AxisMarks(values: .automatic(desiredCount: 6)) { value in
                     AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                        .foregroundStyle(Color.primary.opacity(0.08))
+                        .foregroundStyle(Color.primary.opacity(0.06))
                     AxisValueLabel {
                         if let dt = value.as(Date.self) {
                             Text(formatAxisDate(dt))
@@ -1093,17 +1221,19 @@ struct StatsTabView: View {
         }
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(Color.primary.opacity(0.08))
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: isByModelTokens ? [3, 3] : []))
+                    .foregroundStyle(Color.primary.opacity(0.07))
                 AxisValueLabel {
                     if metric == .speed, let dbl = value.as(Double.self) {
                         Text(UsageAnalytics.formatTokensPerSec(dbl))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
                     } else if isByModelTokens && normalizeModelShare, let dbl = value.as(Double.self) {
-                        Text("\(Int(dbl.rounded()))%")
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
+                        if dbl <= 100.5 {
+                            Text("\(Int(dbl.rounded()))%")
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
                     } else if let dbl = value.as(Double.self) {
                         Text(formatYAxis(Int(dbl.rounded())))
                             .font(.system(size: 10, design: .monospaced))
@@ -1145,8 +1275,13 @@ struct StatsTabView: View {
         }
 
         return Group {
-            if isByModelTokens && normalizeModelShare {
-                baseChart.chartYScale(domain: 0...100)
+            if isByModelTokens, let xDomain {
+                baseChart
+                    .chartXScale(domain: xDomain)
+                    .chartYScale(domain: 0...histData.yCeiling)
+            } else if isByModelTokens {
+                baseChart
+                    .chartYScale(domain: 0...histData.yCeiling)
             } else {
                 baseChart
             }
@@ -2451,41 +2586,51 @@ struct StatsTabView: View {
         }
     }
 
-    private func modelColorMap(for modelNames: [String]) -> [String: Color] {
-        let slotPalette: [(key: String, color: Color)] = [
-            ("indigo", .indigo),
-            ("orange", .orange),
-            ("mint", .mint),
-            ("pink", .pink),
-            ("blue", .blue),
-            ("green", .green),
-            ("purple", .purple),
-            ("yellow", .yellow),
-            ("cyan", .cyan),
-            ("teal", .teal)
+    private func modelPaletteMap(for modelNames: [String]) -> [String: ModelPaletteColor] {
+        let indigo   = ModelPaletteColor(top: Color(red: 0.45, green: 0.47, blue: 0.98), bottom: Color(red: 0.33, green: 0.34, blue: 0.86))
+        let amber    = ModelPaletteColor(top: Color(red: 0.98, green: 0.64, blue: 0.22), bottom: Color(red: 0.89, green: 0.43, blue: 0.14))
+        let emerald  = ModelPaletteColor(top: Color(red: 0.16, green: 0.82, blue: 0.56), bottom: Color(red: 0.08, green: 0.64, blue: 0.43))
+        let sky      = ModelPaletteColor(top: Color(red: 0.24, green: 0.77, blue: 0.98), bottom: Color(red: 0.12, green: 0.56, blue: 0.84))
+        let rose     = ModelPaletteColor(top: Color(red: 0.96, green: 0.34, blue: 0.54), bottom: Color(red: 0.80, green: 0.19, blue: 0.39))
+        let royal    = ModelPaletteColor(top: Color(red: 0.28, green: 0.55, blue: 0.99), bottom: Color(red: 0.18, green: 0.39, blue: 0.86))
+        let violet   = ModelPaletteColor(top: Color(red: 0.70, green: 0.40, blue: 0.98), bottom: Color(red: 0.53, green: 0.24, blue: 0.85))
+        let teal     = ModelPaletteColor(top: Color(red: 0.15, green: 0.76, blue: 0.72), bottom: Color(red: 0.08, green: 0.57, blue: 0.56))
+        let gold     = ModelPaletteColor(top: Color(red: 0.97, green: 0.81, blue: 0.26), bottom: Color(red: 0.82, green: 0.62, blue: 0.12))
+        let slate    = ModelPaletteColor(top: Color(red: 0.58, green: 0.64, blue: 0.72).opacity(0.72), bottom: Color(red: 0.43, green: 0.49, blue: 0.57).opacity(0.62))
+
+        let slotPalette: [(key: String, color: ModelPaletteColor)] = [
+            ("indigo", indigo),
+            ("amber", amber),
+            ("emerald", emerald),
+            ("sky", sky),
+            ("rose", rose),
+            ("royal", royal),
+            ("violet", violet),
+            ("teal", teal),
+            ("gold", gold)
         ]
 
-        func preferredSlot(for name: String) -> (key: String, color: Color)? {
+        func preferredSlot(for name: String) -> (key: String, color: ModelPaletteColor)? {
             let lower = name.lowercased()
-            if lower.contains("neon") { return ("indigo", .indigo) }
-            if lower.contains("opus") { return ("orange", .orange) }
+            if lower.contains("neon") { return ("indigo", indigo) }
+            if lower.contains("opus") { return ("amber", amber) }
             if lower.contains("gpt") || lower.contains("codex") {
-                return lower.contains("astra") ? ("green", .green) : ("mint", .mint)
+                return lower.contains("astra") ? ("emerald", emerald) : ("sky", sky)
             }
-            if lower.contains("sonnet") { return ("pink", .pink) }
-            if lower.contains("deepseek") { return ("blue", .blue) }
-            if lower.contains("carbon") { return ("cyan", .cyan) }
-            if lower.contains("hydrogen") { return ("teal", .teal) }
-            if lower.contains("orchestrator") { return ("purple", .purple) }
-            if lower.contains("flash") || lower.contains("haiku") { return ("yellow", .yellow) }
+            if lower.contains("sonnet") { return ("rose", rose) }
+            if lower.contains("deepseek") { return ("royal", royal) }
+            if lower.contains("orchestrator") { return ("violet", violet) }
+            if lower.contains("carbon") { return ("sky", sky) }
+            if lower.contains("hydrogen") { return ("teal", teal) }
+            if lower.contains("flash") || lower.contains("haiku") { return ("gold", gold) }
             return nil
         }
 
-        var map: [String: Color] = [:]
+        var map: [String: ModelPaletteColor] = [:]
         var usedKeys = Set<String>()
         for name in modelNames {
             if name == "Other" {
-                map[name] = Color.secondary.opacity(0.65)
+                map[name] = slate
                 continue
             }
             if let pref = preferredSlot(for: name), !usedKeys.contains(pref.key) {
