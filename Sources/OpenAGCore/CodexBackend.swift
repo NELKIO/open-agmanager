@@ -448,14 +448,22 @@ public final class CodexAuthStore: @unchecked Sendable {
 // MARK: - Codex Responses API Translators
 
 public enum CodexTranslators {
-    public static func resolveCodexModel(_ requested: String, defaultModel: String = "gpt-6.2-sol") -> String {
+    public static func resolveCodexModel(
+        _ requested: String,
+        defaultModel: String = "gpt-6.2-sol",
+        knownCodexModels: [CatalogModel] = []
+    ) -> String {
         var clean = requested.trimmingCharacters(in: .whitespacesAndNewlines)
+        if clean.lowercased().hasPrefix("codex/") {
+            clean = String(clean.dropFirst("codex/".count))
+        }
         if let bracket = clean.firstIndex(of: "[") {
             clean = String(clean[..<bracket])
         }
         let lower = clean.lowercased()
         guard !lower.isEmpty else { return defaultModel }
-        if lower.hasPrefix("gpt-") || lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4") || lower.hasPrefix("codex") {
+        if lower.hasPrefix("gpt-") || lower.hasPrefix("o1") || lower.hasPrefix("o3") || lower.hasPrefix("o4") || lower.hasPrefix("codex")
+            || knownCodexModels.contains(where: { $0.id.lowercased() == lower }) {
             return clean
         }
         if lower.contains("haiku") {
@@ -471,7 +479,7 @@ public enum CodexTranslators {
         let lower = model.lowercased()
         // ChatGPT Responses wire API currently caps reasoning.effort at "max" even when
         // /backend-api/codex/models advertises "ultra"/"persistent" levels.
-        let supportsMax = lower.hasPrefix("gpt-6") || lower.hasPrefix("gpt-5.6") || lower.contains("codex-auto-review") || lower.hasPrefix("gpt-reserve")
+        let supportsMax = lower.hasPrefix("gpt-6") || lower.hasPrefix("gpt-7") || lower.hasPrefix("gpt-5.6") || lower.contains("codex-auto-review") || lower.hasPrefix("gpt-reserve")
         switch norm {
         case "none", "low": return "low"
         case "medium": return "medium"
@@ -574,9 +582,17 @@ public enum CodexTranslators {
                         txt = ""
                     }
                     let isErr = (b["is_error"] as? Bool) == true
-                    let finalOutput = (isErr && !txt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("error"))
-                        ? "Error: \(txt)"
-                        : txt
+                    let trimmedLower = txt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                    let finalOutput: String
+                    if !isErr {
+                        finalOutput = txt
+                    } else if trimmedLower.isEmpty {
+                        finalOutput = "Error: Tool execution failed"
+                    } else if trimmedLower.hasPrefix("error") || trimmedLower.hasPrefix("<tool_use_error>") {
+                        finalOutput = txt
+                    } else {
+                        finalOutput = "Error: \(txt)"
+                    }
                     inputItems.append([
                         "type": "function_call_output",
                         "call_id": tid,
@@ -721,10 +737,16 @@ public enum CodexTranslators {
             let codexTools: [[String: Any]] = tools.compactMap { t in
                 guard let fn = t["function"] as? [String: Any],
                       let name = fn["name"] as? String, !name.isEmpty else { return nil }
+                var params: Any = fn["parameters"] ?? ["type": "object", "properties": [String: Any]()]
+                if var schemaDict = params as? [String: Any], schemaDict["type"] == nil {
+                    schemaDict["type"] = "object"
+                    if schemaDict["properties"] == nil { schemaDict["properties"] = [String: Any]() }
+                    params = schemaDict
+                }
                 var out: [String: Any] = [
                     "type": "function",
                     "name": name,
-                    "parameters": fn["parameters"] ?? ["type": "object", "properties": [String: Any]()],
+                    "parameters": params,
                     "strict": (fn["strict"] as? Bool) ?? false
                 ]
                 if let desc = fn["description"] as? String { out["description"] = desc }

@@ -83,9 +83,11 @@ final class ProxyEngine: ObservableObject {
         }
 
         if autoLoad {
-            resyncLinkedClients()
-            Task { @MainActor [weak self] in
-                await self?.refreshCodexModels(quiet: true)
+            resyncLinkedClients(preserveExistingModel: true)
+            if loaded.codexEnabled && self.codexAuth != nil {
+                Task { @MainActor [weak self] in
+                    await self?.refreshCodexModels(quiet: true)
+                }
             }
             terminationObserver = NotificationCenter.default.addObserver(
                 forName: NSApplication.willTerminateNotification,
@@ -113,7 +115,7 @@ final class ProxyEngine: ObservableObject {
             lastCatalogModelIds = nextCatalogIds
             if autoLoadEnabled {
                 refreshClientStatuses()
-                resyncLinkedClients()
+                resyncLinkedClients(preserveExistingModel: true)
             }
         }
     }
@@ -218,7 +220,7 @@ final class ProxyEngine: ObservableObject {
             isClaudeCodeLinked = prevClaudeLinked
             isOpenCodeLinked = prevOpenCodeLinked
             isPiLinked = prevPiLinked
-            resyncLinkedClients()
+            resyncLinkedClients(preserveExistingModel: true)
             refreshClientStatuses()
         }
         if wasRunning {
@@ -228,12 +230,12 @@ final class ProxyEngine: ObservableObject {
 
     func updateDefaultAntigravityModel(_ model: String) {
         config.defaultAntigravityModel = model
-        persistConfig()
+        persistConfig(preserveExistingModel: false)
     }
 
     func updateDefaultCodexModel(_ model: String) {
         config.defaultCodexModel = model
-        persistConfig()
+        persistConfig(preserveExistingModel: false)
     }
 
     func setAntigravityEnabled(_ enabled: Bool) {
@@ -251,6 +253,11 @@ final class ProxyEngine: ObservableObject {
             reassignDefaultTarget()
         }
         persistConfig()
+        if enabled && codexAuth != nil {
+            Task { @MainActor [weak self] in
+                await self?.refreshCodexModels(quiet: true)
+            }
+        }
         logSink(.info, "Native Codex \(enabled ? "enabled" : "disabled")")
     }
 
@@ -273,7 +280,7 @@ final class ProxyEngine: ObservableObject {
             lastCatalogModelIds = config.catalogModels(accounts: latestAccounts, codexModels: cached).map(\.id)
             if autoLoadEnabled {
                 refreshClientStatuses()
-                resyncLinkedClients()
+                resyncLinkedClients(preserveExistingModel: true)
             }
         }
         if let auth = codexAuth {
@@ -289,7 +296,7 @@ final class ProxyEngine: ObservableObject {
     }
 
     func refreshCodexModels(quiet: Bool = true) async {
-        guard autoLoadEnabled else { return }
+        guard autoLoadEnabled, codexAuth != nil, (config.codexEnabled || !quiet) else { return }
         do {
             let fetched = try await codexStore.fetchAvailableModels()
             if let refreshedAuth = codexStore.loadBestAvailable() {
@@ -302,7 +309,7 @@ final class ProxyEngine: ObservableObject {
                 server.updateCodexModels(fetched)
                 lastCatalogModelIds = config.catalogModels(accounts: latestAccounts, codexModels: fetched).map(\.id)
                 refreshClientStatuses()
-                resyncLinkedClients()
+                resyncLinkedClients(preserveExistingModel: true)
                 logSink(.success, "Synced \(fetched.count) Codex model(s) from ChatGPT")
                 if !quiet {
                     flashBanner("Codex catalog synced (\(fetched.count) models)")
@@ -317,7 +324,7 @@ final class ProxyEngine: ObservableObject {
 
     func updateDefaultTarget(_ targetId: String) {
         config.defaultTargetId = targetId
-        persistConfig()
+        persistConfig(preserveExistingModel: false)
     }
 
     func updateAPIKey(_ key: String, requireAuth: Bool) {
@@ -555,26 +562,26 @@ final class ProxyEngine: ObservableObject {
         }
     }
 
-    private func persistConfig() {
+    private func persistConfig(preserveExistingModel: Bool = true) {
         saveConfigOnly()
         lastCatalogModelIds = config.catalogModels(accounts: latestAccounts, codexModels: codexModels).map(\.id)
         if autoLoadEnabled {
             refreshClientStatuses()
-            resyncLinkedClients()
+            resyncLinkedClients(preserveExistingModel: preserveExistingModel)
         }
     }
 
-    private func resyncLinkedClients() {
+    private func resyncLinkedClients(preserveExistingModel: Bool = false) {
         let model = config.activeDefaultModel
         let models = config.catalogModels(accounts: latestAccounts, codexModels: codexModels)
         if isClaudeCodeLinked {
-            try? ClientConfigHelper.applyToClaudeCode(baseURL: baseURL, apiKey: config.apiKey, model: model, models: models)
+            try? ClientConfigHelper.applyToClaudeCode(baseURL: baseURL, apiKey: config.apiKey, model: model, models: models, preserveExistingModel: preserveExistingModel)
         }
         if isOpenCodeLinked {
-            try? ClientConfigHelper.applyToOpenCode(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models)
+            try? ClientConfigHelper.applyToOpenCode(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models, preserveExistingModel: preserveExistingModel)
         }
         if isPiLinked {
-            try? ClientConfigHelper.applyToPi(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models)
+            try? ClientConfigHelper.applyToPi(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models, preserveExistingModel: preserveExistingModel)
         }
     }
 }

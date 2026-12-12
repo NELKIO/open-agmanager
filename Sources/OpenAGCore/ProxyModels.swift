@@ -301,23 +301,26 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         CatalogModel(id: "gpt-6.3-astra", name: "GPT 6.3 Astra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
         CatalogModel(id: "gpt-6.2-sol", name: "GPT 6.2 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
         CatalogModel(id: "gpt-6.2-astra", name: "GPT 6.2 Astra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
+        CatalogModel(id: "gpt-6.1-terra", name: "GPT 6.1 Terra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
         CatalogModel(id: "gpt-6.1-sol", name: "GPT 6.1 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
+        CatalogModel(id: "gpt-6-astra", name: "GPT 6 Astra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
+        CatalogModel(id: "gpt-6-sol", name: "GPT 6 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
         CatalogModel(id: "gpt-6-luna", name: "GPT 6 Luna", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
-        CatalogModel(id: "gpt-5.4", name: "GPT 5.4", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
-        CatalogModel(id: "gpt-5.3-codex", name: "GPT 5.3 Codex", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8")
+        CatalogModel(id: "gpt-5.6-luna", name: "GPT 5.6 Luna", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8")
     ]
 
-    /// Merges live/cached Codex models (in priority order) with the built-in fallback list without duplicates.
+    /// Returns the authoritative live/cached Codex model list (deduplicated) when available,
+    /// falling back to `builtInCodexModels` only when no live or cached catalog is present.
     public static func mergedCodexModels(discovered: [CatalogModel]) -> [CatalogModel] {
         guard !discovered.isEmpty else { return builtInCodexModels }
         var out: [CatalogModel] = []
         var seen = Set<String>()
-        for item in discovered + builtInCodexModels {
+        for item in discovered {
             let key = item.id.lowercased()
             guard !key.isEmpty, seen.insert(key).inserted else { continue }
             out.append(item)
         }
-        return out
+        return out.isEmpty ? builtInCodexModels : out
     }
 
     public func catalogModels(accounts: [ManagedAccount] = [], codexModels: [CatalogModel] = []) -> [CatalogModel] {
@@ -462,12 +465,20 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         }
 
         // 4. Built-in families (only when enabled)
-        if codexEnabled && (
-            lower.hasPrefix("gpt-5") || lower.hasPrefix("gpt-6") || lower.hasPrefix("gpt-7")
-                || lower.hasPrefix("gpt-reserve") || lower.hasPrefix("codex")
-                || (!lower.isEmpty && codexModels.contains(where: { $0.id.lowercased() == lower }))
-        ) {
-            return (Self.codexTargetId, trimmed)
+        if codexEnabled {
+            var codexBase = lower
+            if codexBase.hasPrefix("codex/") {
+                codexBase = String(codexBase.dropFirst("codex/".count))
+            }
+            if let bracket = codexBase.firstIndex(of: "[") {
+                codexBase = String(codexBase[..<bracket])
+            }
+            if lower.hasPrefix("codex/")
+                || codexBase.hasPrefix("gpt-5") || codexBase.hasPrefix("gpt-6") || codexBase.hasPrefix("gpt-7")
+                || codexBase.hasPrefix("gpt-reserve") || codexBase.hasPrefix("codex")
+                || (!codexBase.isEmpty && codexModels.contains(where: { $0.id.lowercased() == codexBase })) {
+                return (Self.codexTargetId, trimmed)
+            }
         }
         if antigravityEnabled {
             let isEffortSuffixed = lower.hasSuffix("-high") || lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-xhigh")
@@ -636,6 +647,7 @@ public enum ClientConfigHelper {
         apiKey: String,
         model: String,
         models: [CatalogModel] = [],
+        preserveExistingModel: Bool = false,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         let claudeDir = homeDirectory.appendingPathComponent(".claude", isDirectory: true)
@@ -658,7 +670,13 @@ public enum ClientConfigHelper {
         }
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let effectiveKey = apiKey.isEmpty ? "sk-openag-local" : apiKey
-        let effectiveModel = model.isEmpty ? "claude-sonnet-5-5-high" : model
+        var effectiveModel = model.isEmpty ? "claude-sonnet-5-5-high" : model
+        if preserveExistingModel,
+           let existingModel = (root["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existingModel.isEmpty,
+           (models.isEmpty || models.contains(where: { $0.id.lowercased() == existingModel.lowercased() })) {
+            effectiveModel = existingModel
+        }
 
         env["ANTHROPIC_BASE_URL"] = cleanBase
         env["ANTHROPIC_API_KEY"] = effectiveKey
@@ -751,6 +769,7 @@ public enum ClientConfigHelper {
         apiKey: String,
         defaultModel: String,
         models: [CatalogModel],
+        preserveExistingModel: Bool = false,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         let dir = homeDirectory.appendingPathComponent(".config/opencode", isDirectory: true)
@@ -769,7 +788,16 @@ public enum ClientConfigHelper {
 
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let effectiveKey = apiKey.isEmpty ? "sk-openag-local" : apiKey
-        let effectiveModel = defaultModel.isEmpty ? "claude-sonnet-5-5-high" : defaultModel
+        var effectiveModel = defaultModel.isEmpty ? "claude-sonnet-5-5-high" : defaultModel
+        if preserveExistingModel,
+           let existingFull = (root["model"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           existingFull.hasPrefix("openag/") {
+            let existingId = String(existingFull.dropFirst("openag/".count))
+            if !existingId.isEmpty,
+               (models.isEmpty || models.contains(where: { $0.id.lowercased() == existingId.lowercased() })) {
+                effectiveModel = existingId
+            }
+        }
 
         var modelsDict: [String: Any] = [:]
         for item in models {
@@ -849,6 +877,7 @@ public enum ClientConfigHelper {
         apiKey: String,
         defaultModel: String,
         models: [CatalogModel],
+        preserveExistingModel: Bool = false,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         let dir = homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
@@ -856,7 +885,25 @@ public enum ClientConfigHelper {
 
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let effectiveKey = apiKey.isEmpty ? "sk-openag-local" : apiKey
-        let effectiveModel = defaultModel.isEmpty ? "claude-sonnet-5-5-high" : defaultModel
+        var effectiveModel = defaultModel.isEmpty ? "claude-sonnet-5-5-high" : defaultModel
+
+        let settingsURL = dir.appendingPathComponent("settings.json")
+        var settingsRoot: [String: Any] = [:]
+        if let existing = try? Data(contentsOf: settingsURL),
+           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+            settingsRoot = parsed
+            let bak = dir.appendingPathComponent("settings.openag.bak")
+            if !FileManager.default.fileExists(atPath: bak.path) {
+                try? SystemOps.atomicReplace(path: bak.path, data: existing, mode: 0o600)
+            }
+        }
+        if preserveExistingModel,
+           (settingsRoot["defaultProvider"] as? String) == "openag",
+           let existingModel = (settingsRoot["defaultModel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           !existingModel.isEmpty,
+           (models.isEmpty || models.contains(where: { $0.id.lowercased() == existingModel.lowercased() })) {
+            effectiveModel = existingModel
+        }
 
         // 1. Update ~/.pi/agent/models.json
         let modelsURL = dir.appendingPathComponent("models.json")
@@ -909,16 +956,6 @@ public enum ClientConfigHelper {
         try writeJSONAtomic(modelsRoot, to: modelsURL)
 
         // 2. Update ~/.pi/agent/settings.json defaultProvider / defaultModel / enabledModels
-        let settingsURL = dir.appendingPathComponent("settings.json")
-        var settingsRoot: [String: Any] = [:]
-        if let existing = try? Data(contentsOf: settingsURL),
-           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
-            settingsRoot = parsed
-            let bak = dir.appendingPathComponent("settings.openag.bak")
-            if !FileManager.default.fileExists(atPath: bak.path) {
-                try? SystemOps.atomicReplace(path: bak.path, data: existing, mode: 0o600)
-            }
-        }
         settingsRoot["defaultProvider"] = "openag"
         settingsRoot["defaultModel"] = effectiveModel
         settingsRoot["enabledModels"] = ["openag/*"]

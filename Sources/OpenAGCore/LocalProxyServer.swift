@@ -1054,7 +1054,8 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
             let resolvedModel = CodexTranslators.resolveCodexModel(
                 route.mappedModel,
-                defaultModel: config.defaultCodexModel
+                defaultModel: config.defaultCodexModel,
+                knownCodexModels: codexModels
             )
             await handleCodexRequest(
                 client: client,

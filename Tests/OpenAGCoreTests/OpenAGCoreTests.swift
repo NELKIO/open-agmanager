@@ -2101,14 +2101,19 @@ struct OpenAGCoreTests {
         #expect(baseCodex.first?.name == "GPT 6.3 Astra")
 
         let merged = ProxyConfig.mergedCodexModels(discovered: cached)
-        #expect(merged.first?.id == "gpt-6.3-astra")
-        #expect(merged.contains(where: { $0.id == "gpt-6.4-nova" }))
-        #expect(merged.contains(where: { $0.id == "gpt-5.4" }))
+        #expect(merged.map(\.id) == ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.4-nova"])
+        #expect(!merged.contains(where: { $0.id == "gpt-5.4" }))
+        #expect(ProxyConfig.mergedCodexModels(discovered: []).first?.id == "gpt-6.3-astra")
 
-        // 4. Routing recognizes gpt-6.3-astra, gpt-7.*, and discovered dynamic models
+        // 4. Routing & model resolution recognize gpt-6.3-astra, codex/ prefix, [1m], gpt-7.*, and dynamic models
+        let dynamicCodex = [CatalogModel(id: "future-codex-model", name: "Future Codex", providerLabel: "Codex")]
         #expect(cfg.resolveRoute(for: "gpt-6.3-astra").targetId == ProxyConfig.codexTargetId)
         #expect(cfg.resolveRoute(for: "gpt-7-mini").targetId == ProxyConfig.codexTargetId)
-        #expect(cfg.resolveRoute(for: "future-codex-model", codexModels: [CatalogModel(id: "future-codex-model", name: "Future Codex", providerLabel: "Codex")]).targetId == ProxyConfig.codexTargetId)
+        #expect(cfg.resolveRoute(for: "codex/gpt-6.3-astra[1m]").targetId == ProxyConfig.codexTargetId)
+        #expect(cfg.resolveRoute(for: "future-codex-model[1m]", codexModels: dynamicCodex).targetId == ProxyConfig.codexTargetId)
+        #expect(CodexTranslators.resolveCodexModel("codex/gpt-6.3-astra[1m]") == "gpt-6.3-astra")
+        #expect(CodexTranslators.resolveCodexModel("future-codex-model[1m]", knownCodexModels: dynamicCodex) == "future-codex-model")
+        #expect(CodexTranslators.resolveReasoningEffort("max", model: "gpt-7-mini") == "max")
 
         // 5. Reasoning efforts on gpt-6.3-astra (including ultra & persistent) and Antigravity clamping
         #expect(CodexTranslators.resolveReasoningEffort("low", model: "gpt-6.3-astra") == "low")
@@ -2155,14 +2160,31 @@ struct OpenAGCoreTests {
         srv.updateCodexModels([CatalogModel(id: "gpt-6.4-nova", name: "GPT 6.4 Nova", providerLabel: "Codex")])
         let (listData2, _) = try await URLSession.shared.data(for: listReq)
         let decoded2 = try JSONDecoder().decode(ModelsListPayload.self, from: listData2)
-        #expect(decoded2.data.map(\.id).contains("gpt-6.3-astra"))
+        #expect(!decoded2.data.map(\.id).contains("gpt-6.3-astra"))
         #expect(decoded2.data.map(\.id).contains("gpt-6.4-nova"))
 
+        srv.updateCodexModels([
+            CatalogModel(id: "gpt-6.3-astra", name: "GPT 6.3 Astra", providerLabel: "Codex"),
+            CatalogModel(id: "gpt-6.4-nova", name: "GPT 6.4 Nova", providerLabel: "Codex")
+        ])
         let singleReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/models/gpt-6.3-astra")!)
         let (singleData, singleResp) = try await URLSession.shared.data(for: singleReq)
         #expect((singleResp as? HTTPURLResponse)?.statusCode == 200)
         let singleDecoded = try JSONDecoder().decode(SingleModelPayload.self, from: singleData)
         #expect(singleDecoded.id == "gpt-6.3-astra")
+
+        // 8. Background client resync preserves user's selected Claude Code /model if still valid
+        let fakeHome = FileManager.default.temporaryDirectory.appendingPathComponent("openag-preserve-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: fakeHome, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: fakeHome) }
+        let catalogA = cfg.catalogModels(accounts: [], codexModels: cached)
+        try ClientConfigHelper.applyToClaudeCode(baseURL: "http://127.0.0.1:8317", apiKey: "sk-local", model: "gpt-6.3-astra", models: catalogA, homeDirectory: fakeHome)
+        try ClientConfigHelper.applyToClaudeCode(baseURL: "http://127.0.0.1:8317", apiKey: "sk-local", model: "ag/claude-sonnet-5-5", models: catalogA, preserveExistingModel: true, homeDirectory: fakeHome)
+        let settingsData = try Data(contentsOf: fakeHome.appendingPathComponent(".claude/settings.json"))
+        let settingsRoot = try JSONSerialization.jsonObject(with: settingsData) as? [String: Any]
+        #expect((settingsRoot?["model"] as? String) == "gpt-6.3-astra")
+        let settingsEnv = settingsRoot?["env"] as? [String: Any]
+        #expect((settingsEnv?["ANTHROPIC_MODEL"] as? String) == "gpt-6.3-astra")
     }
 
     @Test("Codex tool translation sets strict: false to prevent forced optional enum parameters and preserves tool errors")
@@ -2172,7 +2194,9 @@ struct OpenAGCoreTests {
             "messages": [
                 ["role": "user", "content": [
                     ["type": "tool_result", "tool_use_id": "call_1", "is_error": true, "content": "Cannot create agent worktree"],
-                    ["type": "tool_result", "tool_use_id": "call_2", "is_error": true, "content": "Error: already prefixed"]
+                    ["type": "tool_result", "tool_use_id": "call_2", "is_error": true, "content": "Error: already prefixed"],
+                    ["type": "tool_result", "tool_use_id": "call_3", "is_error": true, "content": ""],
+                    ["type": "tool_result", "tool_use_id": "call_4", "is_error": true, "content": "<tool_use_error>Task stopped</tool_use_error>"]
                 ]]
             ],
             "tools": [
@@ -2199,12 +2223,14 @@ struct OpenAGCoreTests {
         let inputs = (codexReq["input"] as? [[String: Any]]) ?? []
         #expect((inputs.first(where: { ($0["call_id"] as? String) == "call_1" })?["output"] as? String) == "Error: Cannot create agent worktree")
         #expect((inputs.first(where: { ($0["call_id"] as? String) == "call_2" })?["output"] as? String) == "Error: already prefixed")
+        #expect((inputs.first(where: { ($0["call_id"] as? String) == "call_3" })?["output"] as? String) == "Error: Tool execution failed")
+        #expect((inputs.first(where: { ($0["call_id"] as? String) == "call_4" })?["output"] as? String) == "<tool_use_error>Task stopped</tool_use_error>")
 
         let oaiBody: [String: Any] = [
             "model": "gpt-6.3-astra",
             "messages": [["role": "user", "content": "hi"]],
             "tools": [
-                ["type": "function", "function": ["name": "Agent", "parameters": ["type": "object", "properties": [String: Any]()]]],
+                ["type": "function", "function": ["name": "Agent", "parameters": [String: Any]()]],
                 ["type": "function", "function": ["name": "StrictFn", "strict": true, "parameters": ["type": "object", "properties": [String: Any]()]]]
             ]
         ]
@@ -2212,6 +2238,8 @@ struct OpenAGCoreTests {
         let oaiTools = (codexFromOAI["tools"] as? [[String: Any]]) ?? []
         #expect(oaiTools.count == 2)
         #expect((oaiTools[0]["strict"] as? Bool) == false)
+        let normParams = oaiTools[0]["parameters"] as? [String: Any]
+        #expect((normParams?["type"] as? String) == "object")
         #expect((oaiTools[1]["strict"] as? Bool) == true)
     }
 }
