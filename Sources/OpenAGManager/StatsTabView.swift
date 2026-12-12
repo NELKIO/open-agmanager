@@ -13,6 +13,22 @@ private enum HeroChartMetric: String, CaseIterable, Identifiable {
     var id: String { rawValue }
 }
 
+private enum TokenChartMode: String, CaseIterable, Identifiable {
+    case byModel = "By Model"
+    case ioSplit = "In / Out"
+
+    var id: String { rawValue }
+}
+
+private struct StackedModelBar: Identifiable {
+    let id: String
+    let bucketStart: Date
+    let modelName: String
+    let yStart: Double
+    let yEnd: Double
+    let tokens: Int
+}
+
 private enum DetailBreakdownTab: String, CaseIterable, Identifiable {
     case sources = "Sources"
     case models = "Models"
@@ -36,6 +52,9 @@ struct StatsTabView: View {
     let onOpenProxy: () -> Void
 
     @State private var metric: HeroChartMetric = .tokens
+    @State private var tokenChartMode: TokenChartMode = .byModel
+    @State private var normalizeModelShare: Bool = false
+    @State private var focusedModelName: String? = nil
     @State private var detailTab: DetailBreakdownTab = .sources
     @State private var recentErrorsOnly: Bool = false
     @State private var showAllModels: Bool = false
@@ -516,28 +535,58 @@ struct StatsTabView: View {
         return snapshot.timeBuckets.first { $0.id == id }
     }
 
+    private var activeFocusedModel: String? {
+        guard let name = focusedModelName, snapshot.topTimeSeriesModels.contains(name) else { return nil }
+        return name
+    }
+
+    private var activeModelColors: [String: Color] {
+        modelColorMap(for: snapshot.topTimeSeriesModels)
+    }
+
+    private var periodTokensByTimeSeriesModel: [String: Int] {
+        var totals: [String: Int] = [:]
+        for b in snapshot.timeBuckets {
+            for s in b.modelSlices {
+                totals[s.modelName, default: 0] += s.tokens
+            }
+        }
+        return totals
+    }
+
     private var heroChartCard: some View {
-        VStack(alignment: .leading, spacing: 10) {
-            HStack(alignment: .center, spacing: 10) {
+        let showModelBreakdown = (metric == .tokens && !snapshot.topTimeSeriesModels.isEmpty)
+        return VStack(alignment: .leading, spacing: 10) {
+            HStack(alignment: .center, spacing: 8) {
                 VStack(alignment: .leading, spacing: 2) {
                     Text(heroTitle)
                         .font(.system(size: 13, weight: .semibold))
+                        .lineLimit(1)
                     if let hovered = hoveredBucket {
                         Text(hoverReadout(for: hovered))
                             .font(.system(size: 11, weight: .medium, design: .monospaced))
                             .foregroundStyle(.indigo)
                             .lineLimit(1)
+                            .truncationMode(.tail)
                     } else {
                         let scope = snapshot.providerFilter.map { "\(snapshot.range.displayTitle) · \($0)" } ?? snapshot.range.displayTitle
-                        Text(scope)
+                        let suffix = (metric == .tokens && tokenChartMode == .byModel && activeFocusedModel != nil)
+                            ? " · \(activeFocusedModel!)"
+                            : ""
+                        Text(scope + suffix)
                             .font(.system(size: 11))
                             .foregroundStyle(.secondary)
+                            .lineLimit(1)
                     }
                 }
 
-                Spacer()
+                Spacer(minLength: 6)
 
-                heroLegend
+                if showModelBreakdown {
+                    tokenModeControls
+                } else {
+                    heroLegend
+                }
 
                 Picker("", selection: $metric) {
                     ForEach(HeroChartMetric.allCases) { m in
@@ -546,11 +595,15 @@ struct StatsTabView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 264)
+                .frame(width: 256)
+            }
+
+            if showModelBreakdown {
+                tokenChartLegendRow
             }
 
             heroChart
-                .frame(height: 178)
+                .frame(height: 184)
         }
         .padding(14)
         .background(
@@ -563,9 +616,145 @@ struct StatsTabView: View {
         )
     }
 
+    private var tokenModeControls: some View {
+        HStack(spacing: 5) {
+            if tokenChartMode == .byModel {
+                Button {
+                    normalizeModelShare.toggle()
+                } label: {
+                    Text("%")
+                        .font(.system(size: 10, weight: .bold, design: .monospaced))
+                        .foregroundStyle(normalizeModelShare ? Color.indigo : .secondary)
+                        .padding(.horizontal, 6.5)
+                        .padding(.vertical, 3.5)
+                        .background(
+                            (normalizeModelShare ? Color.indigo.opacity(0.16) : Color.primary.opacity(0.06)),
+                            in: RoundedRectangle(cornerRadius: 6, style: .continuous)
+                        )
+                        .overlay(
+                            RoundedRectangle(cornerRadius: 6, style: .continuous)
+                                .strokeBorder(normalizeModelShare ? Color.indigo.opacity(0.45) : Color.clear, lineWidth: 0.8)
+                        )
+                }
+                .buttonStyle(.plain)
+                .help(normalizeModelShare ? "Showing 100% model share — click for absolute tokens" : "Switch to 100% stacked model share to compare daily mix")
+            }
+
+            HStack(spacing: 2) {
+                ForEach(TokenChartMode.allCases) { mode in
+                    let selected = (tokenChartMode == mode)
+                    Button {
+                        tokenChartMode = mode
+                    } label: {
+                        Text(mode.rawValue)
+                            .font(.system(size: 9.5, weight: selected ? .semibold : .medium))
+                            .foregroundStyle(selected ? .primary : .secondary)
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                selected ? Color(nsColor: .controlBackgroundColor) : Color.clear,
+                                in: RoundedRectangle(cornerRadius: 5, style: .continuous)
+                            )
+                            .shadow(color: selected ? Color.black.opacity(0.12) : .clear, radius: 1, y: 0.5)
+                    }
+                    .buttonStyle(.plain)
+                }
+            }
+            .padding(2)
+            .background(Color.primary.opacity(0.06), in: RoundedRectangle(cornerRadius: 7, style: .continuous))
+        }
+        .fixedSize()
+    }
+
+    private var tokenChartLegendRow: some View {
+        let models = snapshot.topTimeSeriesModels
+        let colors = activeModelColors
+        let periodTotals = periodTokensByTimeSeriesModel
+        let hovered = hoveredBucket
+        let hoveredTotal = max(1, hovered?.totalTokens ?? 0)
+        let hoveredMap: [String: Int] = {
+            guard let h = hovered else { return [:] }
+            var m: [String: Int] = [:]
+            for s in h.modelSlices { m[s.modelName] = s.tokens }
+            return m
+        }()
+
+        return Group {
+            if tokenChartMode == .byModel {
+                StatsTagFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
+                    ForEach(models, id: \.self) { modelName in
+                        let color = colors[modelName] ?? .indigo
+                        let isFocused = (activeFocusedModel == modelName)
+                        let isDimmedByFocus = (activeFocusedModel != nil && !isFocused)
+                        let valueTokens = hovered != nil ? (hoveredMap[modelName] ?? 0) : (periodTotals[modelName] ?? 0)
+                        let isDimmedByHover = (hovered != nil && valueTokens == 0)
+                        let shareText: String? = {
+                            guard let h = hovered, h.totalTokens > 0, valueTokens > 0 else { return nil }
+                            return UsageAnalytics.formatPercent(Double(valueTokens) / Double(hoveredTotal))
+                        }()
+
+                        Button {
+                            if activeFocusedModel == modelName {
+                                focusedModelName = nil
+                            } else {
+                                focusedModelName = modelName
+                            }
+                        } label: {
+                            HStack(spacing: 4.5) {
+                                Circle()
+                                    .fill(color)
+                                    .frame(width: 6.5, height: 6.5)
+                                Text(modelName)
+                                    .font(.system(size: 10, weight: isFocused ? .semibold : .medium))
+                                    .foregroundStyle(isFocused ? .primary : .secondary)
+                                Text(UsageAnalytics.formatCompactNumber(valueTokens))
+                                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(valueTokens > 0 ? Color.primary : Color.secondary.opacity(0.5))
+                                if let shareText {
+                                    Text(shareText)
+                                        .font(.system(size: 9, design: .monospaced))
+                                        .foregroundStyle(.tertiary)
+                                }
+                                if isFocused {
+                                    Image(systemName: "xmark.circle.fill")
+                                        .font(.system(size: 9))
+                                        .foregroundStyle(color)
+                                }
+                            }
+                            .padding(.horizontal, 7)
+                            .padding(.vertical, 3)
+                            .background(
+                                (isFocused ? color.opacity(0.16) : Color.primary.opacity(0.045)),
+                                in: Capsule()
+                            )
+                            .overlay(
+                                Capsule()
+                                    .strokeBorder(isFocused ? color.opacity(0.55) : Color.clear, lineWidth: 0.9)
+                            )
+                            .opacity((isDimmedByFocus || isDimmedByHover) ? 0.42 : 1.0)
+                        }
+                        .buttonStyle(.plain)
+                        .fixedSize()
+                        .help(isFocused ? "Click to show all models" : "Click to isolate \(modelName)")
+                    }
+                }
+            } else {
+                HStack(spacing: 10) {
+                    legendDot(color: .indigo, label: "Input")
+                    legendDot(color: .mint, label: "Output")
+                    Spacer(minLength: 0)
+                }
+            }
+        }
+    }
+
     private var heroTitle: String {
         switch metric {
-        case .tokens: return "Token Throughput"
+        case .tokens:
+            if tokenChartMode == .byModel && !snapshot.topTimeSeriesModels.isEmpty {
+                return normalizeModelShare ? "Token Share by Model" : "Tokens by Model"
+            }
+            return "Token Throughput"
         case .requests: return "Request Volume"
         case .latency: return "Time to First Token (TTFT)"
         case .speed: return "Generation Speed (tok/s)"
@@ -604,6 +793,28 @@ struct StatsTabView: View {
     private func hoverReadout(for b: UsageTimeBucket) -> String {
         switch metric {
         case .tokens:
+            if tokenChartMode == .byModel && !snapshot.topTimeSeriesModels.isEmpty {
+                if let focused = activeFocusedModel {
+                    let slice = b.modelSlices.first(where: { $0.modelName == focused })
+                    let tok = slice?.tokens ?? 0
+                    let req = slice?.requests ?? 0
+                    let pctPart: String = b.totalTokens > 0
+                        ? " (\(UsageAnalytics.formatPercent(Double(tok) / Double(b.totalTokens))) of day)"
+                        : ""
+                    return "\(b.label) · \(focused): \(UsageAnalytics.formatCompactNumber(tok)) tok\(pctPart) · \(req) req"
+                }
+                let top2 = b.modelSlices
+                    .filter { $0.tokens > 0 }
+                    .sorted { $0.tokens > $1.tokens }
+                    .prefix(2)
+                    .map { s in
+                        let pct = b.totalTokens > 0 ? UsageAnalytics.formatPercent(Double(s.tokens) / Double(b.totalTokens)) : "0%"
+                        return "\(s.modelName) \(pct)"
+                    }
+                    .joined(separator: " · ")
+                let detail = top2.isEmpty ? "\(b.requests) req" : top2
+                return "\(b.label) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok · \(detail)"
+            }
             let cachePart = b.cacheReadTokens > 0 ? " · Cache \(UsageAnalytics.formatCompactNumber(b.cacheReadTokens))" : ""
             return "\(b.label) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok (In \(UsageAnalytics.formatCompactNumber(b.inputTokens)) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens))\(cachePart))"
         case .requests:
@@ -618,63 +829,138 @@ struct StatsTabView: View {
         }
     }
 
+    private func buildStackedModelBars(from buckets: [UsageTimeBucket]) -> [StackedModelBar] {
+        var bars: [StackedModelBar] = []
+        let focused = activeFocusedModel
+        for b in buckets {
+            if let focused {
+                let tok = b.modelSlices.first(where: { $0.modelName == focused })?.tokens ?? 0
+                if tok > 0 {
+                    let yVal = normalizeModelShare
+                        ? (b.totalTokens > 0 ? (Double(tok) / Double(b.totalTokens)) * 100.0 : 0.0)
+                        : Double(tok)
+                    bars.append(StackedModelBar(
+                        id: "\(b.id)|\(focused)",
+                        bucketStart: b.bucketStart,
+                        modelName: focused,
+                        yStart: 0,
+                        yEnd: yVal,
+                        tokens: tok
+                    ))
+                }
+            } else {
+                var running: Double = 0
+                let total = Double(max(1, b.totalTokens))
+                for s in b.modelSlices where s.tokens > 0 {
+                    let delta = normalizeModelShare ? (Double(s.tokens) / total) * 100.0 : Double(s.tokens)
+                    bars.append(StackedModelBar(
+                        id: "\(b.id)|\(s.modelName)",
+                        bucketStart: b.bucketStart,
+                        modelName: s.modelName,
+                        yStart: running,
+                        yEnd: running + delta,
+                        tokens: s.tokens
+                    ))
+                    running += delta
+                }
+            }
+        }
+        return bars
+    }
+
+    private func barMarkWidth(for bucketCount: Int) -> MarkDimension {
+        if bucketCount <= 7 { return .fixed(32) }
+        if bucketCount <= 14 { return .fixed(20) }
+        if bucketCount <= 24 { return .fixed(14) }
+        if bucketCount <= 31 { return .fixed(11) }
+        return .fixed(8)
+    }
+
     private var heroChart: some View {
         let buckets = snapshot.timeBuckets
         let interpolation: InterpolationMethod = buckets.count >= 3 ? .catmullRom : .linear
+        let isByModelTokens = (metric == .tokens && tokenChartMode == .byModel && !snapshot.topTimeSeriesModels.isEmpty)
+        let stackedBars = isByModelTokens ? buildStackedModelBars(from: buckets) : []
+        let modelColors = isByModelTokens ? activeModelColors : [:]
+        let barWidth = barMarkWidth(for: buckets.count)
 
-        return Chart {
+        let baseChart = Chart {
             switch metric {
             case .tokens:
-                ForEach(buckets) { b in
-                    AreaMark(
-                        x: .value("Time", b.bucketStart),
-                        yStart: .value("Zero", 0),
-                        yEnd: .value("Input", b.inputTokens),
-                        series: .value("Series", "Input")
-                    )
-                    .interpolationMethod(interpolation)
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color.indigo.opacity(0.36), Color.indigo.opacity(0.02)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                if isByModelTokens {
+                    // Anchor full timeline so X-axis spans the complete 24H / 7D / 30D range even when isolating one model
+                    ForEach(buckets) { b in
+                        PointMark(
+                            x: .value("Time", b.bucketStart),
+                            y: .value("Tokens", 0.0)
                         )
-                    )
+                        .opacity(0)
+                    }
 
-                    LineMark(
-                        x: .value("Time", b.bucketStart),
-                        y: .value("Input", b.inputTokens),
-                        series: .value("Series", "Input")
-                    )
-                    .interpolationMethod(interpolation)
-                    .foregroundStyle(Color.indigo)
-                    .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
-                }
-
-                ForEach(buckets) { b in
-                    AreaMark(
-                        x: .value("Time", b.bucketStart),
-                        yStart: .value("Zero", 0),
-                        yEnd: .value("Output", b.outputTokens),
-                        series: .value("Series", "Output")
-                    )
-                    .interpolationMethod(interpolation)
-                    .foregroundStyle(
-                        LinearGradient(
-                            colors: [Color.mint.opacity(0.32), Color.mint.opacity(0.02)],
-                            startPoint: .top,
-                            endPoint: .bottom
+                    ForEach(stackedBars) { bar in
+                        let c = modelColors[bar.modelName] ?? .indigo
+                        let isDimmed = (hoveredBucketId != nil && hoveredBucket?.bucketStart != bar.bucketStart)
+                        BarMark(
+                            x: .value("Time", bar.bucketStart),
+                            yStart: .value("Start", bar.yStart),
+                            yEnd: .value("End", bar.yEnd),
+                            width: barWidth
                         )
-                    )
+                        .foregroundStyle(c.opacity(isDimmed ? 0.5 : 0.92))
+                        .cornerRadius(2.5)
+                    }
+                } else {
+                    ForEach(buckets) { b in
+                        AreaMark(
+                            x: .value("Time", b.bucketStart),
+                            yStart: .value("Zero", 0),
+                            yEnd: .value("Input", b.inputTokens),
+                            series: .value("Series", "Input")
+                        )
+                        .interpolationMethod(interpolation)
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [Color.indigo.opacity(0.36), Color.indigo.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
 
-                    LineMark(
-                        x: .value("Time", b.bucketStart),
-                        y: .value("Output", b.outputTokens),
-                        series: .value("Series", "Output")
-                    )
-                    .interpolationMethod(interpolation)
-                    .foregroundStyle(Color.mint)
-                    .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                        LineMark(
+                            x: .value("Time", b.bucketStart),
+                            y: .value("Input", b.inputTokens),
+                            series: .value("Series", "Input")
+                        )
+                        .interpolationMethod(interpolation)
+                        .foregroundStyle(Color.indigo)
+                        .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
+                    }
+
+                    ForEach(buckets) { b in
+                        AreaMark(
+                            x: .value("Time", b.bucketStart),
+                            yStart: .value("Zero", 0),
+                            yEnd: .value("Output", b.outputTokens),
+                            series: .value("Series", "Output")
+                        )
+                        .interpolationMethod(interpolation)
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [Color.mint.opacity(0.32), Color.mint.opacity(0.02)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+
+                        LineMark(
+                            x: .value("Time", b.bucketStart),
+                            y: .value("Output", b.outputTokens),
+                            series: .value("Series", "Output")
+                        )
+                        .interpolationMethod(interpolation)
+                        .foregroundStyle(Color.mint)
+                        .lineStyle(StrokeStyle(lineWidth: 2.0, lineCap: .round))
+                    }
                 }
 
             case .requests:
@@ -779,14 +1065,28 @@ struct StatsTabView: View {
         }
         .chartLegend(.hidden)
         .chartXAxis {
-            AxisMarks(values: .automatic(desiredCount: 6)) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                    .foregroundStyle(Color.primary.opacity(0.08))
-                AxisValueLabel {
-                    if let dt = value.as(Date.self) {
-                        Text(formatAxisDate(dt))
-                            .font(.system(size: 10, design: .monospaced))
-                            .foregroundStyle(.secondary)
+            if buckets.count <= 7 {
+                AxisMarks(values: buckets.map(\.bucketStart)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                        .foregroundStyle(Color.primary.opacity(0.08))
+                    AxisValueLabel {
+                        if let dt = value.as(Date.self) {
+                            Text(formatAxisDate(dt))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
+                    }
+                }
+            } else {
+                AxisMarks(values: .automatic(desiredCount: 6)) { value in
+                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                        .foregroundStyle(Color.primary.opacity(0.08))
+                    AxisValueLabel {
+                        if let dt = value.as(Date.self) {
+                            Text(formatAxisDate(dt))
+                                .font(.system(size: 10, design: .monospaced))
+                                .foregroundStyle(.secondary)
+                        }
                     }
                 }
             }
@@ -798,6 +1098,14 @@ struct StatsTabView: View {
                 AxisValueLabel {
                     if metric == .speed, let dbl = value.as(Double.self) {
                         Text(UsageAnalytics.formatTokensPerSec(dbl))
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else if isByModelTokens && normalizeModelShare, let dbl = value.as(Double.self) {
+                        Text("\(Int(dbl.rounded()))%")
+                            .font(.system(size: 10, design: .monospaced))
+                            .foregroundStyle(.secondary)
+                    } else if let dbl = value.as(Double.self) {
+                        Text(formatYAxis(Int(dbl.rounded())))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
                     } else if let num = value.as(Int.self) {
@@ -833,6 +1141,14 @@ struct StatsTabView: View {
                             hoveredBucketId = nil
                         }
                     }
+            }
+        }
+
+        return Group {
+            if isByModelTokens && normalizeModelShare {
+                baseChart.chartYScale(domain: 0...100)
+            } else {
+                baseChart
             }
         }
     }
@@ -2135,6 +2451,57 @@ struct StatsTabView: View {
         }
     }
 
+    private func modelColorMap(for modelNames: [String]) -> [String: Color] {
+        let slotPalette: [(key: String, color: Color)] = [
+            ("indigo", .indigo),
+            ("orange", .orange),
+            ("mint", .mint),
+            ("pink", .pink),
+            ("blue", .blue),
+            ("green", .green),
+            ("purple", .purple),
+            ("yellow", .yellow),
+            ("cyan", .cyan),
+            ("teal", .teal)
+        ]
+
+        func preferredSlot(for name: String) -> (key: String, color: Color)? {
+            let lower = name.lowercased()
+            if lower.contains("neon") { return ("indigo", .indigo) }
+            if lower.contains("opus") { return ("orange", .orange) }
+            if lower.contains("gpt") || lower.contains("codex") {
+                return lower.contains("astra") ? ("green", .green) : ("mint", .mint)
+            }
+            if lower.contains("sonnet") { return ("pink", .pink) }
+            if lower.contains("deepseek") { return ("blue", .blue) }
+            if lower.contains("carbon") { return ("cyan", .cyan) }
+            if lower.contains("hydrogen") { return ("teal", .teal) }
+            if lower.contains("orchestrator") { return ("purple", .purple) }
+            if lower.contains("flash") || lower.contains("haiku") { return ("yellow", .yellow) }
+            return nil
+        }
+
+        var map: [String: Color] = [:]
+        var usedKeys = Set<String>()
+        for name in modelNames {
+            if name == "Other" {
+                map[name] = Color.secondary.opacity(0.65)
+                continue
+            }
+            if let pref = preferredSlot(for: name), !usedKeys.contains(pref.key) {
+                map[name] = pref.color
+                usedKeys.insert(pref.key)
+            } else if let unused = slotPalette.first(where: { !usedKeys.contains($0.key) }) {
+                map[name] = unused.color
+                usedKeys.insert(unused.key)
+            } else {
+                let hash = name.lowercased().unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
+                map[name] = slotPalette[abs(hash) % slotPalette.count].color
+            }
+        }
+        return map
+    }
+
     // MARK: - Export Save Panel
 
     private func presentExportPanel(format: StatsExportFormat) {
@@ -2157,6 +2524,50 @@ struct StatsTabView: View {
         }
         if panel.runModal() == .OK, let url = panel.url {
             engine.export(to: url, format: format)
+        }
+    }
+}
+
+private struct StatsTagFlowLayout: Layout {
+    var horizontalSpacing: CGFloat = 6
+    var verticalSpacing: CGFloat = 5
+
+    func sizeThatFits(proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) -> CGSize {
+        let maxWidth = proposal.width ?? .infinity
+        var curX: CGFloat = 0
+        var curY: CGFloat = 0
+        var rowHeight: CGFloat = 0
+        var usedWidth: CGFloat = 0
+
+        for sub in subviews {
+            let sz = sub.sizeThatFits(.unspecified)
+            if curX > 0 && curX + sz.width > maxWidth {
+                curX = 0
+                curY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            rowHeight = max(rowHeight, sz.height)
+            curX += sz.width + horizontalSpacing
+            usedWidth = max(usedWidth, min(maxWidth, curX - horizontalSpacing))
+        }
+        return CGSize(width: maxWidth.isFinite ? maxWidth : usedWidth, height: curY + rowHeight)
+    }
+
+    func placeSubviews(in bounds: CGRect, proposal: ProposedViewSize, subviews: Subviews, cache: inout ()) {
+        var curX = bounds.minX
+        var curY = bounds.minY
+        var rowHeight: CGFloat = 0
+
+        for sub in subviews {
+            let sz = sub.sizeThatFits(.unspecified)
+            if curX > bounds.minX && curX + sz.width > bounds.maxX + 0.5 {
+                curX = bounds.minX
+                curY += rowHeight + verticalSpacing
+                rowHeight = 0
+            }
+            sub.place(at: CGPoint(x: curX, y: curY), proposal: ProposedViewSize(sz))
+            rowHeight = max(rowHeight, sz.height)
+            curX += sz.width + horizontalSpacing
         }
     }
 }

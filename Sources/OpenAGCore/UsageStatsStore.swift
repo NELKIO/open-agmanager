@@ -461,6 +461,20 @@ public struct UsageSummary: Equatable, Sendable {
     )
 }
 
+public struct UsageTimeBucketModelSlice: Identifiable, Equatable, Sendable {
+    public let id: String
+    public let modelName: String
+    public let tokens: Int
+    public let requests: Int
+
+    public init(id: String, modelName: String, tokens: Int, requests: Int) {
+        self.id = id
+        self.modelName = modelName
+        self.tokens = tokens
+        self.requests = requests
+    }
+}
+
 public struct UsageTimeBucket: Identifiable, Equatable, Sendable {
     public let id: Int64
     public let bucketStart: Date
@@ -477,6 +491,7 @@ public struct UsageTimeBucket: Identifiable, Equatable, Sendable {
     public let avgTTFTMs: Int?
     public let avgDurationMs: Int?
     public let avgTokensPerSec: Double?
+    public let modelSlices: [UsageTimeBucketModelSlice]
 
     public var totalTokens: Int { inputTokens + outputTokens }
 }
@@ -577,6 +592,7 @@ public struct StatsSnapshot: Equatable, Sendable {
     public let filteredEventsCount: Int
     public let summary: UsageSummary
     public let timeBuckets: [UsageTimeBucket]
+    public let topTimeSeriesModels: [String]
     public let providers: [UsageCategoryStat]
     public let models: [UsageCategoryStat]
     public let efforts: [UsageEffortStat]
@@ -594,6 +610,7 @@ public struct StatsSnapshot: Equatable, Sendable {
             filteredEventsCount: 0,
             summary: .empty,
             timeBuckets: [],
+            topTimeSeriesModels: [],
             providers: [],
             models: [],
             efforts: [],
@@ -625,6 +642,7 @@ public enum UsageAnalytics {
         let filtered = activeFilter.map { pf in rangeEvents.filter { $0.provider == pf } } ?? rangeEvents
 
         guard !filtered.isEmpty else {
+            let emptyBuckets = buildTimeBuckets(events: [], range: range, now: now, calendar: calendar)
             return StatsSnapshot(
                 range: range,
                 providerFilter: activeFilter,
@@ -632,7 +650,8 @@ public enum UsageAnalytics {
                 generatedAt: now,
                 filteredEventsCount: 0,
                 summary: .empty,
-                timeBuckets: buildTimeBuckets(events: [], range: range, now: now, calendar: calendar),
+                timeBuckets: emptyBuckets.buckets,
+                topTimeSeriesModels: emptyBuckets.topModels,
                 providers: [],
                 models: [],
                 efforts: [],
@@ -768,7 +787,7 @@ public enum UsageAnalytics {
         )
 
         let efforts = buildEffortBreakdown(events: filtered)
-        let buckets = buildTimeBuckets(events: filtered, range: range, now: now, calendar: calendar)
+        let timeSeries = buildTimeBuckets(events: filtered, range: range, now: now, calendar: calendar)
         let hourly = buildHourlyProfile(events: filtered, calendar: calendar)
 
         let summary = UsageSummary(
@@ -816,7 +835,8 @@ public enum UsageAnalytics {
             generatedAt: now,
             filteredEventsCount: filtered.count,
             summary: summary,
-            timeBuckets: buckets,
+            timeBuckets: timeSeries.buckets,
+            topTimeSeriesModels: timeSeries.topModels,
             providers: providers,
             models: models,
             efforts: efforts,
@@ -851,7 +871,7 @@ public enum UsageAnalytics {
         range: StatsTimeRange,
         now: Date,
         calendar: Calendar
-    ) -> [UsageTimeBucket] {
+    ) -> (buckets: [UsageTimeBucket], topModels: [String]) {
         let stepSeconds: Int64
         let startDate: Date
         let bucketCount: Int
@@ -896,6 +916,32 @@ public enum UsageAnalytics {
         }
 
         let startTs = Int64(startDate.timeIntervalSince1970)
+        // Determine top models (up to 6 + optional "Other") over events landing in the time window
+        var modelTotals: [String: (tokens: Int, requests: Int)] = [:]
+        for e in events {
+            let offset = e.timestamp - startTs
+            guard offset >= 0 else { continue }
+            let idx = Int(offset / stepSeconds)
+            guard idx >= 0 && idx < bucketCount else { continue }
+            let name = e.displayModelName
+            var cur = modelTotals[name] ?? (0, 0)
+            cur.tokens += e.totalTokens
+            cur.requests += 1
+            modelTotals[name] = cur
+        }
+        let sortedModelNames = modelTotals.keys.sorted { a, b in
+            let ta = modelTotals[a] ?? (0, 0)
+            let tb = modelTotals[b] ?? (0, 0)
+            if ta.tokens != tb.tokens { return ta.tokens > tb.tokens }
+            if ta.requests != tb.requests { return ta.requests > tb.requests }
+            return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
+        }
+        let maxTrackedModels = 6
+        let topPrimaryNames = Array(sortedModelNames.prefix(maxTrackedModels))
+        let topPrimarySet = Set(topPrimaryNames)
+        let hasOther = sortedModelNames.count > maxTrackedModels
+        let seriesOrder = hasOther ? (topPrimaryNames + ["Other"]) : topPrimaryNames
+
         struct Acc {
             var requests = 0
             var successCount = 0
@@ -911,6 +957,8 @@ public enum UsageAnalytics {
             var durCount = 0
             var tpsOutSum = 0
             var tpsGenMsSum = 0
+            var modelTokens: [String: Int] = [:]
+            var modelRequests: [String: Int] = [:]
         }
         var accs = Array(repeating: Acc(), count: bucketCount)
 
@@ -930,6 +978,9 @@ public enum UsageAnalytics {
             accs[idx].cacheReadTokens += e.cacheReadTokens
             accs[idx].cacheWriteTokens += e.cacheWriteTokens
             accs[idx].reasoningTokens += e.reasoningTokens
+            let mKey = topPrimarySet.contains(e.displayModelName) ? e.displayModelName : "Other"
+            accs[idx].modelTokens[mKey, default: 0] += e.totalTokens
+            accs[idx].modelRequests[mKey, default: 0] += 1
             if let t = e.ttftMs, t > 0 {
                 accs[idx].ttftSum += t
                 accs[idx].ttftCount += 1
@@ -955,12 +1006,18 @@ public enum UsageAnalytics {
             fmt.dateFormat = "MMM d"
         }
 
-        return (0..<bucketCount).map { i in
+        let buckets: [UsageTimeBucket] = (0..<bucketCount).map { i in
             let bStartTs = startTs + Int64(i) * stepSeconds
             let bStart = Date(timeIntervalSince1970: TimeInterval(bStartTs))
             let bEnd = Date(timeIntervalSince1970: TimeInterval(bStartTs + stepSeconds))
             let a = accs[i]
             let tps = a.tpsGenMsSum > 0 ? Double(a.tpsOutSum) / (Double(a.tpsGenMsSum) / 1000.0) : nil
+            let slices: [UsageTimeBucketModelSlice] = seriesOrder.compactMap { name in
+                let tok = a.modelTokens[name] ?? 0
+                let req = a.modelRequests[name] ?? 0
+                guard tok > 0 || req > 0 else { return nil }
+                return UsageTimeBucketModelSlice(id: name, modelName: name, tokens: tok, requests: req)
+            }
             return UsageTimeBucket(
                 id: bStartTs,
                 bucketStart: bStart,
@@ -976,9 +1033,11 @@ public enum UsageAnalytics {
                 reasoningTokens: a.reasoningTokens,
                 avgTTFTMs: a.ttftCount > 0 ? a.ttftSum / a.ttftCount : nil,
                 avgDurationMs: a.durCount > 0 ? a.durSum / a.durCount : nil,
-                avgTokensPerSec: tps
+                avgTokensPerSec: tps,
+                modelSlices: slices
             )
         }
+        return (buckets, seriesOrder)
     }
 
     // MARK: - Breakdowns

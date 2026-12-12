@@ -1793,6 +1793,56 @@ struct OpenAGCoreTests {
         #expect(fallbackToTrial?.id == "trial-100pct")
     }
 
+    @Test("UsageAnalytics timeBuckets compute per-model token slices with top-6 + Other bucketing and exact sum invariant")
+    func timeBucketsPerModelTokenDistribution() {
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(secondsFromGMT: 0)!
+        let now = cal.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 15, minute: 30))!
+        let day0 = Int64(cal.date(from: DateComponents(year: 2026, month: 12, day: 10, hour: 12))!.timeIntervalSince1970)
+        let day1 = Int64(cal.date(from: DateComponents(year: 2026, month: 12, day: 11, hour: 12))!.timeIntervalSince1970)
+        let day2 = Int64(cal.date(from: DateComponents(year: 2026, month: 12, day: 12, hour: 12))!.timeIntervalSince1970)
+
+        let events: [UsageEvent] = [
+            // Same model via two different providers on day0 merges under one model slice
+            UsageEvent(timestamp: day0, model: "gemini-4-neon-high", provider: "agy CLI", statusCode: 200, durationMs: 500, inputTokens: 600, outputTokens: 200),
+            UsageEvent(timestamp: day0 + 60, model: "gemini-4-neon-xhigh", provider: "Antigravity", statusCode: 200, durationMs: 500, inputTokens: 300, outputTokens: 100),
+            // 7 distinct models total across range -> top 6 + "Other"
+            UsageEvent(timestamp: day1, model: "claude-opus-5-5-high", provider: "Antigravity", statusCode: 200, durationMs: 600, inputTokens: 800, outputTokens: 200),
+            UsageEvent(timestamp: day1 + 60, model: "gpt-6.2-sol", provider: "Codex", statusCode: 200, durationMs: 400, inputTokens: 500, outputTokens: 100),
+            UsageEvent(timestamp: day2, model: "claude-sonnet-5-5-high", provider: "SKD", statusCode: 200, durationMs: 400, inputTokens: 400, outputTokens: 100),
+            UsageEvent(timestamp: day2 + 60, model: "deepseek-v4-pro", provider: "DeepSeek", statusCode: 200, durationMs: 400, inputTokens: 300, outputTokens: 100),
+            UsageEvent(timestamp: day2 + 120, model: "gemini-4-hydrogen-low", provider: "agy CLI", statusCode: 200, durationMs: 300, inputTokens: 200, outputTokens: 50),
+            UsageEvent(timestamp: day2 + 180, model: "gemini-3-flash", provider: "agy CLI", statusCode: 200, durationMs: 200, inputTokens: 100, outputTokens: 20),
+            UsageEvent(timestamp: day2 + 240, model: "gpt-6-luna", provider: "Codex", statusCode: 200, durationMs: 200, inputTokens: 40, outputTokens: 10)
+        ]
+
+        let snap = UsageAnalytics.compute(events: events, range: .week7d, now: now, calendar: cal)
+        #expect(snap.topTimeSeriesModels.count == 7) // top 6 + "Other"
+        #expect(snap.topTimeSeriesModels.first == "Gemini 4 Neon")
+        #expect(snap.topTimeSeriesModels.last == "Other")
+
+        // Every bucket's slice token & request totals must match bucket totals exactly
+        for b in snap.timeBuckets {
+            let sliceTokSum = b.modelSlices.reduce(0) { $0 + $1.tokens }
+            let sliceReqSum = b.modelSlices.reduce(0) { $0 + $1.requests }
+            #expect(sliceTokSum == b.totalTokens)
+            #expect(sliceReqSum == b.requests)
+        }
+
+        // Day 0 has merged Gemini 4 Neon (800 + 400 = 1200 tokens, 2 requests)
+        let d0Bucket = snap.timeBuckets.first { $0.bucketStart == cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(day0))) }
+        #expect(d0Bucket?.modelSlices.count == 1)
+        #expect(d0Bucket?.modelSlices.first?.modelName == "Gemini 4 Neon")
+        #expect(d0Bucket?.modelSlices.first?.tokens == 1200)
+        #expect(d0Bucket?.modelSlices.first?.requests == 2)
+
+        // Day 2 rolls the 7th & 8th models (120 + 50 = 170) into "Other"
+        let d2Bucket = snap.timeBuckets.first { $0.bucketStart == cal.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(day2))) }
+        let otherSlice = d2Bucket?.modelSlices.first { $0.modelName == "Other" }
+        #expect(otherSlice?.tokens == 170)
+        #expect(otherSlice?.requests == 2)
+    }
+
     @Test("CLIAutoRotate hardening: flag values, -c/-i preservation, UTF-8 chunk boundaries, CLILogMonitor, and single-DB workspace rejection")
     func cliAutoRotateHardeningEdgeCases() throws {
         // 1. Valued-flag passthrough edge cases
