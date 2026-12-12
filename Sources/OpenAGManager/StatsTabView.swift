@@ -14,10 +14,12 @@ private enum HeroChartMetric: String, CaseIterable, Identifiable {
 }
 
 private enum TokenChartMode: String, CaseIterable, Identifiable {
-    case byModel = "By Model"
+    case curves = "Curves"
+    case terraces = "Terraces"
     case ioSplit = "In / Out"
 
     var id: String { rawValue }
+    var isByModel: Bool { self != .ioSplit }
 }
 
 private struct ModelPaletteColor {
@@ -26,20 +28,52 @@ private struct ModelPaletteColor {
     var swatch: Color { top }
 }
 
-private struct StackedModelPoint: Identifiable {
+private struct CurveModelPoint: Identifiable {
     let id: String
     let bucketId: Int64
     let bucketStart: Date
     let modelName: String
+    let value: Double
+    let tokens: Int
+    let isPartial: Bool
+}
+
+private struct CurveModelSeries: Identifiable {
+    let id: String
+    let modelName: String
+    let solidPoints: [CurveModelPoint]
+    let liveSegment: [CurveModelPoint]
+    let livePoint: CurveModelPoint?
+}
+
+private struct CurvePeakBadge: Identifiable {
+    let id: String
+    let bucketStart: Date
+    let value: Double
+    let label: String
+    let color: Color
+}
+
+private struct TerraceSliceRect: Identifiable {
+    let id: String
+    let bucketId: Int64
+    let xStart: Date
+    let xEnd: Date
+    let xMid: Date
+    let modelName: String
     let yStart: Double
     let yEnd: Double
     let tokens: Int
+    let isTopOfStack: Bool
+    let isPartial: Bool
 }
 
-private struct StackedModelSeries: Identifiable {
-    let id: String
-    let modelName: String
-    let points: [StackedModelPoint]
+private struct TerraceColumnTotal: Identifiable {
+    let id: Int64
+    let xMid: Date
+    let yTop: Double
+    let label: String
+    let isPartial: Bool
 }
 
 private enum DetailBreakdownTab: String, CaseIterable, Identifiable {
@@ -65,10 +99,14 @@ struct StatsTabView: View {
     let onOpenProxy: () -> Void
 
     @State private var metric: HeroChartMetric = .tokens
-    @State private var tokenChartMode: TokenChartMode = .byModel
+    @AppStorage("stats.tokenChartMode") private var tokenChartModeRaw: String = TokenChartMode.curves.rawValue
     @State private var normalizeModelShare: Bool = false
     @State private var focusedModelName: String? = nil
     @State private var detailTab: DetailBreakdownTab = .sources
+
+    private var tokenChartMode: TokenChartMode {
+        TokenChartMode(rawValue: tokenChartModeRaw) ?? .curves
+    }
     @State private var recentErrorsOnly: Bool = false
     @State private var showAllModels: Bool = false
     @State private var showAllRecent: Bool = false
@@ -587,7 +625,7 @@ struct StatsTabView: View {
                             .truncationMode(.tail)
                     } else {
                         let scope = snapshot.providerFilter.map { "\(snapshot.range.displayTitle) · \($0)" } ?? snapshot.range.displayTitle
-                        let suffix = (metric == .tokens && tokenChartMode == .byModel && activeFocusedModel != nil)
+                        let suffix = (metric == .tokens && tokenChartMode.isByModel && activeFocusedModel != nil)
                             ? " · \(activeFocusedModel!)"
                             : ""
                         Text(scope + suffix)
@@ -612,7 +650,7 @@ struct StatsTabView: View {
                 }
                 .pickerStyle(.segmented)
                 .labelsHidden()
-                .frame(width: 256)
+                .frame(width: 248)
             }
 
             if showModelBreakdown {
@@ -620,7 +658,7 @@ struct StatsTabView: View {
             }
 
             heroChart
-                .frame(height: showModelBreakdown && tokenChartMode == .byModel ? 196 : 184)
+                .frame(height: showModelBreakdown && tokenChartMode.isByModel ? 202 : 184)
         }
         .padding(14)
         .background(
@@ -635,7 +673,7 @@ struct StatsTabView: View {
 
     private var tokenModeControls: some View {
         HStack(spacing: 5) {
-            if tokenChartMode == .byModel {
+            if tokenChartMode == .terraces {
                 Button {
                     normalizeModelShare.toggle()
                 } label: {
@@ -654,19 +692,19 @@ struct StatsTabView: View {
                         )
                 }
                 .buttonStyle(.plain)
-                .help(normalizeModelShare ? "Showing 100% model share — click for absolute tokens" : "Switch to 100% stacked model share to compare daily mix")
+                .help(normalizeModelShare ? "Showing 100% model share — click for absolute tokens" : "Switch to 100% stacked terraces to compare daily mix")
             }
 
             HStack(spacing: 2) {
                 ForEach(TokenChartMode.allCases) { mode in
                     let selected = (tokenChartMode == mode)
                     Button {
-                        tokenChartMode = mode
+                        tokenChartModeRaw = mode.rawValue
                     } label: {
                         Text(mode.rawValue)
                             .font(.system(size: 9.5, weight: selected ? .semibold : .medium))
                             .foregroundStyle(selected ? .primary : .secondary)
-                            .padding(.horizontal, 7)
+                            .padding(.horizontal, 6.5)
                             .padding(.vertical, 3)
                             .background(
                                 selected ? Color(nsColor: .controlBackgroundColor) : Color.clear,
@@ -697,7 +735,7 @@ struct StatsTabView: View {
         }()
 
         return Group {
-            if tokenChartMode == .byModel {
+            if tokenChartMode.isByModel {
                 StatsTagFlowLayout(horizontalSpacing: 6, verticalSpacing: 5) {
                     ForEach(models, id: \.self) { modelName in
                         let color = colors[modelName] ?? .indigo
@@ -768,8 +806,11 @@ struct StatsTabView: View {
     private var heroTitle: String {
         switch metric {
         case .tokens:
-            if tokenChartMode == .byModel && !snapshot.topTimeSeriesModels.isEmpty {
-                return normalizeModelShare ? "Token Share by Model" : "Tokens by Model"
+            if tokenChartMode.isByModel && !snapshot.topTimeSeriesModels.isEmpty {
+                if tokenChartMode == .terraces && normalizeModelShare {
+                    return "Token Share by Model"
+                }
+                return "Tokens by Model"
             }
             return "Token Throughput"
         case .requests: return "Request Volume"
@@ -808,17 +849,18 @@ struct StatsTabView: View {
     }
 
     private func hoverReadout(for b: UsageTimeBucket) -> String {
+        let timeTag = b.isPartial ? "\(b.label) (live)" : b.label
         switch metric {
         case .tokens:
-            if tokenChartMode == .byModel && !snapshot.topTimeSeriesModels.isEmpty {
+            if tokenChartMode.isByModel && !snapshot.topTimeSeriesModels.isEmpty {
                 if let focused = activeFocusedModel {
                     let slice = b.modelSlices.first(where: { $0.modelName == focused })
                     let tok = slice?.tokens ?? 0
                     let req = slice?.requests ?? 0
                     let pctPart: String = b.totalTokens > 0
-                        ? " (\(UsageAnalytics.formatPercent(Double(tok) / Double(b.totalTokens))) of day)"
+                        ? " (\(UsageAnalytics.formatPercent(Double(tok) / Double(b.totalTokens))) of bucket)"
                         : ""
-                    return "\(b.label) · \(focused): \(UsageAnalytics.formatCompactNumber(tok)) tok\(pctPart) · \(req) req"
+                    return "\(timeTag) · \(focused): \(UsageAnalytics.formatCompactNumber(tok)) tok\(pctPart) · \(req) req"
                 }
                 let top2 = b.modelSlices
                     .filter { $0.tokens > 0 }
@@ -830,45 +872,137 @@ struct StatsTabView: View {
                     }
                     .joined(separator: " · ")
                 let detail = top2.isEmpty ? "\(b.requests) req" : top2
-                return "\(b.label) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok · \(detail)"
+                return "\(timeTag) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok · \(detail)"
             }
             let cachePart = b.cacheReadTokens > 0 ? " · Cache \(UsageAnalytics.formatCompactNumber(b.cacheReadTokens))" : ""
-            return "\(b.label) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok (In \(UsageAnalytics.formatCompactNumber(b.inputTokens)) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens))\(cachePart))"
+            return "\(timeTag) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok (In \(UsageAnalytics.formatCompactNumber(b.inputTokens)) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens))\(cachePart))"
         case .requests:
-            return "\(b.label) · \(b.requests) req (\(b.successCount) OK, \(b.errorCount) err)"
+            return "\(timeTag) · \(b.requests) req (\(b.successCount) OK, \(b.errorCount) err)"
         case .latency:
             let ttftStr = b.avgTTFTMs.map(UsageAnalytics.formatDurationMs) ?? "—"
             let durStr = b.avgDurationMs.map(UsageAnalytics.formatDurationMs) ?? "—"
-            return "\(b.label) · TTFT \(ttftStr) · Total \(durStr)"
+            return "\(timeTag) · TTFT \(ttftStr) · Total \(durStr)"
         case .speed:
             let spdStr = b.avgTokensPerSec.map(UsageAnalytics.formatTokensPerSec) ?? "—"
-            return "\(b.label) · \(spdStr) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens))"
+            return "\(timeTag) · \(spdStr) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens))"
         }
     }
 
-    private func buildStackedAreaSeries(
-        from buckets: [UsageTimeBucket]
-    ) -> [StackedModelSeries] {
-        guard !buckets.isEmpty else { return [] }
+    // MARK: - Variant 2 Data: Independent Glowing Curves
+
+    private func buildCurveSeriesData(
+        from buckets: [UsageTimeBucket],
+        palette: [String: ModelPaletteColor]
+    ) -> (series: [CurveModelSeries], peaks: [CurvePeakBadge], yCeiling: Double) {
+        guard !buckets.isEmpty else { return ([], [], 100) }
         let focused = activeFocusedModel
         let modelOrder = focused.map { [$0] } ?? snapshot.topTimeSeriesModels
-        guard !modelOrder.isEmpty else { return [] }
+        guard !modelOrder.isEmpty else { return ([], [], 100) }
 
-        var pointsByModel: [String: [StackedModelPoint]] = [:]
+        let hasLiveTail = (buckets.count >= 2 && (buckets.last?.isPartial == true))
+        let solidCount = hasLiveTail ? (buckets.count - 1) : buckets.count
+
+        var allSeries: [CurveModelSeries] = []
+        var maxVal: Double = 0
+
         for name in modelOrder {
-            pointsByModel[name] = []
-            pointsByModel[name]?.reserveCapacity(buckets.count)
+            var solidPts: [CurveModelPoint] = []
+            var allPts: [CurveModelPoint] = []
+            solidPts.reserveCapacity(solidCount)
+            allPts.reserveCapacity(buckets.count)
+
+            for (idx, b) in buckets.enumerated() {
+                let tok = b.modelSlices.first(where: { $0.modelName == name })?.tokens ?? 0
+                let val = Double(tok)
+                maxVal = max(maxVal, val)
+                let pt = CurveModelPoint(
+                    id: "\(b.id)|\(name)",
+                    bucketId: b.id,
+                    bucketStart: b.bucketStart,
+                    modelName: name,
+                    value: val,
+                    tokens: tok,
+                    isPartial: b.isPartial
+                )
+                allPts.append(pt)
+                if idx < solidCount {
+                    solidPts.append(pt)
+                }
+            }
+
+            let liveSeg: [CurveModelPoint] = hasLiveTail
+                ? [allPts[solidCount - 1], allPts[solidCount]]
+                : []
+            let livePt: CurveModelPoint? = hasLiveTail ? allPts[solidCount] : nil
+
+            allSeries.append(CurveModelSeries(
+                id: name,
+                modelName: name,
+                solidPoints: solidPts,
+                liveSegment: liveSeg,
+                livePoint: livePt
+            ))
         }
 
+        let yCeiling = max(10.0, maxVal * 1.18)
+
+        // Annotate top 2 single-day peaks across models (or the focused model's peak), avoiding same-day collisions
+        var peaks: [CurvePeakBadge] = []
+        var claimedBucketIds = Set<Int64>()
+        let candidateSeries = focused != nil ? allSeries : allSeries.filter { $0.modelName != "Other" }
+        let rankedPeaks: [(series: CurveModelSeries, best: CurveModelPoint)] = candidateSeries.compactMap { s in
+            guard let best = s.solidPoints.max(by: { $0.tokens < $1.tokens }), best.tokens > 0 else { return nil }
+            return (s, best)
+        }.sorted { $0.best.tokens > $1.best.tokens }
+
+        for item in rankedPeaks {
+            guard peaks.count < (focused != nil ? 1 : 2) else { break }
+            guard !claimedBucketIds.contains(item.best.bucketId) else { continue }
+            claimedBucketIds.insert(item.best.bucketId)
+            let color = palette[item.series.modelName]?.top ?? .indigo
+            peaks.append(CurvePeakBadge(
+                id: "\(item.best.bucketId)|\(item.series.modelName)",
+                bucketStart: item.best.bucketStart,
+                value: item.best.value,
+                label: UsageAnalytics.formatCompactNumber(item.best.tokens),
+                color: color
+            ))
+        }
+
+        return (allSeries, peaks, yCeiling)
+    }
+
+    // MARK: - Variant 3 Data: Stepped Stacked Terraces
+
+    private func buildTerraceData(
+        from buckets: [UsageTimeBucket]
+    ) -> (rects: [TerraceSliceRect], totals: [TerraceColumnTotal], yCeiling: Double) {
+        guard !buckets.isEmpty else { return ([], [], 100) }
+        let focused = activeFocusedModel
+        let modelOrder = focused.map { [$0] } ?? snapshot.topTimeSeriesModels
+        guard !modelOrder.isEmpty else { return ([], [], 100) }
+
+        var maxPeak: Double = 0
+        var rects: [TerraceSliceRect] = []
+        var totals: [TerraceColumnTotal] = []
+
         for b in buckets {
+            let dur = max(60, b.bucketEnd.timeIntervalSince(b.bucketStart))
+            let seam = dur * (buckets.count <= 14 ? 0.018 : 0.04)
+            let x0 = b.bucketStart.addingTimeInterval(seam)
+            let x1 = b.bucketEnd.addingTimeInterval(-seam)
+            let xMid = b.bucketStart.addingTimeInterval(dur * 0.5)
+
             var sliceLookup: [String: Int] = [:]
-            for s in b.modelSlices {
-                sliceLookup[s.modelName] = s.tokens
-            }
+            for s in b.modelSlices { sliceLookup[s.modelName] = s.tokens }
+
+            let activeModels = modelOrder.filter { (sliceLookup[$0] ?? 0) > 0 }
+            guard !activeModels.isEmpty else { continue }
+
             var running: Double = 0
             let denom = Double(max(1, b.totalTokens))
 
-            for name in modelOrder {
+            for (idx, name) in activeModels.enumerated() {
                 let tok = sliceLookup[name] ?? 0
                 let delta: Double
                 if normalizeModelShare {
@@ -876,57 +1010,134 @@ struct StatsTabView: View {
                 } else {
                     delta = Double(tok)
                 }
-                let pt = StackedModelPoint(
+                let yLow = running
+                let yHigh = running + delta
+                running = yHigh
+
+                rects.append(TerraceSliceRect(
                     id: "\(b.id)|\(name)",
                     bucketId: b.id,
-                    bucketStart: b.bucketStart,
+                    xStart: x0,
+                    xEnd: x1,
+                    xMid: xMid,
                     modelName: name,
-                    yStart: running,
-                    yEnd: running + delta,
-                    tokens: tok
-                )
-                pointsByModel[name]?.append(pt)
-                running += delta
+                    yStart: yLow,
+                    yEnd: yHigh,
+                    tokens: tok,
+                    isTopOfStack: (idx == activeModels.count - 1),
+                    isPartial: b.isPartial
+                ))
             }
+
+            maxPeak = max(maxPeak, running)
+            let totalTok = focused.map { sliceLookup[$0] ?? 0 } ?? b.totalTokens
+            let baseLbl: String
+            if normalizeModelShare && focused != nil {
+                baseLbl = "\(Int(running.rounded()))%"
+            } else {
+                baseLbl = UsageAnalytics.formatCompactNumber(totalTok)
+            }
+            let lbl = b.isPartial ? "\(baseLbl) · live" : baseLbl
+            totals.append(TerraceColumnTotal(
+                id: b.id,
+                xMid: xMid,
+                yTop: running,
+                label: lbl,
+                isPartial: b.isPartial
+            ))
         }
 
-        return modelOrder.compactMap { name in
-            guard let pts = pointsByModel[name], !pts.isEmpty else { return nil }
-            return StackedModelSeries(id: name, modelName: name, points: pts)
+        let yCeiling = normalizeModelShare ? 114.0 : max(10.0, maxPeak * 1.18)
+        return (rects, totals, yCeiling)
+    }
+
+    private func shortModelCalloutName(_ full: String) -> String {
+        let lower = full.lowercased()
+        if lower.contains("neon") { return "Neon" }
+        if lower.contains("opus") { return "Opus" }
+        if lower.contains("sonnet") { return "Sonnet" }
+        if lower.contains("hydrogen") { return "Hydro" }
+        if lower.contains("carbon") { return "Carbon" }
+        if lower.contains("astra") { return "Astra" }
+        if lower.contains("sol") { return "Sol" }
+        if lower.contains("deepseek") { return "DS" }
+        if lower.contains("flash") { return "Flash" }
+        return String(full.prefix(8))
+    }
+
+    private func paddedCurveXDomain(for buckets: [UsageTimeBucket]) -> ClosedRange<Date>? {
+        guard let first = buckets.first, let last = buckets.last else { return nil }
+        let step: TimeInterval
+        if buckets.count >= 2 {
+            step = max(3600, buckets[1].bucketStart.timeIntervalSince(first.bucketStart))
+        } else {
+            step = max(3600, first.bucketEnd.timeIntervalSince(first.bucketStart))
         }
+        let padLeft = step * 0.24
+        let padRight = step * 0.34
+        return first.bucketStart.addingTimeInterval(-padLeft)...last.bucketStart.addingTimeInterval(padRight)
+    }
+
+    private func bucketMidpoint(_ b: UsageTimeBucket) -> Date {
+        let dur = max(60, b.bucketEnd.timeIntervalSince(b.bucketStart))
+        return b.bucketStart.addingTimeInterval(dur * 0.5)
     }
 
     private var heroChart: some View {
         let buckets = snapshot.timeBuckets
         let interpolation: InterpolationMethod = buckets.count >= 3 ? .monotone : .linear
-        let isByModelTokens = (metric == .tokens && tokenChartMode == .byModel && !snapshot.topTimeSeriesModels.isEmpty)
-        let stackedSeries = isByModelTokens ? buildStackedAreaSeries(from: buckets) : []
-        let palette = isByModelTokens ? activeModelPalette : [:]
+        let hasModelData = (metric == .tokens && !snapshot.topTimeSeriesModels.isEmpty)
+        let isCurvesMode = (hasModelData && tokenChartMode == .curves)
+        let isTerracesMode = (hasModelData && tokenChartMode == .terraces)
+        let palette = (isCurvesMode || isTerracesMode) ? activeModelPalette : [:]
         let isSingleFocused = (activeFocusedModel != nil)
+
+        let curveData = isCurvesMode ? buildCurveSeriesData(from: buckets, palette: palette) : (series: [], peaks: [], yCeiling: 100.0)
+        let terraceData = isTerracesMode ? buildTerraceData(from: buckets) : (rects: [], totals: [], yCeiling: 100.0)
+
+        let curveXDomain = isCurvesMode ? paddedCurveXDomain(for: buckets) : nil
+        let terraceXDomain: ClosedRange<Date>? = (isTerracesMode && !buckets.isEmpty)
+            ? (buckets.first!.bucketStart...buckets.last!.bucketEnd)
+            : nil
+        let cardBg = Color(nsColor: .controlBackgroundColor)
+        let partialBucket = buckets.last?.isPartial == true ? buckets.last : nil
 
         let baseChart = Chart {
             switch metric {
             case .tokens:
-                if isByModelTokens {
-                    ForEach(stackedSeries) { series in
-                        let pal = palette[series.modelName] ?? ModelPaletteColor(top: .indigo, bottom: .indigo.opacity(0.7))
-                        let fillTopOpacity: Double = isSingleFocused ? 0.44 : 0.56
-                        let fillBottomOpacity: Double = isSingleFocused ? 0.03 : 0.22
+                if isCurvesMode {
+                    // Subtle live-zone wash on partial rightmost bucket
+                    if let live = partialBucket, buckets.count >= 2 {
+                        let prev = buckets[buckets.count - 2]
+                        let zoneStart = prev.bucketStart.addingTimeInterval(live.bucketStart.timeIntervalSince(prev.bucketStart) * 0.5)
+                        let zoneEnd = curveXDomain?.upperBound ?? live.bucketEnd
+                        RectangleMark(
+                            xStart: .value("LiveStart", zoneStart),
+                            xEnd: .value("LiveEnd", zoneEnd),
+                            yStart: .value("Zero", 0.0),
+                            yEnd: .value("Top", curveData.yCeiling)
+                        )
+                        .foregroundStyle(Color.primary.opacity(0.025))
+                    }
 
-                        ForEach(series.points) { pt in
+                    // Independent smooth glowing curves for each model
+                    ForEach(curveData.series) { series in
+                        let pal = palette[series.modelName] ?? ModelPaletteColor(top: .indigo, bottom: .indigo.opacity(0.7))
+                        let isOther = (series.modelName == "Other" && !isSingleFocused)
+                        let fillOpacity: Double = isSingleFocused ? 0.34 : (isOther ? 0.04 : 0.17)
+                        let lineWidth: CGFloat = isSingleFocused ? 2.4 : (isOther ? 1.2 : 2.1)
+
+                        ForEach(series.solidPoints) { pt in
                             AreaMark(
                                 x: .value("Time", pt.bucketStart),
-                                yStart: .value("Low", pt.yStart),
-                                yEnd: .value("High", pt.yEnd),
-                                series: .value("Model", series.modelName)
+                                yStart: .value("Zero", 0.0),
+                                yEnd: .value("Tokens", pt.value),
+                                series: .value("Fill", "fill-\(series.modelName)")
                             )
                             .interpolationMethod(interpolation)
                             .foregroundStyle(
                                 LinearGradient(
-                                    colors: [
-                                        pal.top.opacity(fillTopOpacity),
-                                        pal.bottom.opacity(fillBottomOpacity)
-                                    ],
+                                    colors: [pal.top.opacity(fillOpacity), pal.top.opacity(0.0)],
                                     startPoint: .top,
                                     endPoint: .bottom
                                 )
@@ -934,26 +1145,180 @@ struct StatsTabView: View {
 
                             LineMark(
                                 x: .value("Time", pt.bucketStart),
-                                y: .value("High", pt.yEnd),
-                                series: .value("Model", series.modelName)
+                                y: .value("Tokens", pt.value),
+                                series: .value("Solid", "solid-\(series.modelName)")
                             )
                             .interpolationMethod(interpolation)
-                            .foregroundStyle(pal.top.opacity(isSingleFocused ? 1.0 : 0.92))
-                            .lineStyle(StrokeStyle(lineWidth: isSingleFocused ? 2.2 : 1.5, lineCap: .round, lineJoin: .round))
+                            .foregroundStyle(pal.top.opacity(isOther ? 0.55 : 0.96))
+                            .lineStyle(StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
+
+                            if buckets.count <= 14 && pt.tokens > 0 && !isOther {
+                                PointMark(
+                                    x: .value("Time", pt.bucketStart),
+                                    y: .value("Tokens", pt.value)
+                                )
+                                .foregroundStyle(pal.top)
+                                .symbolSize(hoveredBucketId == pt.bucketId ? 44 : 22)
+                            }
+                        }
+
+                        // Dashed live segment into the partial current day/hour
+                        if !series.liveSegment.isEmpty && !isOther {
+                            ForEach(series.liveSegment) { pt in
+                                LineMark(
+                                    x: .value("Time", pt.bucketStart),
+                                    y: .value("Tokens", pt.value),
+                                    series: .value("Live", "live-\(series.modelName)")
+                                )
+                                .interpolationMethod(.linear)
+                                .foregroundStyle(pal.top.opacity(0.85))
+                                .lineStyle(StrokeStyle(lineWidth: 1.8, lineCap: .round, dash: [4, 4]))
+                            }
+                        }
+
+                        // Hollow ring dot at live partial point
+                        if let lp = series.livePoint, !isOther {
+                            PointMark(
+                                x: .value("Time", lp.bucketStart),
+                                y: .value("Tokens", lp.value)
+                            )
+                            .foregroundStyle(pal.top)
+                            .symbolSize(44)
+
+                            PointMark(
+                                x: .value("Time", lp.bucketStart),
+                                y: .value("Tokens", lp.value)
+                            )
+                            .foregroundStyle(cardBg)
+                            .symbolSize(14)
                         }
                     }
 
-                    // Hover dots on every active model ridge at the hovered timestamp
+                    // Peak value pills (when idle and <= 14 buckets)
+                    if hoveredBucket == nil && buckets.count <= 14 {
+                        ForEach(curveData.peaks) { pk in
+                            PointMark(
+                                x: .value("Time", pk.bucketStart),
+                                y: .value("Peak", pk.value)
+                            )
+                            .opacity(0)
+                            .annotation(position: .top, spacing: 6) {
+                                Text(pk.label)
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(pk.color)
+                                    .padding(.horizontal, 6)
+                                    .padding(.vertical, 2)
+                                    .background(pk.color.opacity(0.16), in: Capsule())
+                                    .overlay(Capsule().strokeBorder(pk.color.opacity(0.35), lineWidth: 0.7))
+                                    .fixedSize()
+                            }
+                        }
+
+                        // Compact "so far" note above live partial point
+                        if let live = partialBucket, live.totalTokens > 0 {
+                            let topLiveY = curveData.series.compactMap { $0.livePoint?.value }.max() ?? 0
+                            PointMark(
+                                x: .value("Time", live.bucketStart),
+                                y: .value("LiveTop", topLiveY)
+                            )
+                            .opacity(0)
+                            .annotation(position: .top, spacing: 6) {
+                                Text("\(UsageAnalytics.formatCompactNumber(live.totalTokens)) so far")
+                                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                    .fixedSize()
+                            }
+                        }
+                    }
+
+                    // Hover dots on hovered timestamp across all active models
                     if let hovered = hoveredBucket {
-                        ForEach(stackedSeries) { series in
-                            if let pt = series.points.first(where: { $0.bucketId == hovered.id }), pt.tokens > 0 {
+                        ForEach(curveData.series) { series in
+                            let pt = series.solidPoints.first(where: { $0.bucketId == hovered.id })
+                                ?? (series.livePoint?.bucketId == hovered.id ? series.livePoint : nil)
+                            if let pt, pt.tokens > 0 {
                                 let pal = palette[series.modelName] ?? ModelPaletteColor(top: .indigo, bottom: .indigo)
                                 PointMark(
                                     x: .value("Time", pt.bucketStart),
-                                    y: .value("High", pt.yEnd)
+                                    y: .value("HoverVal", pt.value)
                                 )
                                 .foregroundStyle(pal.top)
-                                .symbolSize(34)
+                                .symbolSize(46)
+                            }
+                        }
+                    }
+
+                } else if isTerracesMode {
+                    // Stepped stacked horizontal plateaus per bucket
+                    ForEach(terraceData.rects) { r in
+                        let pal = palette[r.modelName] ?? ModelPaletteColor(top: .indigo, bottom: .indigo.opacity(0.7))
+                        let isHoveredCol = (hoveredBucketId == r.bucketId)
+                        let isDimmed = (hoveredBucketId != nil && !isHoveredCol)
+                        let topAlpha: Double = r.isPartial ? (isDimmed ? 0.22 : 0.44) : (isDimmed ? 0.34 : 0.86)
+                        let botAlpha: Double = r.isPartial ? (isDimmed ? 0.15 : 0.28) : (isDimmed ? 0.24 : 0.66)
+
+                        RectangleMark(
+                            xStart: .value("Start", r.xStart),
+                            xEnd: .value("End", r.xEnd),
+                            yStart: .value("Low", r.yStart),
+                            yEnd: .value("High", r.yEnd)
+                        )
+                        .foregroundStyle(
+                            LinearGradient(
+                                colors: [pal.top.opacity(topAlpha), pal.bottom.opacity(botAlpha)],
+                                startPoint: .top,
+                                endPoint: .bottom
+                            )
+                        )
+
+                        // Crisp horizontal top ridge on every terrace cap (dashed for live/partial bucket)
+                        if r.isTopOfStack {
+                            RuleMark(
+                                xStart: .value("CapStart", r.xStart),
+                                xEnd: .value("CapEnd", r.xEnd),
+                                y: .value("Cap", r.yEnd)
+                            )
+                            .foregroundStyle(pal.top.opacity(isDimmed ? 0.4 : 0.96))
+                            .lineStyle(
+                                r.isPartial
+                                    ? StrokeStyle(lineWidth: 1.8, dash: [4, 3])
+                                    : StrokeStyle(lineWidth: 2.0)
+                            )
+                        }
+
+                        // Subtle in-terrace callout for dominant blocks on 7D absolute view
+                        if buckets.count <= 7 && !normalizeModelShare && !r.isPartial && hoveredBucketId == nil,
+                           (r.yEnd - r.yStart) >= terraceData.yCeiling * 0.24 {
+                            PointMark(
+                                x: .value("Mid", r.xMid),
+                                y: .value("CenterY", (r.yStart + r.yEnd) * 0.5)
+                            )
+                            .opacity(0)
+                            .annotation(position: .overlay) {
+                                Text("\(shortModelCalloutName(r.modelName)) \(UsageAnalytics.formatCompactNumber(r.tokens))")
+                                    .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
+                                    .foregroundStyle(Color.white.opacity(0.88))
+                                    .lineLimit(1)
+                                    .fixedSize()
+                            }
+                        }
+                    }
+
+                    // Floating column totals above each terrace
+                    ForEach(terraceData.totals) { tot in
+                        let isHovered = (hoveredBucketId == tot.id)
+                        if buckets.count <= 14 || isHovered {
+                            PointMark(
+                                x: .value("Mid", tot.xMid),
+                                y: .value("Top", tot.yTop)
+                            )
+                            .opacity(0)
+                            .annotation(position: .top, spacing: 4) {
+                                Text(tot.label)
+                                    .font(.system(size: isHovered ? 10 : 9.2, weight: isHovered ? .bold : .semibold, design: .monospaced))
+                                    .foregroundStyle(tot.isPartial ? Color.indigo : (isHovered ? Color.primary : Color.secondary.opacity(0.9)))
+                                    .lineLimit(1)
+                                    .fixedSize()
                             }
                         }
                     }
@@ -1105,7 +1470,7 @@ struct StatsTabView: View {
                 }
             }
 
-            if let hovered = hoveredBucket {
+            if !isTerracesMode, let hovered = hoveredBucket {
                 RuleMark(x: .value("Hover", hovered.bucketStart))
                     .foregroundStyle(Color.primary.opacity(0.32))
                     .lineStyle(StrokeStyle(lineWidth: 1, dash: [4, 3]))
@@ -1114,15 +1479,34 @@ struct StatsTabView: View {
         .chartLegend(.hidden)
         .chartXAxis {
             if buckets.count <= 7 {
-                AxisMarks(values: buckets.map(\.bucketStart)) { value in
-                    AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
-                        .foregroundStyle(Color.primary.opacity(0.07))
-                    AxisValueLabel {
-                        if let dt = value.as(Date.self) {
-                            let isHovered = (hoveredBucket?.bucketStart == dt)
-                            Text(formatAxisDate(dt))
-                                .font(.system(size: 10, weight: isHovered ? .semibold : .regular, design: .monospaced))
-                                .foregroundStyle(isHovered ? Color.primary : Color.secondary)
+                let tickDates: [Date] = isTerracesMode ? buckets.map(bucketMidpoint) : buckets.map(\.bucketStart)
+                AxisMarks(values: tickDates) { value in
+                    if !isTerracesMode {
+                        AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: [3, 3]))
+                            .foregroundStyle(Color.primary.opacity(0.06))
+                    }
+                    AxisValueLabel(centered: false, anchor: .top) {
+                        if let dt = value.as(Date.self),
+                           let matched = buckets.min(by: {
+                               let refA = isTerracesMode ? bucketMidpoint($0) : $0.bucketStart
+                               let refB = isTerracesMode ? bucketMidpoint($1) : $1.bucketStart
+                               return abs(refA.timeIntervalSince(dt)) < abs(refB.timeIntervalSince(dt))
+                           }) {
+                            let isHovered = (hoveredBucketId == matched.id)
+                            HStack(spacing: 3) {
+                                Text(formatAxisDate(matched.bucketStart))
+                                    .font(.system(size: 10, weight: (isHovered || matched.isPartial) ? .semibold : .regular, design: .monospaced))
+                                    .foregroundStyle((isHovered || matched.isPartial) ? Color.primary : Color.secondary)
+                                if matched.isPartial && (isCurvesMode || isTerracesMode) {
+                                    Text(engine.selectedRange == .day24h ? "Now" : "Today")
+                                        .font(.system(size: 8, weight: .semibold))
+                                        .foregroundStyle(Color.indigo)
+                                        .padding(.horizontal, 4)
+                                        .padding(.vertical, 1)
+                                        .background(Color.indigo.opacity(0.18), in: Capsule())
+                                }
+                            }
+                            .fixedSize()
                         }
                     }
                 }
@@ -1142,14 +1526,14 @@ struct StatsTabView: View {
         }
         .chartYAxis {
             AxisMarks(position: .leading, values: .automatic(desiredCount: 4)) { value in
-                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5))
-                    .foregroundStyle(Color.primary.opacity(0.08))
+                AxisGridLine(stroke: StrokeStyle(lineWidth: 0.5, dash: (isCurvesMode || isTerracesMode) ? [3, 3] : []))
+                    .foregroundStyle(Color.primary.opacity(0.075))
                 AxisValueLabel {
                     if metric == .speed, let dbl = value.as(Double.self) {
                         Text(UsageAnalytics.formatTokensPerSec(dbl))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
-                    } else if isByModelTokens && normalizeModelShare, let dbl = value.as(Double.self) {
+                    } else if isTerracesMode && normalizeModelShare, let dbl = value.as(Double.self) {
                         if dbl <= 100.5 {
                             Text("\(Int(dbl.rounded()))%")
                                 .font(.system(size: 10, design: .monospaced))
@@ -1183,8 +1567,13 @@ struct StatsTabView: View {
                                 hoveredBucketId = nil
                                 return
                             }
-                            if let nearest = buckets.min(by: {
-                                abs($0.bucketStart.timeIntervalSince(date)) < abs($1.bucketStart.timeIntervalSince(date))
+                            if isTerracesMode,
+                               let inside = buckets.first(where: { date >= $0.bucketStart && date < $0.bucketEnd }) {
+                                hoveredBucketId = inside.id
+                            } else if let nearest = buckets.min(by: {
+                                let refA = isTerracesMode ? bucketMidpoint($0) : $0.bucketStart
+                                let refB = isTerracesMode ? bucketMidpoint($1) : $1.bucketStart
+                                return abs(refA.timeIntervalSince(date)) < abs(refB.timeIntervalSince(date))
                             }) {
                                 hoveredBucketId = nearest.id
                             }
@@ -1196,9 +1585,14 @@ struct StatsTabView: View {
         }
 
         return Group {
-            if isByModelTokens && normalizeModelShare {
+            if isCurvesMode, let curveXDomain {
                 baseChart
-                    .chartYScale(domain: 0...100)
+                    .chartXScale(domain: curveXDomain)
+                    .chartYScale(domain: 0...curveData.yCeiling)
+            } else if isTerracesMode, let terraceXDomain {
+                baseChart
+                    .chartXScale(domain: terraceXDomain)
+                    .chartYScale(domain: 0...terraceData.yCeiling)
             } else {
                 baseChart
             }

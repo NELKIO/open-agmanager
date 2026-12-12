@@ -1873,6 +1873,21 @@ struct OpenAGCoreTests {
         let otherSlice = d2Bucket?.modelSlices.first { $0.modelName == "Other" }
         #expect(otherSlice?.tokens == 170)
         #expect(otherSlice?.requests == 2)
+        // Last bucket (today, Dec 12 at 15:30) is marked partial; earlier days are completed
+        #expect(snap.timeBuckets.last?.isPartial == true)
+        #expect(snap.timeBuckets.dropLast().allSatisfy { !$0.isPartial })
+
+        // Skewed high-volume dataset folds <0.5% micro-models into "Other" so chart stays clean
+        let skewed: [UsageEvent] = [
+            UsageEvent(timestamp: day1, model: "gemini-4-neon-high", provider: "agy CLI", statusCode: 200, durationMs: 400, inputTokens: 400_000_000, outputTokens: 100_000_000),
+            UsageEvent(timestamp: day1, model: "claude-opus-5-5-high", provider: "SKD", statusCode: 200, durationMs: 400, inputTokens: 250_000_000, outputTokens: 50_000_000),
+            UsageEvent(timestamp: day1, model: "gemini-4-hydrogen-low", provider: "agy CLI", statusCode: 200, durationMs: 400, inputTokens: 15_000_000, outputTokens: 2_500_000),
+            UsageEvent(timestamp: day1, model: "gemini-4-carbon-high", provider: "Antigravity", statusCode: 200, durationMs: 400, inputTokens: 200_000, outputTokens: 33_000),
+            UsageEvent(timestamp: day1, model: "claude-sonnet-5", provider: "SKD", statusCode: 200, durationMs: 400, inputTokens: 100_000, outputTokens: 29_000)
+        ]
+        let skewSnap = UsageAnalytics.compute(events: skewed, range: .week7d, now: now, calendar: cal)
+        #expect(skewSnap.topTimeSeriesModels == ["Gemini 4 Neon", "Claude Opus 5.5", "Gemini 4 Hydrogen", "Other"])
+        #expect(UsageAnalytics.humanModelName(for: "claude-sonnet-5") == "Claude Sonnet 5")
     }
 
     @Test("CLIAutoRotate hardening: flag values, -c/-i preservation, UTF-8 chunk boundaries, CLILogMonitor, and single-DB workspace rejection")

@@ -492,6 +492,7 @@ public struct UsageTimeBucket: Identifiable, Equatable, Sendable {
     public let avgDurationMs: Int?
     public let avgTokensPerSec: Double?
     public let modelSlices: [UsageTimeBucketModelSlice]
+    public let isPartial: Bool
 
     public var totalTokens: Int { inputTokens + outputTokens }
 }
@@ -937,9 +938,20 @@ public enum UsageAnalytics {
             return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
         }
         let maxTrackedModels = 6
-        let topPrimaryNames = Array(sortedModelNames.prefix(maxTrackedModels))
+        let grandTotalBucketTokens = modelTotals.values.reduce(0) { $0 + $1.tokens }
+        var topPrimaryNames: [String] = []
+        for (rank, name) in sortedModelNames.enumerated() {
+            guard topPrimaryNames.count < maxTrackedModels else { break }
+            let tok = modelTotals[name]?.tokens ?? 0
+            // Fold negligible (<0.5%) tail models beyond the top 2 into "Other" so high-volume charts
+            // never get cluttered by invisible slivers or ghost outlines.
+            if rank >= 2 && grandTotalBucketTokens > 0 && Double(tok) / Double(grandTotalBucketTokens) < 0.005 {
+                continue
+            }
+            topPrimaryNames.append(name)
+        }
         let topPrimarySet = Set(topPrimaryNames)
-        let hasOther = sortedModelNames.count > maxTrackedModels
+        let hasOther = sortedModelNames.count > topPrimaryNames.count
         let seriesOrder = hasOther ? (topPrimaryNames + ["Other"]) : topPrimaryNames
 
         struct Acc {
@@ -1006,10 +1018,12 @@ public enum UsageAnalytics {
             fmt.dateFormat = "MMM d"
         }
 
+        let nowTs = Int64(now.timeIntervalSince1970)
         let buckets: [UsageTimeBucket] = (0..<bucketCount).map { i in
             let bStartTs = startTs + Int64(i) * stepSeconds
+            let bEndTs = bStartTs + stepSeconds
             let bStart = Date(timeIntervalSince1970: TimeInterval(bStartTs))
-            let bEnd = Date(timeIntervalSince1970: TimeInterval(bStartTs + stepSeconds))
+            let bEnd = Date(timeIntervalSince1970: TimeInterval(bEndTs))
             let a = accs[i]
             let tps = a.tpsGenMsSum > 0 ? Double(a.tpsOutSum) / (Double(a.tpsGenMsSum) / 1000.0) : nil
             let slices: [UsageTimeBucketModelSlice] = seriesOrder.compactMap { name in
@@ -1018,6 +1032,7 @@ public enum UsageAnalytics {
                 guard tok > 0 || req > 0 else { return nil }
                 return UsageTimeBucketModelSlice(id: name, modelName: name, tokens: tok, requests: req)
             }
+            let isPartialBucket = (i == bucketCount - 1) && (nowTs >= bStartTs) && (nowTs < bEndTs)
             return UsageTimeBucket(
                 id: bStartTs,
                 bucketStart: bStart,
@@ -1034,7 +1049,8 @@ public enum UsageAnalytics {
                 avgTTFTMs: a.ttftCount > 0 ? a.ttftSum / a.ttftCount : nil,
                 avgDurationMs: a.durCount > 0 ? a.durSum / a.durCount : nil,
                 avgTokensPerSec: tps,
-                modelSlices: slices
+                modelSlices: slices,
+                isPartial: isPartialBucket
             )
         }
         return (buckets, seriesOrder)
@@ -1201,9 +1217,15 @@ public enum UsageAnalytics {
         case "gemini-3.7-flash": return "Gemini 3.7 Flash"
         case "gemini-3.6-flash": return "Gemini 3.6 Flash"
         case "gemini-pro-default": return "Gemini Pro"
+        case "gemini-pro-orchestrator-neon": return "Orchestrator (Neon)"
+        case "gemini-pro-orchestrator": return "Orchestrator (Carbon)"
+        case "gemini-pro-orchestrator-argon": return "Orchestrator (Argon)"
         case "claude-opus-5-5": return "Claude Opus 5.5"
         case "claude-sonnet-5-5": return "Claude Sonnet 5.5"
         case "claude-haiku-5-5": return "Claude Haiku 5.5"
+        case "claude-opus-5": return "Claude Opus 5"
+        case "claude-sonnet-5": return "Claude Sonnet 5"
+        case "claude-haiku-5": return "Claude Haiku 5"
         case "claude-opus-4-8": return "Claude Opus 4.8"
         case "claude-opus-4-7": return "Claude Opus 4.7"
         case "claude-opus-4-6": return "Claude Opus 4.6"
