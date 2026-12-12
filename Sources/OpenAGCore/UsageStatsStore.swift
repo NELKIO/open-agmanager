@@ -162,7 +162,7 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
         guard !s.isEmpty else { return ("unknown", nil) }
 
         var detectedEffort: String? = nil
-        let validEfforts = Set(["low", "medium", "high", "xhigh", "max"])
+        let validEfforts = Set(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
 
         if s.hasSuffix(")"), let openIdx = s.lastIndex(of: "(") {
             let inside = s[s.index(after: openIdx)..<s.index(before: s.endIndex)]
@@ -1230,15 +1230,34 @@ public enum UsageAnalytics {
         case "claude-opus-4-7": return "Claude Opus 4.7"
         case "claude-opus-4-6": return "Claude Opus 4.6"
         case "claude-sonnet-4-6": return "Claude Sonnet 4.6"
+        case "gpt-6.3-astra": return "GPT 6.3 Astra"
         case "gpt-6.2-sol": return "GPT 6.2 Sol"
         case "gpt-6.2-astra": return "GPT 6.2 Astra"
+        case "gpt-6.1-terra": return "GPT 6.1 Terra"
         case "gpt-6.1-sol": return "GPT 6.1 Sol"
+        case "gpt-6-astra": return "GPT 6 Astra"
+        case "gpt-6-sol": return "GPT 6 Sol"
         case "gpt-6-luna": return "GPT 6 Luna"
+        case "gpt-5.6-luna": return "GPT 5.6 Luna"
         case "gpt-5.4": return "GPT 5.4"
         case "gpt-5.3-codex": return "GPT 5.3 Codex"
         case "deepseek-v4-pro": return "DeepSeek V4 Pro"
         case "deepseek-flash": return "DeepSeek V4.1 Flash"
-        default: return baseModel
+        default:
+            if baseModel.lowercased().hasPrefix("gpt-") {
+                let parts = baseModel.split(separator: "-")
+                if parts.count >= 2 {
+                    let formatted = parts.dropFirst().map { token in
+                        let lower = String(token).lowercased()
+                        if lower.first?.isNumber == true {
+                            return String(token)
+                        }
+                        return lower.capitalized
+                    }
+                    return "GPT " + formatted.joined(separator: " ")
+                }
+            }
+            return baseModel
         }
     }
 

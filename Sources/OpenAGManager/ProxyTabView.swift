@@ -33,14 +33,14 @@ struct ProxyTabView: View {
         ("gemini-3-flash", "Gemini 3 Flash")
     ]
 
-    private let codexModels: [(id: String, label: String)] = [
-        ("gpt-6.2-sol", "GPT 6.2 Sol"),
-        ("gpt-6.2-astra", "GPT 6.2 Astra"),
-        ("gpt-6.1-sol", "GPT 6.1 Sol"),
-        ("gpt-6-luna", "GPT 6 Luna"),
-        ("gpt-5.4", "GPT 5.4"),
-        ("gpt-5.3-codex", "GPT 5.3 Codex")
-    ]
+    private var codexPickerModels: [CatalogModel] {
+        var list = engine.codexPickerModels
+        let current = engine.config.defaultCodexModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !current.isEmpty, !list.contains(where: { $0.id.lowercased() == current.lowercased() }) {
+            list.append(CatalogModel(id: current, name: current, providerLabel: "Codex"))
+        }
+        return list
+    }
 
     var body: some View {
         VStack(spacing: 0) {
@@ -386,13 +386,13 @@ struct ProxyTabView: View {
                     get: { engine.config.defaultCodexModel },
                     set: { engine.updateDefaultCodexModel($0) }
                 )) {
-                    ForEach(codexModels, id: \.id) { item in
-                        Text(item.label).tag(item.id)
+                    ForEach(codexPickerModels, id: \.id) { item in
+                        Text(item.name).tag(item.id)
                     }
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 128)
+                .frame(width: 136)
                 .disabled(!engine.config.codexEnabled)
 
                 Button {
@@ -402,7 +402,7 @@ struct ProxyTabView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .help("Reload Codex OAuth token from ~/.codex/auth.json")
+                .help("Reload Codex OAuth token & refresh available Codex models")
 
                 if engine.config.codexEnabled && engine.config.defaultTargetId != ProxyConfig.codexTargetId {
                     Button("Set Default") {

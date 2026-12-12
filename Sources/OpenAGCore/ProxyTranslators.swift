@@ -64,7 +64,9 @@ public enum ProxyTranslators {
         case "medium", "med": return "medium"
         case "high": return "high"
         case "xhigh", "extra_high", "extra-high": return "xhigh"
-        case "max", "ultra": return "max"
+        case "max": return "max"
+        case "ultra": return "ultra"
+        case "persistent": return "persistent"
         default: return nil
         }
     }
@@ -160,7 +162,7 @@ public enum ProxyTranslators {
         case "none", "low": targetSuffix = "low"
         case "medium": targetSuffix = "medium"
         case "high": targetSuffix = "high"
-        case "xhigh", "max": targetSuffix = supportsXHigh ? "xhigh" : "high"
+        case "xhigh", "max", "ultra", "persistent": targetSuffix = supportsXHigh ? "xhigh" : "high"
         default: targetSuffix = "high"
         }
         return "\(family)-\(targetSuffix)"
@@ -671,8 +673,12 @@ public enum ProxyTranslators {
 
     // MARK: - /v1/models Response
 
-    public static func buildModelsListResponse(accounts: [ManagedAccount], config: ProxyConfig) -> Data {
-        let catalog = config.catalogModels(accounts: accounts)
+    public static func buildModelsListResponse(
+        accounts: [ManagedAccount],
+        config: ProxyConfig,
+        codexModels: [CatalogModel] = []
+    ) -> Data {
+        let catalog = config.catalogModels(accounts: accounts, codexModels: codexModels)
         let now = Int(Date().timeIntervalSince1970)
         let items: [[String: Any]] = catalog.map { item in
             [

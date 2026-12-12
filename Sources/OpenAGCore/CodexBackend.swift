@@ -50,10 +50,12 @@ public final class CodexAuthStore: @unchecked Sendable {
     public static let clientID = "app_EMoamEEZ73f0CkXaXp7hrann"
     public static let tokenEndpoint = URL(string: "https://auth.openai.com/oauth/token")!
     public static let responsesEndpoint = URL(string: "https://chatgpt.com/backend-api/codex/responses")!
+    public static let modelsEndpoint = URL(string: "https://chatgpt.com/backend-api/codex/models?client_version=0.177.3")!
 
     private let lock = NSLock()
     private var inFlightRefreshTask: Task<CodexAuthData, Error>?
     public let fileURL: URL
+    public let modelsFileURL: URL
     private let homeDirectory: URL
 
     private static let session: URLSession = {
@@ -67,11 +69,21 @@ public final class CodexAuthStore: @unchecked Sendable {
         SystemOps.appSupportDirectory.appendingPathComponent("codex_auth.json")
     }
 
+    public static var defaultModelsFileURL: URL {
+        SystemOps.appSupportDirectory.appendingPathComponent("codex_models.json")
+    }
+
     public init(
         fileURL: URL = CodexAuthStore.defaultFileURL,
+        modelsFileURL: URL? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) {
         self.fileURL = fileURL
+        if let modelsFileURL {
+            self.modelsFileURL = modelsFileURL
+        } else {
+            self.modelsFileURL = fileURL.deletingLastPathComponent().appendingPathComponent("codex_models.json")
+        }
         self.homeDirectory = homeDirectory
     }
 
@@ -305,6 +317,132 @@ public final class CodexAuthStore: @unchecked Sendable {
         let data = try enc.encode(auth)
         try SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
     }
+
+    // MARK: - Live & Cached Codex Model Catalog
+
+    /// Reads the newest Codex model list from our saved `codex_models.json` or Codex CLI's `~/.codex/models_cache.json`.
+    public func loadCachedModels() -> [CatalogModel] {
+        let ownURL = modelsFileURL
+        let codexCacheURL = homeDirectory.appendingPathComponent(".codex/models_cache.json")
+        let candidates = [ownURL, codexCacheURL].sorted { a, b in
+            let ma = ((try? FileManager.default.attributesOfItem(atPath: a.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            let mb = ((try? FileManager.default.attributesOfItem(atPath: b.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
+            return ma > mb
+        }
+        for url in candidates {
+            if let data = try? Data(contentsOf: url) {
+                let parsed = Self.parseCodexModelsJSON(data)
+                if !parsed.isEmpty { return parsed }
+            }
+        }
+        return []
+    }
+
+    /// Queries `chatgpt.com/backend-api/codex/models` using the active Codex OAuth token and persists the response.
+    public func fetchAvailableModels() async throws -> [CatalogModel] {
+        var auth = try await ensureFreshAuth()
+        for attempt in 0..<2 {
+            var req = URLRequest(url: Self.modelsEndpoint)
+            req.httpMethod = "GET"
+            req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("codex_cli_rs/0.177.3 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
+            req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+            if let acct = auth.accountId, !acct.isEmpty {
+                req.setValue(acct, forHTTPHeaderField: "chatgpt-account-id")
+            }
+
+            let (data, resp) = try await Self.session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
+                auth = try await ensureFreshAuth(forceRefresh: true)
+                continue
+            }
+            guard (200..<300).contains(status) else {
+                let msg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+                throw CodexError.httpError(status: status, message: String(msg.prefix(200)))
+            }
+            let parsed = Self.parseCodexModelsJSON(data)
+            if !parsed.isEmpty {
+                try? SystemOps.atomicReplace(path: modelsFileURL.path, data: data, mode: 0o600)
+            }
+            return parsed
+        }
+        return []
+    }
+
+    public static func normalizeCodexDisplayName(_ rawName: String?, slug: String) -> String {
+        let base = (rawName?.trimmingCharacters(in: .whitespacesAndNewlines)).flatMap { $0.isEmpty ? nil : $0 } ?? slug
+        // Convert "GPT-6.3-Astra" / "GPT-5.3-Codex" -> "GPT 6.3 Astra" / "GPT 5.3 Codex" for clean selector parity
+        let spaced = base.replacingOccurrences(of: "-", with: " ")
+        let words = spaced.split(whereSeparator: \.isWhitespace).map { token -> String in
+            let s = String(token)
+            let lower = s.lowercased()
+            if lower == "gpt" { return "GPT" }
+            if lower.first?.isLetter == true && lower == s {
+                return lower.prefix(1).uppercased() + lower.dropFirst()
+            }
+            return s
+        }
+        let joined = words.joined(separator: " ")
+        return joined.isEmpty ? base : joined
+    }
+
+    public static func parseCodexModelsJSON(_ data: Data) -> [CatalogModel] {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let rawModels = root["models"] as? [[String: Any]] else {
+            return []
+        }
+
+        struct Entry {
+            let priority: Int
+            let index: Int
+            let model: CatalogModel
+        }
+
+        var entries: [Entry] = []
+        var seen = Set<String>()
+
+        for (idx, item) in rawModels.enumerated() {
+            guard let slug = (item["slug"] as? String ?? item["id"] as? String)?
+                .trimmingCharacters(in: .whitespacesAndNewlines),
+                !slug.isEmpty else { continue }
+            let key = slug.lowercased()
+            guard !seen.contains(key) else { continue }
+
+            if let supportedInAPI = item["supported_in_api"] as? Bool, !supportedInAPI {
+                continue
+            }
+            let visibility = (item["visibility"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() ?? "list"
+            guard visibility == "list" else { continue }
+
+            seen.insert(key)
+            let rawName = (item["display_name"] as? String) ?? (item["name"] as? String)
+            let name = normalizeCodexDisplayName(rawName, slug: slug)
+            let priority = (item["priority"] as? NSNumber)?.intValue ?? (1000 + idx)
+            let levels = item["supported_reasoning_levels"] as? [[String: Any]]
+            let hasReasoning = levels.map { !$0.isEmpty } ?? true
+
+            entries.append(Entry(
+                priority: priority,
+                index: idx,
+                model: CatalogModel(
+                    id: slug,
+                    name: name,
+                    providerLabel: "Codex",
+                    reasoning: hasReasoning,
+                    behavesAs: "claude-opus-4-8"
+                )
+            ))
+        }
+
+        return entries
+            .sorted { a, b in
+                if a.priority != b.priority { return a.priority < b.priority }
+                return a.index < b.index
+            }
+            .map(\.model)
+    }
 }
 
 // MARK: - Codex Responses API Translators
@@ -331,13 +469,15 @@ public enum CodexTranslators {
             return nil
         }
         let lower = model.lowercased()
-        let supportsMax = lower.hasPrefix("gpt-6") || lower.hasPrefix("gpt-5.6") || lower.contains("codex-auto-review")
+        // ChatGPT Responses wire API currently caps reasoning.effort at "max" even when
+        // /backend-api/codex/models advertises "ultra"/"persistent" levels.
+        let supportsMax = lower.hasPrefix("gpt-6") || lower.hasPrefix("gpt-5.6") || lower.contains("codex-auto-review") || lower.hasPrefix("gpt-reserve")
         switch norm {
         case "none", "low": return "low"
         case "medium": return "medium"
         case "high": return "high"
         case "xhigh": return "xhigh"
-        case "max": return supportsMax ? "max" : "xhigh"
+        case "max", "ultra", "persistent": return supportsMax ? "max" : "xhigh"
         default: return nil
         }
     }

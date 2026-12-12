@@ -297,7 +297,30 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         return defaultAntigravityModel
     }
 
-    public func catalogModels(accounts: [ManagedAccount] = []) -> [CatalogModel] {
+    public static let builtInCodexModels: [CatalogModel] = [
+        CatalogModel(id: "gpt-6.3-astra", name: "GPT 6.3 Astra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
+        CatalogModel(id: "gpt-6.2-sol", name: "GPT 6.2 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
+        CatalogModel(id: "gpt-6.2-astra", name: "GPT 6.2 Astra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
+        CatalogModel(id: "gpt-6.1-sol", name: "GPT 6.1 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
+        CatalogModel(id: "gpt-6-luna", name: "GPT 6 Luna", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
+        CatalogModel(id: "gpt-5.4", name: "GPT 5.4", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"),
+        CatalogModel(id: "gpt-5.3-codex", name: "GPT 5.3 Codex", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8")
+    ]
+
+    /// Merges live/cached Codex models (in priority order) with the built-in fallback list without duplicates.
+    public static func mergedCodexModels(discovered: [CatalogModel]) -> [CatalogModel] {
+        guard !discovered.isEmpty else { return builtInCodexModels }
+        var out: [CatalogModel] = []
+        var seen = Set<String>()
+        for item in discovered + builtInCodexModels {
+            let key = item.id.lowercased()
+            guard !key.isEmpty, seen.insert(key).inserted else { continue }
+            out.append(item)
+        }
+        return out
+    }
+
+    public func catalogModels(accounts: [ManagedAccount] = [], codexModels: [CatalogModel] = []) -> [CatalogModel] {
         var list: [CatalogModel] = []
         var seenIds = Set<String>()
         var seenAntigravityFamilies = Set<String>()
@@ -342,13 +365,10 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         }
 
         if codexEnabled {
-            // All Codex models support low/medium/high/xhigh(/max) via Responses API `reasoning.effort`
-            add(CatalogModel(id: "gpt-6.2-sol", name: "GPT 6.2 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
-            add(CatalogModel(id: "gpt-6.2-astra", name: "GPT 6.2 Astra", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
-            add(CatalogModel(id: "gpt-6.1-sol", name: "GPT 6.1 Sol", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
-            add(CatalogModel(id: "gpt-6-luna", name: "GPT 6 Luna", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
-            add(CatalogModel(id: "gpt-5.4", name: "GPT 5.4", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
-            add(CatalogModel(id: "gpt-5.3-codex", name: "GPT 5.3 Codex", providerLabel: "Codex", reasoning: true, behavesAs: "claude-opus-4-8"))
+            // All Codex models support low/medium/high/xhigh/max(/ultra/persistent) via Responses API `reasoning.effort`
+            for item in Self.mergedCodexModels(discovered: codexModels) {
+                add(item)
+            }
         }
 
         for prov in providers where prov.enabled {
@@ -413,7 +433,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         return list
     }
 
-    public func resolveRoute(for requestedModel: String) -> (targetId: String, mappedModel: String) {
+    public func resolveRoute(for requestedModel: String, codexModels: [CatalogModel] = []) -> (targetId: String, mappedModel: String) {
         let trimmed = requestedModel.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = trimmed.lowercased()
 
@@ -442,7 +462,11 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         }
 
         // 4. Built-in families (only when enabled)
-        if codexEnabled && (lower.hasPrefix("gpt-5") || lower.hasPrefix("gpt-6") || lower.hasPrefix("codex")) {
+        if codexEnabled && (
+            lower.hasPrefix("gpt-5") || lower.hasPrefix("gpt-6") || lower.hasPrefix("gpt-7")
+                || lower.hasPrefix("gpt-reserve") || lower.hasPrefix("codex")
+                || (!lower.isEmpty && codexModels.contains(where: { $0.id.lowercased() == lower }))
+        ) {
             return (Self.codexTargetId, trimmed)
         }
         if antigravityEnabled {

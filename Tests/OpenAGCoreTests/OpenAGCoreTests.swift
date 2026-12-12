@@ -2051,6 +2051,119 @@ struct OpenAGCoreTests {
         }
         return out
     }
+
+    @Test("GPT-6.3-Astra and dynamic Codex catalog discovery, routing, effort levels, stats naming, and /v1/models")
+    func codex63AstraAndDynamicDiscovery() async throws {
+        // 1. Parse ChatGPT backend / models_cache.json payload with priority ordering & visibility filtering
+        let payloadJSON = """
+        {
+          "models": [
+            {"slug": "gpt-6.2-sol", "display_name": "GPT-6.2-Sol", "visibility": "list", "priority": 2, "supported_in_api": true},
+            {"slug": "codex-hidden-eval", "display_name": "Codex Hidden", "visibility": "hide", "priority": 0, "supported_in_api": true},
+            {"slug": "gpt-6.3-astra", "display_name": "GPT-6.3-Astra", "visibility": "list", "priority": 1, "supported_in_api": true},
+            {"slug": "gpt-reserve", "display_name": "GPT-Reserve", "visibility": "list", "priority": 4, "supported_in_api": false},
+            {"slug": "gpt-6.4-nova", "display_name": "gpt-6.4-nova", "visibility": "list", "priority": 3, "supported_in_api": true}
+          ]
+        }
+        """
+        let parsed = CodexAuthStore.parseCodexModelsJSON(Data(payloadJSON.utf8))
+        #expect(parsed.map(\.id) == ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.4-nova"])
+        #expect(parsed.map(\.name) == ["GPT 6.3 Astra", "GPT 6.2 Sol", "GPT 6.4 Nova"])
+
+        // 2. loadCachedModels picks newer between codex_models.json and ~/.codex/models_cache.json
+        let tmpDir = FileManager.default.temporaryDirectory.appendingPathComponent("openag-codex-models-\(UUID().uuidString)")
+        try FileManager.default.createDirectory(at: tmpDir, withIntermediateDirectories: true)
+        defer { try? FileManager.default.removeItem(at: tmpDir) }
+
+        let dotCodex = tmpDir.appendingPathComponent(".codex")
+        try FileManager.default.createDirectory(at: dotCodex, withIntermediateDirectories: true)
+        let ownModelsURL = tmpDir.appendingPathComponent("codex_models.json")
+        let cliCacheURL = dotCodex.appendingPathComponent("models_cache.json")
+
+        let olderJSON = #"{"models":[{"slug":"gpt-6.2-sol","display_name":"GPT-6.2-Sol","visibility":"list","priority":2,"supported_in_api":true}]}"#
+        try Data(olderJSON.utf8).write(to: ownModelsURL)
+        try FileManager.default.setAttributes([.modificationDate: Date(timeIntervalSinceNow: -600)], ofItemAtPath: ownModelsURL.path)
+        try Data(payloadJSON.utf8).write(to: cliCacheURL)
+
+        let store = CodexAuthStore(
+            fileURL: tmpDir.appendingPathComponent("codex_auth.json"),
+            modelsFileURL: ownModelsURL,
+            homeDirectory: tmpDir
+        )
+        let cached = store.loadCachedModels()
+        #expect(cached.map(\.id) == ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.4-nova"])
+
+        // 3. Built-in & merged Codex catalog includes gpt-6.3-astra first and preserves extras
+        var cfg = ProxyConfig()
+        let baseCatalog = cfg.catalogModels(accounts: [])
+        let baseCodex = baseCatalog.filter { $0.providerLabel == "Codex" }
+        #expect(baseCodex.first?.id == "gpt-6.3-astra")
+        #expect(baseCodex.first?.name == "GPT 6.3 Astra")
+
+        let merged = ProxyConfig.mergedCodexModels(discovered: cached)
+        #expect(merged.first?.id == "gpt-6.3-astra")
+        #expect(merged.contains(where: { $0.id == "gpt-6.4-nova" }))
+        #expect(merged.contains(where: { $0.id == "gpt-5.4" }))
+
+        // 4. Routing recognizes gpt-6.3-astra, gpt-7.*, and discovered dynamic models
+        #expect(cfg.resolveRoute(for: "gpt-6.3-astra").targetId == ProxyConfig.codexTargetId)
+        #expect(cfg.resolveRoute(for: "gpt-7-mini").targetId == ProxyConfig.codexTargetId)
+        #expect(cfg.resolveRoute(for: "future-codex-model", codexModels: [CatalogModel(id: "future-codex-model", name: "Future Codex", providerLabel: "Codex")]).targetId == ProxyConfig.codexTargetId)
+
+        // 5. Reasoning efforts on gpt-6.3-astra (including ultra & persistent) and Antigravity clamping
+        #expect(CodexTranslators.resolveReasoningEffort("low", model: "gpt-6.3-astra") == "low")
+        #expect(CodexTranslators.resolveReasoningEffort("xhigh", model: "gpt-6.3-astra") == "xhigh")
+        #expect(CodexTranslators.resolveReasoningEffort("max", model: "gpt-6.3-astra") == "max")
+        #expect(CodexTranslators.resolveReasoningEffort("ultra", model: "gpt-6.3-astra") == "max")
+        #expect(CodexTranslators.resolveReasoningEffort("persistent", model: "gpt-6.3-astra") == "max")
+        #expect(CodexTranslators.resolveReasoningEffort("persistent", model: "gpt-6.2-sol") == "max")
+        #expect(CodexTranslators.resolveReasoningEffort("ultra", model: "gpt-5.4") == "xhigh")
+        #expect(ProxyTranslators.normalizeEffortLevel("ultra") == "ultra")
+        #expect(ProxyTranslators.normalizeEffortLevel("persistent") == "persistent")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-neon", effort: "persistent") == "gemini-4-neon-xhigh")
+        #expect(ProxyTranslators.resolveAntigravityModel("claude-sonnet-5-5", effort: "ultra") == "claude-sonnet-5-5-high")
+
+        // 6. Stats naming & effort parsing for GPT-6.3-Astra and ultra/persistent
+        #expect(UsageAnalytics.humanModelName(for: "gpt-6.3-astra") == "GPT 6.3 Astra")
+        #expect(UsageAnalytics.humanModelName(for: "gpt-6.4-nova") == "GPT 6.4 Nova")
+        let parsedPersistent = UsageEvent.parseModelAndEffort("gpt-6.3-astra (persistent)")
+        #expect(parsedPersistent.baseModel == "gpt-6.3-astra")
+        #expect(parsedPersistent.effort == "persistent")
+        let parsedUltra = UsageEvent.parseModelAndEffort("gpt-6.3-astra (ultra)")
+        #expect(parsedUltra.baseModel == "gpt-6.3-astra")
+        #expect(parsedUltra.effort == "ultra")
+
+        // 7. LocalProxyServer /v1/models reflects built-in gpt-6.3-astra and dynamic updateCodexModels
+        struct ModelsListPayload: Decodable {
+            struct Row: Decodable { let id: String }
+            let data: [Row]
+        }
+        struct SingleModelPayload: Decodable { let id: String }
+
+        cfg.codexEnabled = true
+        let srv = LocalProxyServer(config: cfg, accounts: [])
+        try srv.start(port: 0)
+        defer { srv.stop() }
+        let port = srv.activePort
+
+        let listReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/models")!)
+        let (listData1, listResp1) = try await URLSession.shared.data(for: listReq)
+        #expect((listResp1 as? HTTPURLResponse)?.statusCode == 200)
+        let decoded1 = try JSONDecoder().decode(ModelsListPayload.self, from: listData1)
+        #expect(decoded1.data.map(\.id).contains("gpt-6.3-astra"))
+
+        srv.updateCodexModels([CatalogModel(id: "gpt-6.4-nova", name: "GPT 6.4 Nova", providerLabel: "Codex")])
+        let (listData2, _) = try await URLSession.shared.data(for: listReq)
+        let decoded2 = try JSONDecoder().decode(ModelsListPayload.self, from: listData2)
+        #expect(decoded2.data.map(\.id).contains("gpt-6.3-astra"))
+        #expect(decoded2.data.map(\.id).contains("gpt-6.4-nova"))
+
+        let singleReq = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/models/gpt-6.3-astra")!)
+        let (singleData, singleResp) = try await URLSession.shared.data(for: singleReq)
+        #expect((singleResp as? HTTPURLResponse)?.statusCode == 200)
+        let singleDecoded = try JSONDecoder().decode(SingleModelPayload.self, from: singleData)
+        #expect(singleDecoded.id == "gpt-6.3-astra")
+    }
 }
 
 private final class LogRecorder: @unchecked Sendable {

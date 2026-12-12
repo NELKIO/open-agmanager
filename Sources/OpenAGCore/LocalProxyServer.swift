@@ -302,6 +302,7 @@ public final class LocalProxyServer: @unchecked Sendable {
     private var starting: Bool = false
     private var currentConfig: ProxyConfig
     private var currentAccounts: [ManagedAccount]
+    private var currentCodexModels: [CatalogModel]
     private var boundPort: UInt16 = 0
     private var activeConnections: [UUID: AsyncClientConnection] = [:]
     private var inFlightAccountRefreshes: [String: Task<OAuthTokenData, Error>] = [:]
@@ -331,10 +332,12 @@ public final class LocalProxyServer: @unchecked Sendable {
     public init(
         config: ProxyConfig = ProxyConfig(),
         accounts: [ManagedAccount] = [],
+        codexModels: [CatalogModel] = [],
         codexStore: CodexAuthStore = CodexAuthStore()
     ) {
         self.currentConfig = config
         self.currentAccounts = accounts
+        self.currentCodexModels = codexModels
         self.codexStore = codexStore
     }
 
@@ -362,10 +365,16 @@ public final class LocalProxyServer: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func snapshotState() -> (config: ProxyConfig, accounts: [ManagedAccount]) {
+    public func updateCodexModels(_ models: [CatalogModel]) {
+        lock.lock()
+        self.currentCodexModels = models
+        lock.unlock()
+    }
+
+    private func snapshotState() -> (config: ProxyConfig, accounts: [ManagedAccount], codexModels: [CatalogModel]) {
         lock.lock()
         defer { lock.unlock() }
-        return (currentConfig, currentAccounts)
+        return (currentConfig, currentAccounts, currentCodexModels)
     }
 
     // MARK: - Start / Stop
@@ -910,7 +919,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         let cleanPath = req.path.components(separatedBy: "?").first ?? req.path
-        let (config, accounts) = snapshotState()
+        let (config, accounts, codexModels) = snapshotState()
 
         if req.method == "OPTIONS" {
             await writeRawResponse(
@@ -953,7 +962,7 @@ public final class LocalProxyServer: @unchecked Sendable {
 
         // GET /v1/models and GET /v1/models/:id
         if req.method == "GET" && (cleanPath == "/v1/models" || cleanPath == "/models") {
-            let data = ProxyTranslators.buildModelsListResponse(accounts: accounts, config: config)
+            let data = ProxyTranslators.buildModelsListResponse(accounts: accounts, config: config, codexModels: codexModels)
             await writeJSONResponse(to: client, status: 200, body: data)
             await client.finishAndClose()
             return
@@ -967,7 +976,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
             let modelId = (rawModelId.removingPercentEncoding ?? rawModelId)
                 .trimmingCharacters(in: CharacterSet(charactersIn: "/"))
-            let catalog = config.catalogModels(accounts: accounts)
+            let catalog = config.catalogModels(accounts: accounts, codexModels: codexModels)
             if let found = catalog.first(where: { $0.id.lowercased() == modelId.lowercased() }) {
                 let obj: [String: Any] = [
                     "id": found.id,
@@ -1013,7 +1022,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         let requestedModel = (bodyObj["model"] as? String) ?? ""
         let requestedEffort = ProxyTranslators.extractRequestedEffort(from: bodyObj)
         let isStream = (bodyObj["stream"] as? Bool) == true
-        let route = config.resolveRoute(for: requestedModel)
+        let route = config.resolveRoute(for: requestedModel, codexModels: codexModels)
 
         if route.targetId == ProxyConfig.antigravityTargetId {
             guard config.antigravityEnabled else {
