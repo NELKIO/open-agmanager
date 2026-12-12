@@ -2164,6 +2164,56 @@ struct OpenAGCoreTests {
         let singleDecoded = try JSONDecoder().decode(SingleModelPayload.self, from: singleData)
         #expect(singleDecoded.id == "gpt-6.3-astra")
     }
+
+    @Test("Codex tool translation sets strict: false to prevent forced optional enum parameters and preserves tool errors")
+    func codexToolStrictFalseAndToolErrorPrefix() {
+        let anthBody: [String: Any] = [
+            "model": "gpt-6.3-astra",
+            "messages": [
+                ["role": "user", "content": [
+                    ["type": "tool_result", "tool_use_id": "call_1", "is_error": true, "content": "Cannot create agent worktree"],
+                    ["type": "tool_result", "tool_use_id": "call_2", "is_error": true, "content": "Error: already prefixed"]
+                ]]
+            ],
+            "tools": [
+                [
+                    "name": "Agent",
+                    "description": "Launch subagent",
+                    "input_schema": [
+                        "type": "object",
+                        "properties": [
+                            "description": ["type": "string"],
+                            "prompt": ["type": "string"],
+                            "isolation": ["type": "string", "enum": ["worktree"]]
+                        ],
+                        "required": ["description", "prompt"]
+                    ]
+                ]
+            ]
+        ]
+        let codexReq = CodexTranslators.anthropicToCodexResponses(anthBody, resolvedModel: "gpt-6.3-astra")
+        let codexTools = (codexReq["tools"] as? [[String: Any]]) ?? []
+        #expect(codexTools.count == 1)
+        #expect((codexTools[0]["strict"] as? Bool) == false)
+
+        let inputs = (codexReq["input"] as? [[String: Any]]) ?? []
+        #expect((inputs.first(where: { ($0["call_id"] as? String) == "call_1" })?["output"] as? String) == "Error: Cannot create agent worktree")
+        #expect((inputs.first(where: { ($0["call_id"] as? String) == "call_2" })?["output"] as? String) == "Error: already prefixed")
+
+        let oaiBody: [String: Any] = [
+            "model": "gpt-6.3-astra",
+            "messages": [["role": "user", "content": "hi"]],
+            "tools": [
+                ["type": "function", "function": ["name": "Agent", "parameters": ["type": "object", "properties": [String: Any]()]]],
+                ["type": "function", "function": ["name": "StrictFn", "strict": true, "parameters": ["type": "object", "properties": [String: Any]()]]]
+            ]
+        ]
+        let codexFromOAI = CodexTranslators.openAIToCodexResponses(oaiBody, resolvedModel: "gpt-6.3-astra")
+        let oaiTools = (codexFromOAI["tools"] as? [[String: Any]]) ?? []
+        #expect(oaiTools.count == 2)
+        #expect((oaiTools[0]["strict"] as? Bool) == false)
+        #expect((oaiTools[1]["strict"] as? Bool) == true)
+    }
 }
 
 private final class LogRecorder: @unchecked Sendable {

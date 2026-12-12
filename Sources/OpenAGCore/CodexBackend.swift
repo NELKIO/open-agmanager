@@ -573,10 +573,14 @@ public enum CodexTranslators {
                     } else {
                         txt = ""
                     }
+                    let isErr = (b["is_error"] as? Bool) == true
+                    let finalOutput = (isErr && !txt.trimmingCharacters(in: .whitespacesAndNewlines).lowercased().hasPrefix("error"))
+                        ? "Error: \(txt)"
+                        : txt
                     inputItems.append([
                         "type": "function_call_output",
                         "call_id": tid,
-                        "output": txt
+                        "output": finalOutput
                     ])
                 default:
                     break
@@ -618,7 +622,8 @@ public enum CodexTranslators {
                 var out: [String: Any] = [
                     "type": "function",
                     "name": name,
-                    "parameters": params
+                    "parameters": params,
+                    "strict": false
                 ]
                 if let desc = t["description"] as? String { out["description"] = desc }
                 return out
@@ -719,7 +724,8 @@ public enum CodexTranslators {
                 var out: [String: Any] = [
                     "type": "function",
                     "name": name,
-                    "parameters": fn["parameters"] ?? ["type": "object", "properties": [String: Any]()]
+                    "parameters": fn["parameters"] ?? ["type": "object", "properties": [String: Any]()],
+                    "strict": (fn["strict"] as? Bool) ?? false
                 ]
                 if let desc = fn["description"] as? String { out["description"] = desc }
                 return out
