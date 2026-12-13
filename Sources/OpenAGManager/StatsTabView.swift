@@ -41,9 +41,7 @@ private struct CurveModelPoint: Identifiable {
 private struct CurveModelSeries: Identifiable {
     let id: String
     let modelName: String
-    let solidPoints: [CurveModelPoint]
-    let liveSegment: [CurveModelPoint]
-    let livePoint: CurveModelPoint?
+    let points: [CurveModelPoint]
 }
 
 private struct CurvePeakBadge: Identifiable {
@@ -899,19 +897,14 @@ struct StatsTabView: View {
         let modelOrder = focused.map { [$0] } ?? snapshot.topTimeSeriesModels
         guard !modelOrder.isEmpty else { return ([], [], 100) }
 
-        let hasLiveTail = (buckets.count >= 2 && (buckets.last?.isPartial == true))
-        let solidCount = hasLiveTail ? (buckets.count - 1) : buckets.count
-
         var allSeries: [CurveModelSeries] = []
         var maxVal: Double = 0
 
         for name in modelOrder {
-            var solidPts: [CurveModelPoint] = []
             var allPts: [CurveModelPoint] = []
-            solidPts.reserveCapacity(solidCount)
             allPts.reserveCapacity(buckets.count)
 
-            for (idx, b) in buckets.enumerated() {
+            for b in buckets {
                 let tok = b.modelSlices.first(where: { $0.modelName == name })?.tokens ?? 0
                 let val = Double(tok)
                 maxVal = max(maxVal, val)
@@ -925,22 +918,12 @@ struct StatsTabView: View {
                     isPartial: b.isPartial
                 )
                 allPts.append(pt)
-                if idx < solidCount {
-                    solidPts.append(pt)
-                }
             }
-
-            let liveSeg: [CurveModelPoint] = hasLiveTail
-                ? [allPts[solidCount - 1], allPts[solidCount]]
-                : []
-            let livePt: CurveModelPoint? = hasLiveTail ? allPts[solidCount] : nil
 
             allSeries.append(CurveModelSeries(
                 id: name,
                 modelName: name,
-                solidPoints: solidPts,
-                liveSegment: liveSeg,
-                livePoint: livePt
+                points: allPts
             ))
         }
 
@@ -951,7 +934,7 @@ struct StatsTabView: View {
         var claimedBucketIds = Set<Int64>()
         let candidateSeries = focused != nil ? allSeries : allSeries.filter { $0.modelName != "Other" }
         let rankedPeaks: [(series: CurveModelSeries, best: CurveModelPoint)] = candidateSeries.compactMap { s in
-            guard let best = s.solidPoints.max(by: { $0.tokens < $1.tokens }), best.tokens > 0 else { return nil }
+            guard let best = s.points.max(by: { $0.tokens < $1.tokens }), best.tokens > 0 else { return nil }
             return (s, best)
         }.sorted { $0.best.tokens > $1.best.tokens }
 
@@ -1037,12 +1020,11 @@ struct StatsTabView: View {
             } else {
                 baseLbl = UsageAnalytics.formatCompactNumber(totalTok)
             }
-            let lbl = b.isPartial ? "\(baseLbl) · live" : baseLbl
             totals.append(TerraceColumnTotal(
                 id: b.id,
                 xMid: xMid,
                 yTop: running,
-                label: lbl,
+                label: baseLbl,
                 isPartial: b.isPartial
             ))
         }
@@ -1073,8 +1055,8 @@ struct StatsTabView: View {
         } else {
             step = max(3600, first.bucketEnd.timeIntervalSince(first.bucketStart))
         }
-        let padLeft = step * 0.24
-        let padRight = step * 0.34
+        let padLeft = step * 0.28
+        let padRight = step * 0.46
         return first.bucketStart.addingTimeInterval(-padLeft)...last.bucketStart.addingTimeInterval(padRight)
     }
 
@@ -1099,35 +1081,19 @@ struct StatsTabView: View {
         let terraceXDomain: ClosedRange<Date>? = (isTerracesMode && !buckets.isEmpty)
             ? (buckets.first!.bucketStart...buckets.last!.bucketEnd)
             : nil
-        let cardBg = Color(nsColor: .controlBackgroundColor)
-        let partialBucket = buckets.last?.isPartial == true ? buckets.last : nil
 
         let baseChart = Chart {
             switch metric {
             case .tokens:
                 if isCurvesMode {
-                    // Subtle live-zone wash on partial rightmost bucket
-                    if let live = partialBucket, buckets.count >= 2 {
-                        let prev = buckets[buckets.count - 2]
-                        let zoneStart = prev.bucketStart.addingTimeInterval(live.bucketStart.timeIntervalSince(prev.bucketStart) * 0.5)
-                        let zoneEnd = curveXDomain?.upperBound ?? live.bucketEnd
-                        RectangleMark(
-                            xStart: .value("LiveStart", zoneStart),
-                            xEnd: .value("LiveEnd", zoneEnd),
-                            yStart: .value("Zero", 0.0),
-                            yEnd: .value("Top", curveData.yCeiling)
-                        )
-                        .foregroundStyle(Color.primary.opacity(0.025))
-                    }
-
-                    // Independent smooth glowing curves for each model
+                    // Independent smooth glowing curves for each model (seamless through live Today/Now bucket)
                     ForEach(curveData.series) { series in
                         let pal = palette[series.modelName] ?? ModelPaletteColor(top: .indigo, bottom: .indigo.opacity(0.7))
                         let isOther = (series.modelName == "Other" && !isSingleFocused)
                         let fillOpacity: Double = isSingleFocused ? 0.34 : (isOther ? 0.04 : 0.17)
                         let lineWidth: CGFloat = isSingleFocused ? 2.4 : (isOther ? 1.2 : 2.1)
 
-                        ForEach(series.solidPoints) { pt in
+                        ForEach(series.points) { pt in
                             AreaMark(
                                 x: .value("Time", pt.bucketStart),
                                 yStart: .value("Zero", 0.0),
@@ -1153,44 +1119,23 @@ struct StatsTabView: View {
                             .lineStyle(StrokeStyle(lineWidth: lineWidth, lineCap: .round, lineJoin: .round))
 
                             if buckets.count <= 14 && pt.tokens > 0 && !isOther {
+                                if pt.isPartial {
+                                    // Subtle glowing live halo around active endpoint while keeping the curve solid & uniform
+                                    PointMark(
+                                        x: .value("Time", pt.bucketStart),
+                                        y: .value("Tokens", pt.value)
+                                    )
+                                    .foregroundStyle(pal.top.opacity(0.24))
+                                    .symbolSize(hoveredBucketId == pt.bucketId ? 128 : 92)
+                                }
+
                                 PointMark(
                                     x: .value("Time", pt.bucketStart),
                                     y: .value("Tokens", pt.value)
                                 )
                                 .foregroundStyle(pal.top)
-                                .symbolSize(hoveredBucketId == pt.bucketId ? 44 : 22)
+                                .symbolSize(hoveredBucketId == pt.bucketId ? 46 : (pt.isPartial ? 30 : 22))
                             }
-                        }
-
-                        // Dashed live segment into the partial current day/hour
-                        if !series.liveSegment.isEmpty && !isOther {
-                            ForEach(series.liveSegment) { pt in
-                                LineMark(
-                                    x: .value("Time", pt.bucketStart),
-                                    y: .value("Tokens", pt.value),
-                                    series: .value("Live", "live-\(series.modelName)")
-                                )
-                                .interpolationMethod(.linear)
-                                .foregroundStyle(pal.top.opacity(0.85))
-                                .lineStyle(StrokeStyle(lineWidth: 1.8, lineCap: .round, dash: [4, 4]))
-                            }
-                        }
-
-                        // Hollow ring dot at live partial point
-                        if let lp = series.livePoint, !isOther {
-                            PointMark(
-                                x: .value("Time", lp.bucketStart),
-                                y: .value("Tokens", lp.value)
-                            )
-                            .foregroundStyle(pal.top)
-                            .symbolSize(44)
-
-                            PointMark(
-                                x: .value("Time", lp.bucketStart),
-                                y: .value("Tokens", lp.value)
-                            )
-                            .foregroundStyle(cardBg)
-                            .symbolSize(14)
                         }
                     }
 
@@ -1213,30 +1158,12 @@ struct StatsTabView: View {
                                     .fixedSize()
                             }
                         }
-
-                        // Compact "so far" note above live partial point
-                        if let live = partialBucket, live.totalTokens > 0 {
-                            let topLiveY = curveData.series.compactMap { $0.livePoint?.value }.max() ?? 0
-                            PointMark(
-                                x: .value("Time", live.bucketStart),
-                                y: .value("LiveTop", topLiveY)
-                            )
-                            .opacity(0)
-                            .annotation(position: .top, spacing: 6) {
-                                Text("\(UsageAnalytics.formatCompactNumber(live.totalTokens)) so far")
-                                    .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                                    .foregroundStyle(.secondary)
-                                    .fixedSize()
-                            }
-                        }
                     }
 
                     // Hover dots on hovered timestamp across all active models
                     if let hovered = hoveredBucket {
                         ForEach(curveData.series) { series in
-                            let pt = series.solidPoints.first(where: { $0.bucketId == hovered.id })
-                                ?? (series.livePoint?.bucketId == hovered.id ? series.livePoint : nil)
-                            if let pt, pt.tokens > 0 {
+                            if let pt = series.points.first(where: { $0.bucketId == hovered.id }), pt.tokens > 0 {
                                 let pal = palette[series.modelName] ?? ModelPaletteColor(top: .indigo, bottom: .indigo)
                                 PointMark(
                                     x: .value("Time", pt.bucketStart),
@@ -1249,13 +1176,13 @@ struct StatsTabView: View {
                     }
 
                 } else if isTerracesMode {
-                    // Stepped stacked horizontal plateaus per bucket
+                    // Stepped stacked horizontal plateaus per bucket (uniform vibrant fill across all days including Today)
                     ForEach(terraceData.rects) { r in
                         let pal = palette[r.modelName] ?? ModelPaletteColor(top: .indigo, bottom: .indigo.opacity(0.7))
                         let isHoveredCol = (hoveredBucketId == r.bucketId)
                         let isDimmed = (hoveredBucketId != nil && !isHoveredCol)
-                        let topAlpha: Double = r.isPartial ? (isDimmed ? 0.22 : 0.44) : (isDimmed ? 0.34 : 0.86)
-                        let botAlpha: Double = r.isPartial ? (isDimmed ? 0.15 : 0.28) : (isDimmed ? 0.24 : 0.66)
+                        let topAlpha: Double = isDimmed ? 0.34 : 0.86
+                        let botAlpha: Double = isDimmed ? 0.24 : 0.66
 
                         RectangleMark(
                             xStart: .value("Start", r.xStart),
@@ -1271,7 +1198,7 @@ struct StatsTabView: View {
                             )
                         )
 
-                        // Crisp horizontal top ridge on every terrace cap (dashed for live/partial bucket)
+                        // Crisp horizontal top ridge on every terrace cap
                         if r.isTopOfStack {
                             RuleMark(
                                 xStart: .value("CapStart", r.xStart),
@@ -1279,15 +1206,11 @@ struct StatsTabView: View {
                                 y: .value("Cap", r.yEnd)
                             )
                             .foregroundStyle(pal.top.opacity(isDimmed ? 0.4 : 0.96))
-                            .lineStyle(
-                                r.isPartial
-                                    ? StrokeStyle(lineWidth: 1.8, dash: [4, 3])
-                                    : StrokeStyle(lineWidth: 2.0)
-                            )
+                            .lineStyle(StrokeStyle(lineWidth: 2.0))
                         }
 
                         // Subtle in-terrace callout for dominant blocks on 7D absolute view
-                        if buckets.count <= 7 && !normalizeModelShare && !r.isPartial && hoveredBucketId == nil,
+                        if buckets.count <= 7 && !normalizeModelShare && hoveredBucketId == nil,
                            (r.yEnd - r.yStart) >= terraceData.yCeiling * 0.24 {
                             PointMark(
                                 x: .value("Mid", r.xMid),
@@ -1297,7 +1220,7 @@ struct StatsTabView: View {
                             .annotation(position: .overlay) {
                                 Text("\(shortModelCalloutName(r.modelName)) \(UsageAnalytics.formatCompactNumber(r.tokens))")
                                     .font(.system(size: 8.5, weight: .semibold, design: .monospaced))
-                                    .foregroundStyle(Color.white.opacity(0.88))
+                                    .foregroundStyle(Color.white.opacity(0.9))
                                     .lineLimit(1)
                                     .fixedSize()
                             }
@@ -1314,11 +1237,19 @@ struct StatsTabView: View {
                             )
                             .opacity(0)
                             .annotation(position: .top, spacing: 4) {
-                                Text(tot.label)
-                                    .font(.system(size: isHovered ? 10 : 9.2, weight: isHovered ? .bold : .semibold, design: .monospaced))
-                                    .foregroundStyle(tot.isPartial ? Color.indigo : (isHovered ? Color.primary : Color.secondary.opacity(0.9)))
-                                    .lineLimit(1)
-                                    .fixedSize()
+                                HStack(spacing: 4) {
+                                    if tot.isPartial {
+                                        Circle()
+                                            .fill(Color.green)
+                                            .frame(width: 5, height: 5)
+                                            .shadow(color: Color.green.opacity(0.65), radius: 2.5)
+                                    }
+                                    Text(tot.label)
+                                        .font(.system(size: isHovered ? 10 : 9.2, weight: (isHovered || tot.isPartial) ? .bold : .semibold, design: .monospaced))
+                                        .foregroundStyle((isHovered || tot.isPartial) ? Color.primary : Color.secondary.opacity(0.9))
+                                }
+                                .lineLimit(1)
+                                .fixedSize()
                             }
                         }
                     }
@@ -1498,12 +1429,17 @@ struct StatsTabView: View {
                                     .font(.system(size: 10, weight: (isHovered || matched.isPartial) ? .semibold : .regular, design: .monospaced))
                                     .foregroundStyle((isHovered || matched.isPartial) ? Color.primary : Color.secondary)
                                 if matched.isPartial && (isCurvesMode || isTerracesMode) {
-                                    Text(engine.selectedRange == .day24h ? "Now" : "Today")
-                                        .font(.system(size: 8, weight: .semibold))
-                                        .foregroundStyle(Color.indigo)
-                                        .padding(.horizontal, 4)
-                                        .padding(.vertical, 1)
-                                        .background(Color.indigo.opacity(0.18), in: Capsule())
+                                    HStack(spacing: 3) {
+                                        Circle()
+                                            .fill(Color.green)
+                                            .frame(width: 4.5, height: 4.5)
+                                        Text(engine.selectedRange == .day24h ? "Now" : "Today")
+                                            .font(.system(size: 8, weight: .semibold))
+                                    }
+                                    .foregroundStyle(Color.primary.opacity(0.88))
+                                    .padding(.horizontal, 5)
+                                    .padding(.vertical, 1.5)
+                                    .background(Color.primary.opacity(0.08), in: Capsule())
                                 }
                             }
                             .fixedSize()
