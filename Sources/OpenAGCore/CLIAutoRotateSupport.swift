@@ -328,6 +328,8 @@ public enum CLIQuotaErrorClassifier {
     }
 
     /// Strips CSI / OSC ANSI terminal escape sequences from PTY output before high-precision error matching.
+    /// Converts cursor-movement/screen-clear CSI codes (`H`, `f`, `A`, `B`, `E`, `F`, `J`) and lone `\r`
+    /// into line breaks so TUI screen rows remain cleanly separated.
     public static func stripANSI(_ input: String) -> String {
         var result = ""
         result.reserveCapacity(input.count)
@@ -344,7 +346,17 @@ public enum CLIQuotaErrorClassifier {
                     while i < bytes.count && !(bytes[i] >= 0x40 && bytes[i] <= 0x7E) {
                         i += 1
                     }
-                    if i < bytes.count { i += 1 }
+                    if i < bytes.count {
+                        let finalByte = bytes[i]
+                        i += 1
+                        // Cursor positioning / vertical movement / clear-screen separate TUI rows
+                        if finalByte == 0x48 || finalByte == 0x66 || finalByte == 0x41 || finalByte == 0x42
+                            || finalByte == 0x45 || finalByte == 0x46 || finalByte == 0x4A {
+                            if !result.isEmpty && !result.hasSuffix("\n") {
+                                result.append("\n")
+                            }
+                        }
+                    }
                 } else if next == 0x5D { // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
                     i += 1
                     while i < bytes.count {
@@ -361,6 +373,17 @@ public enum CLIQuotaErrorClassifier {
                 } else {
                     i += 1
                 }
+                continue
+            }
+            if b == 0x0D { // CR: treat lone \r as newline so overwritten TUI lines don't concatenate
+                if i + 1 < bytes.count && bytes[i + 1] == 0x0A {
+                    i += 1
+                    continue
+                }
+                if !result.isEmpty && !result.hasSuffix("\n") {
+                    result.append("\n")
+                }
+                i += 1
                 continue
             }
             // Append valid UTF-8 scalar runs or printable ASCII
@@ -384,19 +407,94 @@ public enum CLIQuotaErrorClassifier {
         return result
     }
 
+    public struct PTYQuotaMatch: Equatable, Sendable {
+        public let trigger: CLIAutoRotateTrigger
+        public let errorId: String?
+
+        public init(trigger: CLIAutoRotateTrigger, errorId: String? = nil) {
+            self.trigger = trigger
+            self.errorId = errorId
+        }
+    }
+
     /// High-precision check on ANSI-stripped PTY output tail (secondary detector alongside SQLite `gen_metadata`).
+    /// Strictly matches genuine `agy` error banner lines and rejects quoted prose, code, or Open AGManager's own notices.
     public static func classifyPTYOutput(_ ansiStrippedTail: String) -> CLIAutoRotateTrigger? {
-        let lower = ansiStrippedTail.lowercased()
-        if lower.contains("individual quota reached") {
-            return .quotaExhausted(resetHint: extractResetHint(from: ansiStrippedTail))
-        }
-        if lower.contains("resource_exhausted (code 429)") && lower.contains("resets in") {
-            return .quotaExhausted(resetHint: extractResetHint(from: ansiStrippedTail))
-        }
-        if lower.contains("permission_denied (code 403)") && lower.contains("verify your account to continue") {
-            return .verificationRequired
+        classifyPTYOutputDetailed(ansiStrippedTail)?.trigger
+    }
+
+    public static func classifyPTYOutputDetailed(_ ansiStrippedTail: String) -> PTYQuotaMatch? {
+        let rawLines = ansiStrippedTail.split(whereSeparator: \.isNewline).map(String.init)
+        for idx in rawLines.indices.reversed() {
+            let line = rawLines[idx].trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !line.isEmpty else { continue }
+            // Ignore our own Open AGManager notices and code/quoted prose mentioning error strings
+            if line.contains("Open AGManager") || line.contains("\"") || line.contains("'") || line.contains("`") {
+                continue
+            }
+            let lower = line.lowercased()
+
+            // Strip leading TUI error banner glyphs (`⚠`, `✖`, `✕`, `!`, `•`, `│`, `┃`, `⎿`)
+            let trimmedBanner = line
+                .drop(while: { ch in
+                    ch.isWhitespace || ch == "⚠" || ch == "\u{FE0F}" || ch == "✖" || ch == "✕"
+                        || ch == "!" || ch == "•" || ch == "│" || ch == "┃" || ch == "⎿"
+                })
+            let bannerLower = String(trimmedBanner).lowercased()
+
+            // Combine up to 2 continuation lines (e.g. narrow terminal wrap) excluding quoted prose / our own notices
+            let windowUpper = min(rawLines.count, idx + 3)
+            var wrappedParts = [line]
+            for j in (idx + 1)..<windowUpper {
+                let cont = rawLines[j].trimmingCharacters(in: .whitespacesAndNewlines)
+                if cont.isEmpty || cont.contains("Open AGManager") || cont.contains("\"") || cont.contains("'") || cont.contains("`") {
+                    break
+                }
+                wrappedParts.append(cont)
+            }
+            let wrappedBlock = wrappedParts.joined(separator: " ")
+            let wrappedLower = wrappedBlock.lowercased()
+
+            let matchedTrigger: CLIAutoRotateTrigger?
+            if bannerLower.hasPrefix("resource_exhausted (code 429)")
+                && (wrappedLower.contains("individual quota reached") || wrappedLower.contains("resets in ")) {
+                matchedTrigger = .quotaExhausted(resetHint: extractResetHint(from: wrappedBlock))
+            } else if bannerLower.hasPrefix("individual quota reached")
+                        && (wrappedLower.contains("please upgrade your subscription") || wrappedLower.contains("resets in ")) {
+                matchedTrigger = .quotaExhausted(resetHint: extractResetHint(from: wrappedBlock))
+            } else if bannerLower.hasPrefix("permission_denied (code 403)")
+                        && wrappedLower.contains("verify your account to continue") {
+                matchedTrigger = .verificationRequired
+            } else if bannerLower.hasPrefix("verify your account to continue") && lower.contains("⚠") {
+                matchedTrigger = .verificationRequired
+            } else {
+                matchedTrigger = nil
+            }
+
+            if let trigger = matchedTrigger {
+                // Look ahead up to 4 lines for `Error ID: <id>` so the same error can never re-trigger on redraw
+                var errorId: String? = nil
+                let upper = min(rawLines.count, idx + 5)
+                for j in (idx + 1)..<upper {
+                    if let eid = extractErrorId(from: rawLines[j]) {
+                        errorId = eid
+                        break
+                    }
+                }
+                return PTYQuotaMatch(trigger: trigger, errorId: errorId)
+            }
         }
         return nil
+    }
+
+    public static func extractErrorId(from line: String) -> String? {
+        let lower = line.lowercased()
+        guard let range = lower.range(of: "error id:") else { return nil }
+        let rest = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let token = rest.split(whereSeparator: \.isWhitespace).first else { return nil }
+        let cleaned = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)\"'"))
+        guard cleaned.count >= 8 else { return nil }
+        return cleaned
     }
 
     public static func extractResetHint(from text: String) -> String? {
@@ -433,6 +531,12 @@ public enum CLIQuotaErrorClassifier {
         for rawLine in ansiStrippedChunk.split(whereSeparator: \.isNewline).reversed() {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard line.contains("·") else { continue }
+            // Reject code lines, quoted prose, and Open AGManager's own rotation notices
+            if line.contains("Open AGManager") || line.hasPrefix("↻") || line.hasPrefix("⚠")
+                || line.contains("\"") || line.contains("'") || line.contains("`")
+                || line.contains("=") || line.contains(";") || line.contains("{") || line.contains("}") {
+                continue
+            }
             // Split segments on middle dot `·`
             let parts = line.split(separator: "·").map { $0.trimmingCharacters(in: .whitespaces) }
             guard parts.count >= 2 else { continue }
@@ -498,22 +602,33 @@ public enum CLIConversationMonitor {
         return map
     }
 
+    private static func statMeta(path: String) -> (sec: Int, nsec: Int, size: Int64, ino: UInt64)? {
+        var st = stat()
+        guard stat(path, &st) == 0 else { return nil }
+        return (st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, st.st_size, st.st_ino)
+    }
+
+    private static func sqliteChangeCounter(path: String) -> UInt32 {
+        let fd = open(path, O_RDONLY)
+        guard fd >= 0 else { return 0 }
+        defer { close(fd) }
+        var buf = [UInt8](repeating: 0, count: 4)
+        let n = pread(fd, &buf, 4, 24)
+        guard n == 4 else { return 0 }
+        return (UInt32(buf[0]) << 24) | (UInt32(buf[1]) << 16) | (UInt32(buf[2]) << 8) | UInt32(buf[3])
+    }
+
     public static func latestMtime(forDB dbURL: URL) -> TimeInterval {
-        let fm = FileManager.default
-        let dbMtime = ((try? fm.attributesOfItem(atPath: dbURL.path))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let walMtime = ((try? fm.attributesOfItem(atPath: dbURL.path + "-wal"))?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        return max(dbMtime, walMtime)
+        let dbT = statMeta(path: dbURL.path).map { Double($0.sec) + Double($0.nsec) / 1_000_000_000.0 } ?? 0
+        let walT = statMeta(path: dbURL.path + "-wal").map { Double($0.sec) + Double($0.nsec) / 1_000_000_000.0 } ?? 0
+        return max(dbT, walT)
     }
 
     public static func fileFingerprint(forDB dbURL: URL) -> String {
-        let fm = FileManager.default
-        let dbAttrs = try? fm.attributesOfItem(atPath: dbURL.path)
-        let walAttrs = try? fm.attributesOfItem(atPath: dbURL.path + "-wal")
-        let dM = (dbAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let dS = (dbAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
-        let wM = (walAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let wS = (walAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
-        return "\(dM):\(dS):\(wM):\(wS)"
+        let d = statMeta(path: dbURL.path)
+        let w = statMeta(path: dbURL.path + "-wal")
+        let chg = d != nil ? sqliteChangeCounter(path: dbURL.path) : 0
+        return "\(d?.sec ?? 0).\(d?.nsec ?? 0):\(d?.size ?? 0):\(chg):\(w?.sec ?? 0).\(w?.nsec ?? 0):\(w?.size ?? 0)"
     }
 
     /// Detects the active conversation UUID modified after `sessionStart` (enforcing `cwd` workspace matching
@@ -631,6 +746,37 @@ public enum CLIConversationMonitor {
         return nil
     }
 
+    /// Scans recently modified conversation DBs (e.g. subagent trajectories created/updated during an active turn)
+    /// for a freshly written `gen_metadata` quota/verification error row to corroborate PTY output.
+    public static func findRecentQuotaErrorInAnyDB(
+        in conversationsDir: URL = defaultConversationsDirectory,
+        baselineMtimes: [String: TimeInterval],
+        modifiedAfter: TimeInterval,
+        excludingConversationId: String? = nil
+    ) -> (conversationId: String, trigger: CLIAutoRotateTrigger, model: String?)? {
+        let current = snapshotMtimes(in: conversationsDir)
+        var candidates: [(id: String, mtime: TimeInterval)] = []
+        for (id, mtime) in current {
+            if let excl = excludingConversationId, id.caseInsensitiveCompare(excl) == .orderedSame {
+                continue
+            }
+            let prev = baselineMtimes[id] ?? 0
+            if mtime > prev + 0.001 && mtime >= modifiedAfter - 1.0 {
+                candidates.append((id, mtime))
+            }
+        }
+        candidates.sort { $0.mtime > $1.mtime }
+        for item in candidates.prefix(6) {
+            let url = conversationsDir.appendingPathComponent("\(item.id).db")
+            if let row = latestGenRow(in: url),
+               let errStr = row.error,
+               let trig = CLIQuotaErrorClassifier.classifyGenMetadataError(errStr) {
+                return (item.id, trig, row.model)
+            }
+        }
+        return nil
+    }
+
     private static func queryLatestGenRow(_ dbURL: URL, immutable: Bool) -> CLILatestGenRow? {
         var db: OpaquePointer?
         let escaped = dbURL.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dbURL.path
@@ -722,6 +868,109 @@ public struct UTF8ChunkAccumulator: Sendable {
     }
 }
 
+// MARK: - Terminal Input Classifier (Filters Focus/Mouse/DA Replies)
+
+public enum CLIInputClassifier {
+    public struct Classification: Equatable, Sendable {
+        public let hasRealKeystroke: Bool
+        public let hasEnterKey: Bool
+
+        public init(hasRealKeystroke: Bool, hasEnterKey: Bool) {
+            self.hasRealKeystroke = hasRealKeystroke
+            self.hasEnterKey = hasEnterKey
+        }
+    }
+
+    /// Distinguishes genuine user keyboard input from automatic terminal replies on STDIN
+    /// (focus in/out `ESC [ I` / `ESC [ O`, SGR/X10 mouse tracking `ESC [ < ... M/m` / `ESC [ M ...`,
+    /// device attribute `ESC [ ? ... c`, cursor position `ESC [ ... R`, and OSC color replies `ESC ] ...`).
+    public static func classify(_ bytes: ArraySlice<UInt8>) -> Classification {
+        let arr = Array(bytes)
+        var i = 0
+        var hasReal = false
+        var hasEnter = false
+
+        while i < arr.count {
+            let b = arr[i]
+            if b == 0x1B { // ESC
+                if i + 1 >= arr.count {
+                    // Standalone Escape key pressed by user
+                    hasReal = true
+                    break
+                }
+                let next = arr[i + 1]
+                if next == 0x5B { // CSI: ESC [
+                    var j = i + 2
+                    // Legacy X10 mouse event: ESC [ M <cb> <cx> <cy>
+                    if j < arr.count && arr[j] == 0x4D {
+                        i = min(arr.count, j + 4)
+                        continue
+                    }
+                    while j < arr.count && !(arr[j] >= 0x40 && arr[j] <= 0x7E) {
+                        j += 1
+                    }
+                    if j < arr.count {
+                        let finalByte = arr[j]
+                        let params = arr[(i + 2)..<j]
+                        let isFocus = (params.isEmpty && (finalByte == 0x49 || finalByte == 0x4F)) // I / O
+                        let isSGRMouse = (params.first == 0x3C && (finalByte == 0x4D || finalByte == 0x6D)) // <...M/m
+                        let isDeviceAttr = (finalByte == 0x63 && (params.first == 0x3F || params.first == 0x3E)) // ?...c / >...c
+                        let isCursorPosReport = (finalByte == 0x52 && params.contains(0x3B)) // row;colR
+                        let isBracketedPasteMarker = (finalByte == 0x7E && (params == [0x32, 0x30, 0x30] || params == [0x32, 0x30, 0x31]))
+                        if !isFocus && !isSGRMouse && !isDeviceAttr && !isCursorPosReport && !isBracketedPasteMarker {
+                            hasReal = true
+                        }
+                        i = j + 1
+                        continue
+                    }
+                    // Truncated CSI sequence
+                    break
+                } else if next == 0x5D { // OSC reply: ESC ] ... BEL or ST
+                    var j = i + 2
+                    while j < arr.count {
+                        if arr[j] == 0x07 {
+                            j += 1
+                            break
+                        }
+                        if arr[j] == 0x1B && j + 1 < arr.count && arr[j + 1] == 0x5C {
+                            j += 2
+                            break
+                        }
+                        j += 1
+                    }
+                    i = j
+                    continue
+                } else if next == 0x50 || next == 0x5F { // DCS / APC reply: ESC P / ESC _ ... ST
+                    var j = i + 2
+                    while j < arr.count {
+                        if arr[j] == 0x1B && j + 1 < arr.count && arr[j + 1] == 0x5C {
+                            j += 2
+                            break
+                        }
+                        j += 1
+                    }
+                    i = j
+                    continue
+                } else {
+                    // Alt+<key> or SS3 arrow/function key (`ESC O A..D`)
+                    hasReal = true
+                    i += 2
+                    continue
+                }
+            }
+
+            if b == 0x0D || b == 0x0A {
+                hasReal = true
+                hasEnter = true
+            } else if b >= 0x20 || b == 0x09 || b == 0x7F || (b >= 0x01 && b <= 0x1A) {
+                hasReal = true
+            }
+            i += 1
+        }
+        return Classification(hasRealKeystroke: hasReal, hasEnterKey: hasEnter)
+    }
+}
+
 // MARK: - Per-Process agy --log-file Monitor
 
 public struct CLILogSignals: Equatable, Sendable {
@@ -730,19 +979,31 @@ public struct CLILogSignals: Equatable, Sendable {
     public var model: String? = nil
     public var effort: String? = nil
     public var cycleMode: String? = nil
+    public var didSendUserMessage: Bool = false
+    public var didCancelOrRewind: Bool = false
+    public var didRedraw: Bool = false
+    public var resumedActiveCascade: Bool = false
 
     public init(
         conversationId: String? = nil,
         authenticatedEmail: String? = nil,
         model: String? = nil,
         effort: String? = nil,
-        cycleMode: String? = nil
+        cycleMode: String? = nil,
+        didSendUserMessage: Bool = false,
+        didCancelOrRewind: Bool = false,
+        didRedraw: Bool = false,
+        resumedActiveCascade: Bool = false
     ) {
         self.conversationId = conversationId
         self.authenticatedEmail = authenticatedEmail
         self.model = model
         self.effort = effort
         self.cycleMode = cycleMode
+        self.didSendUserMessage = didSendUserMessage
+        self.didCancelOrRewind = didCancelOrRewind
+        self.didRedraw = didRedraw
+        self.resumedActiveCascade = resumedActiveCascade
     }
 }
 
@@ -751,8 +1012,8 @@ public enum CLILogMonitor {
 
     /// Parses lines emitted by `agy --log-file` into isolated per-process session signals.
     /// Captures root conversation IDs (`Streaming/Resuming/Created conversation <uuid>`), OAuth email,
-    /// live `/model` overrides, and `Shift+Tab` cycle-mode transitions without cross-talk from
-    /// subagents or other terminals.
+    /// live `/model` overrides, `Shift+Tab` cycle-mode transitions, user turn start, cancel/rewind,
+    /// and full TUI redraws (`RerenderAll`) without cross-talk from subagents or other terminals.
     public static func parseLogChunk(_ chunk: String) -> CLILogSignals {
         var out = CLILogSignals()
         for rawLine in chunk.split(whereSeparator: \.isNewline) {
@@ -808,6 +1069,27 @@ public enum CLILogMonitor {
                         out.cycleMode = mode
                     }
                 }
+            }
+
+            // 5. Active turn lifecycle, cancel/rewind, and full TUI redraws
+            if line.contains("Forwarding user message to conversation ")
+                || line.contains("Sending user message to conversation ")
+                || line.contains("SEND_USER_CASCADE_MESSAGE_LATENCY") {
+                out.didSendUserMessage = true
+                out.didCancelOrRewind = false
+            }
+            if line.contains("Cancelling in-progress response")
+                || line.contains("CancelCascadeInvocation requested")
+                || line.contains("Rewinding conversation ")
+                || line.contains("Reverted conversation ") {
+                out.didCancelOrRewind = true
+                out.didSendUserMessage = false
+            }
+            if line.contains("(RerenderAll)") {
+                out.didRedraw = true
+            }
+            if line.contains("GetConversationDetail: found conversation ") && line.contains("(active=true)") {
+                out.resumedActiveCascade = true
             }
         }
         return out

@@ -2242,6 +2242,149 @@ struct OpenAGCoreTests {
         #expect((normParams?["type"] as? String) == "object")
         #expect((oaiTools[1]["strict"] as? Bool) == true)
     }
+
+    @Test("CLIAutoRotate prevents false swaps on resize redraws, code/prose text, terminal focus/mouse events, and rewinds")
+    func cliAutoRotateFalseTriggerGuards() throws {
+        // 1. stripANSI separates TUI rows on cursor positioning & lone CR while preserving SGR lines
+        let tuiRedraw = "\u{1B}[12;1H⚠ Individual quota reached. Please upgrade your subscription to increase your limits. Resets in 3h8m34s.\u{1B}[13;1HError ID: 5a28dc65-cc30-4fb9-a1b4-0429d96d4d12-613"
+        let stripped = CLIQuotaErrorClassifier.stripANSI(tuiRedraw)
+        let detailed = CLIQuotaErrorClassifier.classifyPTYOutputDetailed(stripped)
+        #expect(detailed?.trigger == .quotaExhausted(resetHint: "3h8m34s"))
+        #expect(detailed?.errorId == "5a28dc65-cc30-4fb9-a1b4-0429d96d4d12-613")
+
+        // Wrapped narrow-terminal banner across 2 lines still matches and extracts reset hint + Error ID
+        let wrappedBanner = """
+        ⚠ Individual quota reached. Please upgrade your
+        subscription to increase your limits. Resets in 2h15m.
+        Error ID: 99999999-aaaa-bbbb-cccc-1234567890ab
+        """
+        let wrappedMatch = CLIQuotaErrorClassifier.classifyPTYOutputDetailed(wrappedBanner)
+        #expect(wrappedMatch?.trigger == .quotaExhausted(resetHint: "2h15m"))
+        #expect(wrappedMatch?.errorId == "99999999-aaaa-bbbb-cccc-1234567890ab")
+
+        // 2. Reject code lines, quoted prose, chat replies, and Open AGManager's own rotation banner
+        #expect(CLIQuotaErrorClassifier.classifyPTYOutput(#"if lower.contains("individual quota reached") {"#) == nil)
+        #expect(CLIQuotaErrorClassifier.classifyPTYOutput("Why did I see \"Individual quota reached. Resets in 3h0m28s.\" earlier?") == nil)
+        #expect(CLIQuotaErrorClassifier.classifyPTYOutput("↻ Open AGManager · quota reached (resets in 3h0m28s) on test@example.com → switched") == nil)
+        #expect(CLIQuotaErrorClassifier.classifyPTYOutput("We discussed Individual quota reached errors in the docs.") == nil)
+
+        // Status bar parser rejects code/quoted strings and Open AGManager notices
+        #expect(CLIQuotaErrorClassifier.parseTUIStatusBarModelAndEffort(from: #"let s = "auto · Gemini 4 Neon · low""#) == nil)
+        #expect(CLIQuotaErrorClassifier.parseTUIStatusBarModelAndEffort(from: "↻ Open AGManager · switched · Gemini 4 Neon · low") == nil)
+
+        // 3. CLIInputClassifier distinguishes focus/mouse/DA/OSC terminal replies from real keystrokes
+        let focusIn = Array("\u{1B}[I".utf8)
+        let focusOut = Array("\u{1B}[O".utf8)
+        let sgrMouse = Array("\u{1B}[<35;42;12M\u{1B}[<35;43;12m".utf8)
+        let daReply = Array("\u{1B}[?62;22c".utf8)
+        let cprReply = Array("\u{1B}[24;1R".utf8)
+        let oscColor = Array("\u{1B}]11;rgb:1e1e/1e1e/1e1e\u{07}".utf8)
+        #expect(CLIInputClassifier.classify(focusIn[...]) == .init(hasRealKeystroke: false, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(focusOut[...]) == .init(hasRealKeystroke: false, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(sgrMouse[...]) == .init(hasRealKeystroke: false, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(daReply[...]) == .init(hasRealKeystroke: false, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(cprReply[...]) == .init(hasRealKeystroke: false, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(oscColor[...]) == .init(hasRealKeystroke: false, hasEnterKey: false))
+
+        let realTyping = Array("hello".utf8)
+        let enterKey = Array("\r".utf8)
+        let shiftTab = Array("\u{1B}[Z".utf8)
+        let arrowUp = Array("\u{1B}[A".utf8)
+        let standaloneEsc = Array("\u{1B}".utf8)
+        #expect(CLIInputClassifier.classify(realTyping[...]) == .init(hasRealKeystroke: true, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(enterKey[...]) == .init(hasRealKeystroke: true, hasEnterKey: true))
+        #expect(CLIInputClassifier.classify(shiftTab[...]) == .init(hasRealKeystroke: true, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(arrowUp[...]) == .init(hasRealKeystroke: true, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(standaloneEsc[...]) == .init(hasRealKeystroke: true, hasEnterKey: false))
+
+        // 4. CLILogMonitor detects turn start, cancel/rewind, RerenderAll redraws, and active=true vs active=false resume
+        let redrawLog = """
+        I1215 17:57:55.534 server.go:4095] GetConversationDetail: found conversation 1ff80ff1-b65a-44e1-8e8e-b670403fe08d (active=false)
+        I1215 17:57:55.598 manager.go:1427] Window redraw committed (RerenderAll) for conversation 1ff80ff1-b65a-44e1-8e8e-b670403fe08d (epoch 2, items 5) after 3ms
+        """
+        let redrawSig = CLILogMonitor.parseLogChunk(redrawLog)
+        #expect(redrawSig.didRedraw == true)
+        #expect(redrawSig.didSendUserMessage == false)
+        #expect(redrawSig.resumedActiveCascade == false)
+
+        let turnLog = """
+        I1215 18:01:20.484 conversation_manager.go:1594] Forwarding user message to conversation 1ff80ff1-b65a-44e1-8e8e-b670403fe08d (items=1, media=0)
+        """
+        let turnSig = CLILogMonitor.parseLogChunk(turnLog)
+        #expect(turnSig.didSendUserMessage == true)
+        #expect(turnSig.didCancelOrRewind == false)
+
+        let rewindLog = """
+        I1215 18:01:26.271 conversation_manager.go:3233] Rewinding conversation 1ff80ff1-b65a-44e1-8e8e-b670403fe08d to step 811 (conversationOnly=false)
+        """
+        let rewindSig = CLILogMonitor.parseLogChunk(rewindLog)
+        #expect(rewindSig.didCancelOrRewind == true)
+        #expect(rewindSig.didSendUserMessage == false)
+
+        let activeResumeLog = """
+        I1215 18:02:00.100 server.go:4095] GetConversationDetail: found conversation 1ff80ff1-b65a-44e1-8e8e-b670403fe08d (active=true)
+        """
+        #expect(CLILogMonitor.parseLogChunk(activeResumeLog).resumedActiveCascade == true)
+
+        // 5. Subagent DB quota corroboration ignores untouched baseline DBs and catches freshly written subagent 429 DB
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-subagent-db-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        func encodeVarint(_ v: UInt64) -> Data {
+            var val = v; var d = Data()
+            repeat {
+                var b = UInt8(val & 0x7F); val >>= 7
+                if val != 0 { b |= 0x80 }
+                d.append(b)
+            } while val != 0
+            return d
+        }
+        func pbBytes(_ f: Int, _ bytes: Data) -> Data { encodeVarint(UInt64((f << 3) | 2)) + encodeVarint(UInt64(bytes.count)) + bytes }
+        func pbString(_ f: Int, _ s: String) -> Data { pbBytes(f, Data(s.utf8)) }
+
+        func makeQuotaDB(name: String, errorText: String) throws -> URL {
+            let u = tmp.appendingPathComponent("\(name).db")
+            var db: OpaquePointer?
+            #expect(sqlite3_open(u.path, &db) == SQLITE_OK)
+            defer { sqlite3_close(db) }
+            #expect(sqlite3_exec(db, "CREATE TABLE gen_metadata (idx INTEGER PRIMARY KEY, data BLOB);", nil, nil, nil) == SQLITE_OK)
+            let f1 = pbString(21, "Gemini 4 Neon (High)")
+            let blob = pbBytes(1, f1) + pbString(5, errorText)
+            var stmt: OpaquePointer?
+            #expect(sqlite3_prepare_v2(db, "INSERT INTO gen_metadata(idx, data) VALUES (1, ?)", -1, &stmt, nil) == SQLITE_OK)
+            defer { sqlite3_finalize(stmt) }
+            _ = blob.withUnsafeBytes { raw in
+                sqlite3_bind_blob(stmt, 1, raw.baseAddress, Int32(blob.count), unsafeBitCast(-1, to: sqlite3_destructor_type.self))
+            }
+            #expect(sqlite3_step(stmt) == SQLITE_DONE)
+            return u
+        }
+
+        let oldErr = "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 3h0m28s."
+        _ = try makeQuotaDB(name: "old-session", errorText: oldErr)
+        let baseline = CLIConversationMonitor.snapshotMtimes(in: tmp)
+        let turnStart = Date().timeIntervalSince1970
+
+        // Untouched baseline DB with old 429 must NOT trigger
+        #expect(CLIConversationMonitor.findRecentQuotaErrorInAnyDB(in: tmp, baselineMtimes: baseline, modifiedAfter: turnStart) == nil)
+
+        // Freshly written subagent DB after turnStart MUST trigger
+        let subDB = try makeQuotaDB(name: "subagent-1", errorText: "RESOURCE_EXHAUSTED (code 429): Individual quota reached. Resets in 1h12m.")
+        let subHit = CLIConversationMonitor.findRecentQuotaErrorInAnyDB(in: tmp, baselineMtimes: baseline, modifiedAfter: turnStart, excludingConversationId: "old-session")
+        #expect(subHit?.conversationId == "subagent-1")
+        #expect(subHit?.trigger == .quotaExhausted(resetHint: "1h12m"))
+        #expect(subHit?.model == "gemini-4-neon")
+
+        // 6. fileFingerprint must distinguish rapid same-second / same-page SQLite commits via ns mtime + change counter
+        let fpBefore = CLIConversationMonitor.fileFingerprint(forDB: subDB)
+        var sdb: OpaquePointer?
+        #expect(sqlite3_open(subDB.path, &sdb) == SQLITE_OK)
+        #expect(sqlite3_exec(sdb, "INSERT INTO gen_metadata(idx, data) VALUES (2, X'0102');", nil, nil, nil) == SQLITE_OK)
+        sqlite3_close(sdb)
+        let fpAfter = CLIConversationMonitor.fileFingerprint(forDB: subDB)
+        #expect(fpBefore != fpAfter)
+    }
 }
 
 private final class LogRecorder: @unchecked Sendable {

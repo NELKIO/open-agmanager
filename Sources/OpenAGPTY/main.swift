@@ -188,15 +188,26 @@ private struct RotationOutcome: Sendable {
     let quotaPercent: Int
 }
 
+private func makeAccountStore() -> AccountStore {
+    if let custom = ProcessInfo.processInfo.environment["OPENAG_ACCOUNTS_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
+       !custom.isEmpty {
+        return AccountStore(fileURL: URL(fileURLWithPath: custom))
+    }
+    return AccountStore()
+}
+
 private func pickAndSwitchNextAccount(
     currentRefreshToken: String?,
+    currentEmail: String? = nil,
     failedModel: String?,
     exhaustedIds: Set<String>
 ) -> (outcome: RotationOutcome?, errorMessage: String?) {
-    let store = AccountStore()
+    let store = makeAccountStore()
     let allAccounts = store.load().accounts
     let currentAccount = currentRefreshToken.flatMap { rt in
         allAccounts.first(where: { $0.token.refreshToken == rt })
+    } ?? currentEmail.flatMap { em in
+        allAccounts.first(where: { $0.email.caseInsensitiveCompare(em) == .orderedSame })
     }
 
     var excluded = exhaustedIds
@@ -213,6 +224,7 @@ private func pickAndSwitchNextAccount(
         guard acc.quota?.isForbidden != true, acc.quota?.needsVerification != true else { return false }
         guard !excluded.contains(acc.id) else { return false }
         if let rt = currentRefreshToken, !rt.isEmpty, acc.token.refreshToken == rt { return false }
+        if let em = currentEmail, !em.isEmpty, acc.email.caseInsensitiveCompare(em) == .orderedSame { return false }
         return acc.supportsModel(failedModel)
     }
 
@@ -285,7 +297,78 @@ private func pickAndSwitchNextAccount(
     }
 }
 
+private func cleanupOrphanTempLogs() {
+    let tmpDir = FileManager.default.temporaryDirectory
+    guard let items = try? FileManager.default.contentsOfDirectory(at: tmpDir, includingPropertiesForKeys: nil, options: [.skipsHiddenFiles]) else {
+        return
+    }
+    let myPid = getpid()
+    for url in items {
+        let name = url.lastPathComponent
+        guard name.hasPrefix("openag-agy-"), name.hasSuffix(".log") else { continue }
+        let stem = name.dropFirst("openag-agy-".count).dropLast(".log".count)
+        guard let dash = stem.firstIndex(of: "-"),
+              let pidVal = Int32(stem[..<dash]),
+              pidVal > 1, pidVal != myPid else { continue }
+        if !isProcessAlive(pid_t(pidVal)) {
+            try? FileManager.default.removeItem(at: url)
+        }
+    }
+}
+
+/// Verifies an uncorroborated PTY-only quota/verification trigger against live current-account quota
+/// so redrawn history, pasted text, or code containing error strings can NEVER swap a healthy account.
+private func verifyPTYTriggerAgainstLiveQuota(
+    currentRefreshToken: String?,
+    currentEmail: String?,
+    trigger: CLIAutoRotateTrigger,
+    failedModel: String?
+) -> Bool {
+    let store = makeAccountStore()
+    let accounts = store.load().accounts
+    let currentAcc = currentRefreshToken.flatMap { rt in
+        rt.isEmpty ? nil : accounts.first(where: { $0.token.refreshToken == rt })
+    } ?? currentEmail.flatMap { em in
+        em.isEmpty ? nil : accounts.first(where: { $0.email.caseInsensitiveCompare(em) == .orderedSame })
+    }
+    guard let currentAcc else { return false }
+
+    let box = LockedBox<(ManagedAccount, Bool)>((currentAcc, false))
+    let sem = DispatchSemaphore(value: 0)
+    Task.detached(priority: .userInitiated) {
+        let (updated, didFetch) = await fetchFreshQuotaReadOnlyWithStatus(currentAcc)
+        box.set((updated, didFetch))
+        sem.signal()
+    }
+    let waited = sem.wait(timeout: .now() + 5.0)
+    guard waited == .success else { return false }
+    let (fresh, didFetch) = box.get()
+    if didFetch {
+        _ = try? store.mergeExisting([fresh])
+    } else {
+        // Live check failed (offline / transient error) — do not guess on PTY-only text
+        return false
+    }
+
+    switch trigger {
+    case .verificationRequired:
+        return fresh.quota?.needsVerification == true || fresh.quota?.isForbidden == true
+    case .quotaExhausted:
+        if fresh.quota?.isForbidden == true || fresh.quota?.needsVerification == true {
+            return true
+        }
+        // Only corroborate if the active model family's real remaining quota is actually depleted (<= 5%).
+        // Subagent quota exhaustion on another family is already caught directly via `findRecentQuotaErrorInAnyDB`.
+        return fresh.effectiveQuotaPercentage(forModelHint: failedModel) <= 5
+    }
+}
+
 private func fetchFreshQuotaReadOnly(_ account: ManagedAccount) async -> ManagedAccount {
+    let (updated, _) = await fetchFreshQuotaReadOnlyWithStatus(account)
+    return updated
+}
+
+private func fetchFreshQuotaReadOnlyWithStatus(_ account: ManagedAccount) async -> (ManagedAccount, Bool) {
     var acc = account
     do {
         var token = acc.token
@@ -311,10 +394,11 @@ private func fetchFreshQuotaReadOnly(_ account: ManagedAccount) async -> Managed
         acc.lastError = (mergedQuota.isForbidden && !mergedQuota.needsVerification)
             ? (mergedQuota.forbiddenReason ?? "Forbidden (403)")
             : nil
+        return (acc, true)
     } catch {
         // Keep existing cached quota on transient network errors during rotation check
+        return (acc, false)
     }
-    return acc
 }
 
 private final class LockedBox<T>: @unchecked Sendable {
@@ -550,11 +634,9 @@ private func runMain() -> Int32 {
     let credURL = effectiveHomeURL.appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token")
 
     func credentialFileFingerprint() -> String {
-        guard let attrs = try? FileManager.default.attributesOfItem(atPath: credURL.path) else { return "" }
-        let mtime = (attrs[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let size = (attrs[.size] as? NSNumber)?.uint64Value ?? 0
-        let inode = (attrs[.systemFileNumber] as? NSNumber)?.uint64Value ?? 0
-        return "\(mtime):\(size):\(inode)"
+        var st = stat()
+        guard stat(credURL.path, &st) == 0 else { return "" }
+        return "\(st.st_mtimespec.tv_sec).\(st.st_mtimespec.tv_nsec):\(st.st_size):\(st.st_ino)"
     }
 
     let initialModelEffort = CLIWrapperArgBuilder.extractModelAndEffort(from: userArgs)
@@ -564,7 +646,12 @@ private func runMain() -> Int32 {
     var trackedConversationId = CLIWrapperArgBuilder.extractExplicitConversationId(from: userArgs)
     var currentArgs = userArgs
     var sessionRefreshToken = CLICredentialStore.readCurrentCLICredentials(homeDirectory: effectiveHomeURL)?.refreshToken
+    var sessionAccountEmail: String? = sessionRefreshToken.flatMap { rt in
+        makeAccountStore().load().accounts.first(where: { $0.token.refreshToken == rt })?.email
+    }
     var lastCredFingerprint = credentialFileFingerprint()
+
+    cleanupOrphanTempLogs()
 
     // Per-process `agy --log-file` monitoring (isolates root conversation UUID, OAuth email, `/model`, and
     // `Shift+Tab` mode per terminal window — prevents multi-terminal cross-talk and subagent DB hijacking).
@@ -590,8 +677,9 @@ private func runMain() -> Int32 {
         return false
     }
 
-    // Exhausted account cooldown tracking & anti-loop rate limiter
+    // Exhausted account cooldown tracking, seen PTY Error IDs, & anti-loop rate limiter
     var exhaustedExpiry: [String: TimeInterval] = [:]
+    var seenPTYErrorIds: Set<String> = []
     var rotationTimestamps: [TimeInterval] = []
     var lastAutoRotateAt: TimeInterval = 0
     var lastAllExhaustedNoticeAt: TimeInterval = 0
@@ -658,26 +746,49 @@ private func runMain() -> Int32 {
 
         var utf8Decoder = UTF8ChunkAccumulator()
         var ptyOutputTail = ""
-        var ptyTriggerArmed = false
+        // Suppress secondary PTY scanning during initial startup/resume history replay (3.5s) AND
+        // after any terminal resize (SIGWINCH), TUI RerenderAll, `/resume`, `/rewind`, or cancel.
+        var ptySuppressUntil: TimeInterval = spawnStart + 3.5
         var userHasTypedInSession = false
+        var userHasTypedEnter = false
+        var hasActiveTurn = hasInteractivePromptInSpawn
+        var turnStartedAt: TimeInterval = hasInteractivePromptInSpawn ? spawnStart : 0
         var logIdentifiedConversation = false
-        var pendingPTYTrigger: (trigger: CLIAutoRotateTrigger, detectedAt: TimeInterval)? = nil
+        var logReportedModel = false
+        var pendingPTYTrigger: (match: CLIQuotaErrorClassifier.PTYQuotaMatch, detectedAt: TimeInterval)? = nil
         var lastMonitorCheck = spawnStart
         var finalExitCode: Int32 = 0
         var shouldRespawn = false
 
-        func adoptConversationId(_ newId: String, fromLog: Bool) {
+        func suppressPTYDetection(for seconds: TimeInterval, now: TimeInterval = Date().timeIntervalSince1970) {
+            ptyOutputTail = ""
+            pendingPTYTrigger = nil
+            ptySuppressUntil = max(ptySuppressUntil, now + seconds)
+        }
+
+        func rebaselineCurrentConversationDB() {
+            guard let convId = trackedConversationId else { return }
+            let dbURL = convDir.appendingPathComponent("\(convId).db")
+            if let existing = CLIConversationMonitor.latestGenRow(in: dbURL) {
+                lastHandledGenIdx = existing.rowIdx
+            } else {
+                lastHandledGenIdx = -1
+            }
+            lastGenFingerprint = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
+        }
+
+        func adoptConversationId(_ newId: String, fromLog: Bool, sentUserMessageInChunk: Bool = false) {
             guard newId != trackedConversationId else { return }
             trackedConversationId = newId
             let dbURL = convDir.appendingPathComponent("\(newId).db")
             let prevMtime = baselineMtimes[newId]
             let currentMtime = CLIConversationMonitor.latestMtime(forDB: dbURL)
-            let canHaveNewTurn = userHasTypedInSession || hasInteractivePromptInSpawn
+            let canHaveNewTurn = userHasTypedEnter || hasInteractivePromptInSpawn || sentUserMessageInChunk
 
-            // If this conversation DB already existed before this spawn (e.g. `agy -c` or `/resume` in TUI)
-            // and either no new turn can have run yet or the DB has not been written since spawnStart,
-            // baseline `lastHandledGenIdx` so yesterday's 429/403 row never false-triggers rotation!
-            if prevMtime != nil && (!canHaveNewTurn || currentMtime <= (prevMtime ?? 0) + 0.001 || (fromLog && !hasInteractivePromptInSpawn)) {
+            // Whenever adopting a conversation DB that ALREADY existed before this spawn (e.g. `agy -c` or
+            // `/resume` inside TUI), baseline `lastHandledGenIdx` unless a brand-new turn was just sent in
+            // this chunk — so historical 429/403 rows from prior sessions can NEVER false-trigger rotation!
+            if prevMtime != nil && (!canHaveNewTurn || currentMtime <= (prevMtime ?? 0) + 0.001 || (fromLog && !sentUserMessageInChunk)) {
                 if let existing = CLIConversationMonitor.latestGenRow(in: dbURL) {
                     lastHandledGenIdx = existing.rowIdx
                     if activeSessionModel == nil, let m = existing.model {
@@ -688,6 +799,7 @@ private func runMain() -> Int32 {
                     lastHandledGenIdx = -1
                 }
                 lastGenFingerprint = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
+                suppressPTYDetection(for: 3.0)
             } else {
                 lastHandledGenIdx = -1
                 lastGenFingerprint = ""
@@ -706,9 +818,10 @@ private func runMain() -> Int32 {
             for i in 0..<pollfds.count { pollfds[i].revents = 0 }
             let ready = poll(&pollfds, nfds_t(pollfds.count), 350)
 
-            // 1. Terminal resize forwarding
+            // 1. Terminal resize forwarding — suppress PTY output scanning while TUI redraws history!
             if ready > 0 && (pollfds[2].revents & Int16(POLLIN)) != 0 {
                 _ = drainPipe(winchPipe.readFD)
+                suppressPTYDetection(for: 2.5)
                 var ws = queryWindowSize()
                 _ = ioctl(child.masterFD, TIOCSWINSZ, &ws)
                 _ = kill(-child.pid, SIGWINCH)
@@ -729,7 +842,17 @@ private func runMain() -> Int32 {
             if ready > 0 && (pollfds[0].revents & Int16(POLLIN)) != 0 {
                 let n = Darwin.read(STDIN_FILENO, &ioBuf, ioBuf.count)
                 if n > 0 {
-                    userHasTypedInSession = true
+                    let inputClass = CLIInputClassifier.classify(ioBuf[0..<n])
+                    if inputClass.hasRealKeystroke {
+                        userHasTypedInSession = true
+                    }
+                    if inputClass.hasEnterKey {
+                        userHasTypedEnter = true
+                        if logTailer == nil {
+                            hasActiveTurn = true
+                            turnStartedAt = Date().timeIntervalSince1970
+                        }
+                    }
                     writeAll(fd: child.masterFD, bytes: ioBuf, count: n, maxWaitMs: 500)
                 } else if n == 0 {
                     stopChildGracefully(child, flushStdout: false)
@@ -746,22 +869,29 @@ private func runMain() -> Int32 {
                     if !chunk.isEmpty {
                         let clean = CLIQuotaErrorClassifier.stripANSI(chunk)
                         if !clean.isEmpty {
+                            let nowRead = Date().timeIntervalSince1970
                             // Catch mid-session `/model` switches directly from agy's status line,
-                            // without letting a broken/Trial account's silent startup fallback overwrite
-                            // an explicit `--model` flag before the user has interacted!
-                            if (activeSessionModel == nil || userHasTypedInSession),
+                            // without letting a broken/Trial account's silent startup fallback or
+                            // a resize redraw overwrite an authoritative model selection.
+                            if !logReportedModel && nowRead >= ptySuppressUntil
+                                && (activeSessionModel == nil || userHasTypedInSession),
                                let statusME = CLIQuotaErrorClassifier.parseTUIStatusBarModelAndEffort(from: clean) {
                                 activeSessionModel = statusME.model
                                 activeSessionEffort = statusME.effort
                             }
-                            if ptyTriggerArmed {
+                            if nowRead >= ptySuppressUntil && hasActiveTurn {
                                 ptyOutputTail.append(clean)
                                 if ptyOutputTail.count > 4096 {
                                     ptyOutputTail = String(ptyOutputTail.suffix(2048))
                                 }
                                 if pendingPTYTrigger == nil,
-                                   let trig = CLIQuotaErrorClassifier.classifyPTYOutput(ptyOutputTail) {
-                                    pendingPTYTrigger = (trig, Date().timeIntervalSince1970)
+                                   let match = CLIQuotaErrorClassifier.classifyPTYOutputDetailed(ptyOutputTail) {
+                                    if let eid = match.errorId, seenPTYErrorIds.contains(eid) {
+                                        // Already handled this exact Error ID earlier
+                                        ptyOutputTail = ""
+                                    } else {
+                                        pendingPTYTrigger = (match, nowRead)
+                                    }
                                 }
                             }
                         }
@@ -800,13 +930,6 @@ private func runMain() -> Int32 {
             if now - lastMonitorCheck >= 0.35 {
                 lastMonitorCheck = now
 
-                // Arm secondary PTY output detector only after initial `--resume` history replay window (3.5s)
-                // so replayed historical quota errors on screen can never cause a false rotation loop!
-                if !ptyTriggerArmed && (now - spawnStart) >= 3.5 {
-                    ptyTriggerArmed = true
-                    ptyOutputTail = ""
-                }
-
                 // Reap child if already exited
                 var status: Int32 = 0
                 let w = waitpid(child.pid, &status, WNOHANG)
@@ -822,20 +945,39 @@ private func runMain() -> Int32 {
                 }
 
                 // 5a. Poll per-process `agy --log-file` for authoritative root conversation ID,
-                // real OAuth account, live `/model` overrides, and `Shift+Tab` execution mode.
+                // real OAuth account, live `/model` overrides, `Shift+Tab` mode, active turns, and redraws.
                 if let signals = logTailer?.poll() {
                     if let conv = signals.conversationId {
+                        let switched = (conv != trackedConversationId)
                         logIdentifiedConversation = true
-                        adoptConversationId(conv, fromLog: true)
+                        adoptConversationId(conv, fromLog: true, sentUserMessageInChunk: signals.didSendUserMessage)
+                        if switched && !signals.didSendUserMessage && !signals.resumedActiveCascade {
+                            hasActiveTurn = false
+                        }
+                    }
+                    if signals.didRedraw {
+                        suppressPTYDetection(for: 2.0, now: now)
+                    }
+                    if signals.didCancelOrRewind {
+                        hasActiveTurn = false
+                        suppressPTYDetection(for: 2.0, now: now)
+                        rebaselineCurrentConversationDB()
+                    }
+                    if signals.didSendUserMessage || signals.resumedActiveCascade {
+                        hasActiveTurn = true
+                        turnStartedAt = now
                     }
                     if let authEmail = signals.authenticatedEmail {
-                        if let matched = AccountStore().load().accounts.first(where: {
-                            $0.email.caseInsensitiveCompare(authEmail) == .orderedSame
-                        }) {
+                        sessionAccountEmail = authEmail
+                        if sessionRefreshToken == nil,
+                           let matched = makeAccountStore().load().accounts.first(where: {
+                               $0.email.caseInsensitiveCompare(authEmail) == .orderedSame
+                           }) {
                             sessionRefreshToken = matched.token.refreshToken
                         }
                     }
                     if let m = signals.model, (activeSessionModel == nil || userHasTypedInSession) {
+                        logReportedModel = true
                         activeSessionModel = m
                         activeSessionEffort = signals.effort
                     }
@@ -862,14 +1004,21 @@ private func runMain() -> Int32 {
                     lastCredFingerprint = credFP
                     if let snap = CLICredentialStore.readLocalFileCredentials(homeDirectory: effectiveHomeURL),
                        !snap.refreshToken.isEmpty {
-                        if sessionRefreshToken == nil {
+                        let matchedAccount = makeAccountStore().load().accounts
+                            .first(where: { $0.token.refreshToken == snap.refreshToken })
+                        let switchedEmail = matchedAccount?.email
+                        let isSameEmail = (switchedEmail != nil && sessionAccountEmail != nil
+                            && switchedEmail!.caseInsensitiveCompare(sessionAccountEmail!) == .orderedSame)
+
+                        if sessionRefreshToken == nil || isSameEmail {
                             sessionRefreshToken = snap.refreshToken
+                            if let e = switchedEmail { sessionAccountEmail = e }
                         } else if snap.refreshToken != sessionRefreshToken {
                             sessionRefreshToken = snap.refreshToken
-                            let switchedEmail = AccountStore().load().accounts
-                                .first(where: { $0.token.refreshToken == snap.refreshToken })?.email ?? "new account"
+                            sessionAccountEmail = switchedEmail
+                            let displayEmail = switchedEmail ?? "new account"
                             stopChildGracefully(child)
-                            writeStdout("\r\n\u{1B}[38;5;141m↻ Open AGManager\u{1B}[0m · switched active account to \u{1B}[1;32m\(switchedEmail)\u{1B}[0m · reloading session in place…\r\n")
+                            writeStdout("\r\n\u{1B}[2K\u{1B}[38;5;141m↻ Open AGManager\u{1B}[0m · switched active account to \u{1B}[1;32m\(displayEmail)\u{1B}[0m · reloading session in place…\u{1B}[K\r\n")
                             currentArgs = CLIWrapperArgBuilder.buildResumeArguments(
                                 originalArgs: userArgs,
                                 conversationId: trackedConversationId,
@@ -885,34 +1034,62 @@ private func runMain() -> Int32 {
                 }
 
                 // 5c. Check SQLite gen_metadata for live model/effort + quota exhaustion / verification block
-                var triggerFound: (trigger: CLIAutoRotateTrigger, failedModel: String?)? = nil
+                var triggerFound: (trigger: CLIAutoRotateTrigger, failedModel: String?, fromSQLite: Bool)? = nil
                 if let convId = trackedConversationId {
                     let dbURL = convDir.appendingPathComponent("\(convId).db")
                     let fp = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
                     if fp != lastGenFingerprint {
                         lastGenFingerprint = fp
-                        if let row = CLIConversationMonitor.latestGenRow(in: dbURL),
-                           row.rowIdx > lastHandledGenIdx {
-                            lastHandledGenIdx = row.rowIdx
-                            let isErrorRow = (row.error != nil && !(row.error?.isEmpty ?? true))
-                            if let m = row.model, !m.isEmpty, (!isErrorRow || activeSessionModel == nil) {
-                                activeSessionModel = m
-                                activeSessionEffort = row.effort
-                            }
-                            if let errStr = row.error,
-                               let trig = CLIQuotaErrorClassifier.classifyGenMetadataError(errStr) {
-                                triggerFound = (trig, activeSessionModel ?? row.model)
-                                pendingPTYTrigger = nil
+                        if let row = CLIConversationMonitor.latestGenRow(in: dbURL) {
+                            if row.rowIdx < lastHandledGenIdx {
+                                // Conversation was rewound to an earlier step — re-baseline without false-triggering
+                                lastHandledGenIdx = row.rowIdx
+                            } else if row.rowIdx > lastHandledGenIdx {
+                                lastHandledGenIdx = row.rowIdx
+                                let isErrorRow = (row.error != nil && !(row.error?.isEmpty ?? true))
+                                if let m = row.model, !m.isEmpty, (!isErrorRow || activeSessionModel == nil) {
+                                    activeSessionModel = m
+                                    activeSessionEffort = row.effort
+                                }
+                                if let errStr = row.error,
+                                   let trig = CLIQuotaErrorClassifier.classifyGenMetadataError(errStr) {
+                                    triggerFound = (trig, activeSessionModel ?? row.model, true)
+                                    pendingPTYTrigger = nil
+                                }
                             }
                         }
                     }
                 }
 
-                // 5d. Secondary PTY output detector (after 0.65s debounce so agy finishes writing WAL)
-                if triggerFound == nil, let pending = pendingPTYTrigger, now - pending.detectedAt >= 0.65 {
-                    triggerFound = (pending.trigger, activeSessionModel)
+                // 5d. Secondary PTY output detector (after 0.85s debounce so agy finishes writing WAL & log).
+                // Requires active turn + no recent resize/redraw + corroboration via subagent SQLite DB
+                // or live current-account quota check so redrawn history can NEVER swap a healthy account!
+                if triggerFound == nil, let pending = pendingPTYTrigger, now - pending.detectedAt >= 0.85 {
                     pendingPTYTrigger = nil
                     ptyOutputTail = ""
+                    if now >= ptySuppressUntil && hasActiveTurn {
+                        if let eid = pending.match.errorId {
+                            seenPTYErrorIds.insert(eid)
+                        }
+                        if let subErr = CLIConversationMonitor.findRecentQuotaErrorInAnyDB(
+                            in: convDir,
+                            baselineMtimes: baselineMtimes,
+                            modifiedAfter: max(spawnStart, turnStartedAt),
+                            excludingConversationId: trackedConversationId
+                        ) {
+                            triggerFound = (subErr.trigger, subErr.model ?? activeSessionModel, true)
+                        } else if logTailer == nil && sessionRefreshToken == nil && sessionAccountEmail == nil {
+                            // Isolated mock/test mode without account store
+                            triggerFound = (pending.match.trigger, activeSessionModel, false)
+                        } else if verifyPTYTriggerAgainstLiveQuota(
+                            currentRefreshToken: sessionRefreshToken,
+                            currentEmail: sessionAccountEmail,
+                            trigger: pending.match.trigger,
+                            failedModel: activeSessionModel
+                        ) {
+                            triggerFound = (pending.match.trigger, activeSessionModel, false)
+                        }
+                    }
                 }
 
                 // 5e. Execute Smart Auto-Rotation if triggered!
@@ -932,8 +1109,11 @@ private func runMain() -> Int32 {
                             }
                         }()
 
+                        let storedAccounts = makeAccountStore().load().accounts
                         let activeId = sessionRefreshToken.flatMap { rt in
-                            AccountStore().load().accounts.first(where: { $0.token.refreshToken == rt })?.id
+                            storedAccounts.first(where: { $0.token.refreshToken == rt })?.id
+                        } ?? sessionAccountEmail.flatMap { em in
+                            storedAccounts.first(where: { $0.email.caseInsensitiveCompare(em) == .orderedSame })?.id
                         }
                         if let activeId {
                             exhaustedExpiry[activeId] = now + 600
@@ -942,6 +1122,7 @@ private func runMain() -> Int32 {
                         let effectiveModel = hit.failedModel ?? activeSessionModel
                         let (outcome, errMsg) = pickAndSwitchNextAccount(
                             currentRefreshToken: sessionRefreshToken,
+                            currentEmail: sessionAccountEmail,
                             failedModel: effectiveModel,
                             exhaustedIds: Set(exhaustedExpiry.keys)
                         )
@@ -950,6 +1131,7 @@ private func runMain() -> Int32 {
                             lastAutoRotateAt = now
                             rotationTimestamps.append(now)
                             sessionRefreshToken = outcome.nextAccount.token.refreshToken
+                            sessionAccountEmail = outcome.nextAccount.email
                             lastCredFingerprint = credentialFileFingerprint()
 
                             stopChildGracefully(child)
@@ -959,7 +1141,7 @@ private func runMain() -> Int32 {
                                 activeSessionEffort.map { " · \(m) (\($0))" } ?? " · \(m)"
                             } ?? ""
                             writeStdout(
-                                "\r\n\u{1B}[38;5;141m↻ Open AGManager\u{1B}[0m · \(reasonLabel) on \u{1B}[2m\(prevStr)\u{1B}[0m → switched to \u{1B}[1;32m\(outcome.nextAccount.email)\u{1B}[0m\u{1B}[32m\(pctStr)\u{1B}[0m\(modelDesc) · resuming…\r\n"
+                                "\r\n\u{1B}[2K\u{1B}[38;5;141m↻ Open AGManager\u{1B}[0m · \(reasonLabel) on \u{1B}[2m\(prevStr)\u{1B}[0m → switched to \u{1B}[1;32m\(outcome.nextAccount.email)\u{1B}[0m\u{1B}[32m\(pctStr)\u{1B}[0m\(modelDesc) · resuming…\u{1B}[K\r\n"
                             )
                             let continuePrompt: String? = (trackedConversationId != nil && !autoContinueDisabled)
                                 ? "Continue from where you left off."
@@ -977,7 +1159,7 @@ private func runMain() -> Int32 {
                         } else if now - lastAllExhaustedNoticeAt > 30 {
                             lastAllExhaustedNoticeAt = now
                             writeStdout(
-                                "\r\n\u{1B}[33m⚠ Open AGManager\u{1B}[0m · \(reasonLabel), could not auto-rotate: \(errMsg ?? "no alternate account")\r\n"
+                                "\r\n\u{1B}[2K\u{1B}[33m⚠ Open AGManager\u{1B}[0m · \(reasonLabel), could not auto-rotate: \(errMsg ?? "no alternate account")\u{1B}[K\r\n"
                             )
                         }
                     }
