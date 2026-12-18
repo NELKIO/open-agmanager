@@ -19,6 +19,11 @@ final class ProxyEngine: ObservableObject {
     @Published var isOpenCodeLinked: Bool = false
     @Published var isPiLinked: Bool = false
     @Published var codexAuth: CodexAuthData? = nil
+    @Published var codexAccounts: [CodexAccount] = []
+    @Published var activeCodexAccountId: String? = nil
+    @Published var isSigningInCodex: Bool = false
+    @Published var codexSignInURL: URL? = nil
+    @Published var isRefreshingCodexQuotas: Bool = false
     @Published var codexModels: [CatalogModel] = []
     @Published var banner: ProxyBanner? = nil
     @Published var fetchingProviderIds: Set<String> = []
@@ -36,6 +41,9 @@ final class ProxyEngine: ObservableObject {
     private let logSink: (LogLevel, String) -> Void
     private var latestAccounts: [ManagedAccount] = []
     private var lastCatalogModelIds: [String] = []
+    private var codexOAuthServer: OAuthLoopbackServer?
+    private var codexSignInTask: Task<Void, Never>?
+    private var lastCodexQuotaRefreshAt: Date? = nil
     private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
 
     init(
@@ -51,9 +59,12 @@ final class ProxyEngine: ObservableObject {
         self.logSink = logSink
         let loaded = autoLoad ? store.load() : ProxyConfig()
         let initialCodexModels = autoLoad ? codexStore.loadCachedModels() : []
+        let initialCodexDB = autoLoad ? codexStore.loadDatabase() : CodexAccountsDatabase()
         self.config = loaded
         self.activePort = loaded.port
-        self.codexAuth = autoLoad ? codexStore.loadBestAvailable() : nil
+        self.codexAccounts = initialCodexDB.accounts
+        self.activeCodexAccountId = initialCodexDB.activeAccountId
+        self.codexAuth = initialCodexDB.accounts.first(where: { $0.id == initialCodexDB.activeAccountId })?.auth ?? initialCodexDB.accounts.first?.auth
         self.codexModels = initialCodexModels
         self.server = LocalProxyServer(config: loaded, codexModels: initialCodexModels, codexStore: codexStore)
         self.isClaudeCodeLinked = autoLoad ? ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: loaded.port) : false
@@ -62,6 +73,11 @@ final class ProxyEngine: ObservableObject {
         self.lastCatalogModelIds = loaded.catalogModels(accounts: [], codexModels: initialCodexModels).map(\.id)
 
         self.server.onAccountTokenRefreshed = onAccountTokenRefreshed
+        self.server.onCodexAccountsChanged = { [weak self] in
+            Task { @MainActor [weak self] in
+                self?.syncCodexAccountsFromStore()
+            }
+        }
         self.server.onUnexpectedStop = { [weak self] reason in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -84,8 +100,9 @@ final class ProxyEngine: ObservableObject {
 
         if autoLoad {
             resyncLinkedClients(preserveExistingModel: true)
-            if loaded.codexEnabled && self.codexAuth != nil {
+            if loaded.codexEnabled && !self.codexAccounts.isEmpty {
                 Task { @MainActor [weak self] in
+                    await self?.refreshCodexQuotas(quiet: true)
                     await self?.refreshCodexModels(quiet: true)
                 }
             }
@@ -169,6 +186,7 @@ final class ProxyEngine: ObservableObject {
 
     /// Stops the listener on app quit without clearing `config.autoStart` so the proxy auto-resumes on next launch.
     func shutdownForAppTermination() {
+        cancelCodexSignIn()
         guard isRunning else { return }
         server.stop()
         isRunning = false
@@ -253,8 +271,9 @@ final class ProxyEngine: ObservableObject {
             reassignDefaultTarget()
         }
         persistConfig()
-        if enabled && codexAuth != nil {
+        if enabled && !codexAccounts.isEmpty {
             Task { @MainActor [weak self] in
+                await self?.refreshCodexQuotas(quiet: true)
                 await self?.refreshCodexModels(quiet: true)
             }
         }
@@ -271,8 +290,16 @@ final class ProxyEngine: ObservableObject {
         }
     }
 
+    func syncCodexAccountsFromStore() {
+        let db = codexStore.loadDatabase()
+        codexAccounts = db.accounts
+        activeCodexAccountId = db.activeAccountId
+        codexAuth = db.accounts.first(where: { $0.id == db.activeAccountId })?.auth ?? db.accounts.first?.auth
+    }
+
     func reloadCodexAuth() {
-        codexAuth = codexStore.importFromExternalSources() ?? codexStore.loadBestAvailable()
+        _ = codexStore.importFromExternalSources()
+        syncCodexAccountsFromStore()
         let cached = codexStore.loadCachedModels()
         if !cached.isEmpty && cached != codexModels {
             codexModels = cached
@@ -283,25 +310,171 @@ final class ProxyEngine: ObservableObject {
                 resyncLinkedClients(preserveExistingModel: true)
             }
         }
-        if let auth = codexAuth {
-            flashBanner("Codex token loaded (\(auth.email ?? "ChatGPT"))")
-            logSink(.success, "Native Codex ready (\(auth.email ?? "ChatGPT"))")
+        if !codexAccounts.isEmpty {
+            let count = codexAccounts.count
+            flashBanner("Codex pool synced (\(count) account\(count == 1 ? "" : "s"))")
+            logSink(.success, "Native Codex pool ready (\(count) ChatGPT account\(count == 1 ? "" : "s"))")
             Task { @MainActor [weak self] in
+                await self?.refreshCodexQuotas(quiet: false)
                 await self?.refreshCodexModels(quiet: false)
             }
         } else {
-            flashBanner("Codex auth not found (~/.codex/auth.json)", isError: true)
+            flashBanner("No Codex accounts found — click Add Account or sign in via Codex", isError: true)
             logSink(.warning, "Codex auth not found in ~/.codex/auth.json or ~/.config/claude-code-proxy/codex/auth.json")
         }
     }
 
+    func signInCodexAccount(openBrowser: Bool = true) {
+        if isSigningInCodex { return }
+        let oauthServer = OAuthLoopbackServer(
+            port: CodexAuthStore.oauthCallbackPort,
+            callbackPath: "/auth/callback",
+            redirectHost: "localhost"
+        )
+        do {
+            try oauthServer.start()
+        } catch {
+            let msg = "Could not bind localhost:\(CodexAuthStore.oauthCallbackPort) (\(error.localizedDescription))"
+            flashBanner(msg, isError: true)
+            logSink(.error, "ChatGPT OAuth: \(msg)")
+            return
+        }
+
+        let pkce = CodexPKCESession(redirectURI: oauthServer.redirectURI, state: oauthServer.state)
+        codexOAuthServer = oauthServer
+        codexSignInURL = pkce.authorizeURL
+        isSigningInCodex = true
+        logSink(.step, "Waiting for ChatGPT OAuth sign-in on localhost:\(oauthServer.port)…")
+        if openBrowser {
+            NSWorkspace.shared.open(pkce.authorizeURL)
+        }
+
+        codexSignInTask = Task { @MainActor [weak self] in
+            guard let self else { return }
+            defer {
+                self.codexOAuthServer = nil
+                self.codexSignInURL = nil
+                self.isSigningInCodex = false
+                self.codexSignInTask = nil
+            }
+            do {
+                let code = try await oauthServer.waitForCode(timeoutSeconds: 240)
+                self.logSink(.step, "Exchanging ChatGPT OAuth code…")
+                let auth = try await CodexAuthStore.exchangeOAuthCode(
+                    code: code,
+                    codeVerifier: pkce.codeVerifier,
+                    redirectURI: pkce.redirectURI
+                )
+                let saved = try self.codexStore.upsertAccount(
+                    auth: auth,
+                    quota: nil,
+                    makeActive: self.codexAccounts.isEmpty
+                )
+                self.syncCodexAccountsFromStore()
+                _ = try? await self.codexStore.fetchUsage(forAccountId: saved.id)
+                self.syncCodexAccountsFromStore()
+                let updatedAccount = self.codexAccounts.first(where: { $0.id == saved.id }) ?? saved
+                let label = updatedAccount.displayEmail
+                self.flashBanner("Added ChatGPT account \(label)")
+                self.logSink(.success, "Signed in ChatGPT Codex account \(label) (\(updatedAccount.normalizedPlan ?? "ChatGPT"))")
+                await self.refreshCodexModels(quiet: true)
+            } catch OAuthLoopbackError.cancelled {
+                self.logSink(.info, "ChatGPT OAuth sign-in cancelled")
+            } catch {
+                self.flashBanner("ChatGPT sign-in failed: \(error.localizedDescription)", isError: true)
+                self.logSink(.error, "ChatGPT OAuth failed: \(error.localizedDescription)")
+            }
+        }
+    }
+
+    func cancelCodexSignIn() {
+        codexOAuthServer?.stop()
+        codexSignInTask?.cancel()
+        codexOAuthServer = nil
+        codexSignInTask = nil
+        codexSignInURL = nil
+        isSigningInCodex = false
+    }
+
+    func copyCodexSignInURL() {
+        guard let url = codexSignInURL else { return }
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(url.absoluteString, forType: .string)
+        flashBanner("Copied ChatGPT login URL — paste in Incognito or another browser profile")
+    }
+
+    func refreshCodexQuotasIfStale(minInterval: TimeInterval = 60) async {
+        guard autoLoadEnabled, !codexAccounts.isEmpty, !isRefreshingCodexQuotas else { return }
+        if let last = lastCodexQuotaRefreshAt, Date().timeIntervalSince(last) < minInterval { return }
+        await refreshCodexQuotas(quiet: true)
+    }
+
+    func refreshCodexQuotas(quiet: Bool = false) async {
+        guard autoLoadEnabled, !codexAccounts.isEmpty, !isRefreshingCodexQuotas else { return }
+        isRefreshingCodexQuotas = true
+        defer { isRefreshingCodexQuotas = false }
+        _ = await codexStore.refreshAllQuotas()
+        lastCodexQuotaRefreshAt = Date()
+        syncCodexAccountsFromStore()
+        if !quiet {
+            let readyCount = codexAccounts.filter { $0.isHealthyForUse() }.count
+            logSink(.info, "Refreshed Codex quotas (\(readyCount)/\(codexAccounts.count) ready)")
+        }
+    }
+
+    func refreshCodexQuota(for accountId: String) async {
+        guard autoLoadEnabled else { return }
+        do {
+            _ = try await codexStore.fetchUsage(forAccountId: accountId)
+            syncCodexAccountsFromStore()
+        } catch {
+            syncCodexAccountsFromStore()
+            flashBanner("Codex quota refresh failed: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func setActiveCodexAccount(id: String) {
+        do {
+            try codexStore.setActiveAccount(id: id)
+            syncCodexAccountsFromStore()
+            if let acc = codexAccounts.first(where: { $0.id == id }) {
+                flashBanner("Active ChatGPT account: \(acc.displayEmail)")
+                logSink(.info, "Pinned active Codex account to \(acc.displayEmail)")
+            }
+        } catch {
+            flashBanner("Could not switch Codex account: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func toggleCodexAccountDisabled(id: String) {
+        guard let acc = codexAccounts.first(where: { $0.id == id }) else { return }
+        let nextDisabled = !acc.disabled
+        do {
+            try codexStore.setAccountDisabled(id: id, disabled: nextDisabled)
+            syncCodexAccountsFromStore()
+            logSink(.info, "\(acc.displayEmail) \(nextDisabled ? "paused in" : "resumed in") Codex pool")
+        } catch {
+            flashBanner("Could not update Codex account: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func removeCodexAccount(id: String) {
+        let email = codexAccounts.first(where: { $0.id == id })?.displayEmail ?? id
+        do {
+            try codexStore.removeAccount(id: id)
+            syncCodexAccountsFromStore()
+            flashBanner("Removed ChatGPT account \(email)")
+            logSink(.info, "Removed ChatGPT Codex account \(email)")
+        } catch {
+            flashBanner("Could not remove Codex account: \(error.localizedDescription)", isError: true)
+        }
+    }
+
     func refreshCodexModels(quiet: Bool = true) async {
-        guard autoLoadEnabled, codexAuth != nil, (config.codexEnabled || !quiet) else { return }
+        guard autoLoadEnabled, !codexAccounts.isEmpty, (config.codexEnabled || !quiet) else { return }
         do {
             let fetched = try await codexStore.fetchAvailableModels()
-            if let refreshedAuth = codexStore.loadBestAvailable() {
-                self.codexAuth = refreshedAuth
-            }
+            syncCodexAccountsFromStore()
             guard !fetched.isEmpty else { return }
             let changed = fetched != codexModels
             if changed {

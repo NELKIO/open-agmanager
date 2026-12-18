@@ -387,13 +387,22 @@ enum DemoScreenshotRenderer {
         proxy.isClaudeCodeLinked = false
         proxy.isOpenCodeLinked = true
         proxy.isPiLinked = true
-        proxy.codexAuth = CodexAuthData(
+        let demoCodexAuth = CodexAuthData(
             accessToken: "demo-codex-token",
             refreshToken: "demo-codex-rt",
             expiresAt: Int64(now.timeIntervalSince1970) + 86400,
             accountId: "acct_demo",
             email: "alex.dev@gmail.com"
         )
+        proxy.codexAuth = demoCodexAuth
+        proxy.codexAccounts = [
+            CodexAccount(
+                id: "acct_demo",
+                auth: demoCodexAuth,
+                quota: CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 18, secondaryUsedPercent: 12)
+            )
+        ]
+        proxy.activeCodexAccountId = "acct_demo"
         proxy.syncAccounts(accounts.accounts)
         proxy.recentLogs = [
             ProxyRequestLog(

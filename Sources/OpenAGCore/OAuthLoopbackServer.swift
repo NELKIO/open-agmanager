@@ -14,30 +14,43 @@ public enum OAuthLoopbackError: LocalizedError, Sendable {
         case .cancelled: return "Sign-in cancelled"
         case .timedOut: return "Sign-in timed out"
         case .stateMismatch: return "OAuth state mismatch"
-        case .oauthError(let e): return "Google OAuth error: \(e)"
+        case .oauthError(let e): return "OAuth error: \(e)"
         }
     }
 }
 
-/// Non-blocking ephemeral loopback HTTP server on `127.0.0.1:0` for Google OAuth desktop sign-in.
-/// Safely ignores speculative browser preconnects and `/favicon.ico` requests until `/oauth-callback` arrives.
+/// Non-blocking loopback HTTP server for desktop OAuth sign-in (Google on ephemeral `127.0.0.1:0/oauth-callback`
+/// or ChatGPT/Codex PKCE on `localhost:1455/auth/callback`).
+/// Safely ignores speculative browser preconnects and `/favicon.ico` requests until the configured callback path arrives.
 public final class OAuthLoopbackServer: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.nelkio.openagmanager.oauth", qos: .userInitiated)
     private var listener: NWListener?
+    private var ipv6Listener: NWListener?
     private var continuation: CheckedContinuation<String, Error>?
     private var timeoutWorkItem: DispatchWorkItem?
     private var stopped = false
     private var pendingResult: Result<String, OAuthLoopbackError>?
 
     public private(set) var port: UInt16 = 0
+    public let requestedPort: UInt16
+    public let callbackPath: String
+    public let redirectHost: String
     public let state: String = UUID().uuidString.replacingOccurrences(of: "-", with: "")
 
     public var redirectURI: String {
-        "http://127.0.0.1:\(port)/oauth-callback"
+        "http://\(redirectHost):\(port)\(callbackPath)"
     }
 
-    public init() {}
+    public init(
+        port: UInt16 = 0,
+        callbackPath: String = "/oauth-callback",
+        redirectHost: String = "127.0.0.1"
+    ) {
+        self.requestedPort = port
+        self.callbackPath = callbackPath.hasPrefix("/") ? callbackPath : "/\(callbackPath)"
+        self.redirectHost = redirectHost
+    }
 
     deinit {
         stop()
@@ -55,7 +68,10 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
 
         let params = NWParameters.tcp
         params.allowLocalEndpointReuse = true
-        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: .any)
+        let nwPort: NWEndpoint.Port = requestedPort > 0
+            ? (NWEndpoint.Port(rawValue: requestedPort) ?? .any)
+            : .any
+        params.requiredLocalEndpoint = .hostPort(host: .ipv4(.loopback), port: nwPort)
 
         let newListener: NWListener
         do {
@@ -135,8 +151,24 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
             throw OAuthLoopbackError.bindFailed(errMsg)
         }
 
+        // Best-effort IPv6 loopback listener (`[::1]:port`) when using `localhost` so browsers resolving `::1` first connect immediately.
+        var v6: NWListener? = nil
+        if redirectHost.lowercased() == "localhost", let v6Port = NWEndpoint.Port(rawValue: boundPort) {
+            let v6Params = NWParameters.tcp
+            v6Params.allowLocalEndpointReuse = true
+            v6Params.requiredLocalEndpoint = .hostPort(host: .ipv6(.loopback), port: v6Port)
+            if let l6 = try? NWListener(using: v6Params) {
+                l6.newConnectionHandler = { [weak self] conn in
+                    self?.handleConnection(conn)
+                }
+                l6.start(queue: queue)
+                v6 = l6
+            }
+        }
+
         lock.lock()
         self.listener = newListener
+        self.ipv6Listener = v6
         self.port = boundPort
         lock.unlock()
     }
@@ -184,6 +216,8 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         timeoutWorkItem = nil
         let activeListener = listener
         listener = nil
+        let activeV6 = ipv6Listener
+        ipv6Listener = nil
         if cont == nil && !stopped {
             pendingResult = result
         }
@@ -191,6 +225,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         lock.unlock()
 
         activeListener?.cancel()
+        activeV6?.cancel()
 
         if let cont {
             switch result {
@@ -260,7 +295,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         let cleanPath = rawPath.components(separatedBy: "?").first ?? rawPath
 
         // Ignore browser auxiliary requests like /favicon.ico without terminating the OAuth flow
-        if cleanPath != "/oauth-callback" {
+        if cleanPath != callbackPath {
             let body = "Not Found"
             let resp = "HTTP/1.1 404 Not Found\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
             conn.send(content: Data(resp.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in

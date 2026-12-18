@@ -1,6 +1,8 @@
+import CryptoKit
 import Foundation
+import Security
 
-// MARK: - Codex OAuth Storage & Token Refresh
+// MARK: - Codex OAuth Storage, Multi-Account Pool, PKCE Login & Quota Tracking
 
 public struct CodexAuthData: Codable, Equatable, Sendable {
     public var accessToken: String
@@ -27,6 +29,272 @@ public struct CodexAuthData: Codable, Equatable, Sendable {
         let now = Int64(Date().timeIntervalSince1970)
         return accessToken.isEmpty || expiresAt <= now + 300
     }
+
+    /// Stable canonical identifier for deduplicating accounts across imports and logins.
+    public var canonicalAccountKey: String {
+        if let acct = accountId?.trimmingCharacters(in: .whitespacesAndNewlines), !acct.isEmpty {
+            return acct.lowercased()
+        }
+        if let em = email?.trimmingCharacters(in: .whitespacesAndNewlines), !em.isEmpty {
+            return em.lowercased()
+        }
+        return "codex-\(accessToken.prefix(16))"
+    }
+}
+
+public struct CodexQuotaSnapshot: Codable, Equatable, Sendable {
+    public var planType: String?
+    public var allowed: Bool
+    public var limitReached: Bool
+    public var primaryUsedPercent: Int? // 5h window (0...100)
+    public var primaryResetAt: Int64? // Unix seconds
+    public var secondaryUsedPercent: Int? // 7d window (0...100)
+    public var secondaryResetAt: Int64? // Unix seconds
+    public var lastUpdated: Int64 // Unix seconds
+
+    public init(
+        planType: String? = nil,
+        allowed: Bool = true,
+        limitReached: Bool = false,
+        primaryUsedPercent: Int? = nil,
+        primaryResetAt: Int64? = nil,
+        secondaryUsedPercent: Int? = nil,
+        secondaryResetAt: Int64? = nil,
+        lastUpdated: Int64 = Int64(Date().timeIntervalSince1970)
+    ) {
+        self.planType = planType
+        self.allowed = allowed
+        self.limitReached = limitReached
+        self.primaryUsedPercent = primaryUsedPercent
+        self.primaryResetAt = primaryResetAt
+        self.secondaryUsedPercent = secondaryUsedPercent
+        self.secondaryResetAt = secondaryResetAt
+        self.lastUpdated = lastUpdated
+    }
+
+    public func primaryRemainingPercent(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Int? {
+        guard let used = primaryUsedPercent else { return nil }
+        if let resetAt = primaryResetAt, resetAt > 0, now >= resetAt {
+            return 100
+        }
+        return max(0, min(100, 100 - used))
+    }
+
+    public func secondaryRemainingPercent(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Int? {
+        guard let used = secondaryUsedPercent else { return nil }
+        if let resetAt = secondaryResetAt, resetAt > 0, now >= resetAt {
+            return 100
+        }
+        return max(0, min(100, 100 - used))
+    }
+
+    public func effectiveRemainingPercent(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Int {
+        if isExhausted(now: now) { return 0 }
+        let p = primaryRemainingPercent(now: now)
+        let s = secondaryRemainingPercent(now: now)
+        switch (p, s) {
+        case (let a?, let b?): return min(a, b)
+        case (let a?, nil): return a
+        case (nil, let b?): return b
+        case (nil, nil): return allowed && !limitReached ? 100 : 0
+        }
+    }
+
+    public func nextBlockingResetAt(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Int64? {
+        var resets: [Int64] = []
+        if let p = primaryRemainingPercent(now: now), p == 0, let r = primaryResetAt, r > now {
+            resets.append(r)
+        }
+        if let s = secondaryRemainingPercent(now: now), s == 0, let r = secondaryResetAt, r > now {
+            resets.append(r)
+        }
+        if resets.isEmpty && (limitReached || !allowed) {
+            if let r = primaryResetAt, r > now { resets.append(r) }
+            if let r = secondaryResetAt, r > now { resets.append(r) }
+        }
+        return resets.max()
+    }
+
+    public func isExhausted(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
+        if let p = primaryRemainingPercent(now: now), p == 0 {
+            return true
+        }
+        if let s = secondaryRemainingPercent(now: now), s == 0 {
+            return true
+        }
+        if limitReached || !allowed {
+            // If we have future reset timestamps, or no reset timestamp at all (and snapshot is < 5h old), treat as exhausted
+            let hasFutureReset = (primaryResetAt.map { $0 > now } ?? false) || (secondaryResetAt.map { $0 > now } ?? false)
+            let hasAnyReset = (primaryResetAt ?? 0) > 0 || (secondaryResetAt ?? 0) > 0
+            if hasFutureReset { return true }
+            if !hasAnyReset && (now - lastUpdated) < 18_000 { return true }
+        }
+        return false
+    }
+}
+
+public struct CodexAccount: Codable, Identifiable, Equatable, Sendable {
+    public var id: String
+    public var auth: CodexAuthData
+    public var quota: CodexQuotaSnapshot?
+    public var disabled: Bool
+    public var cooldownUntil: Int64? // Unix seconds (set on 429 / usage limit)
+    public var lastError: String?
+    public var lastUsed: Int64?
+
+    public init(
+        id: String? = nil,
+        auth: CodexAuthData,
+        quota: CodexQuotaSnapshot? = nil,
+        disabled: Bool = false,
+        cooldownUntil: Int64? = nil,
+        lastError: String? = nil,
+        lastUsed: Int64? = nil
+    ) {
+        self.id = id ?? auth.canonicalAccountKey
+        self.auth = auth
+        self.quota = quota
+        self.disabled = disabled
+        self.cooldownUntil = cooldownUntil
+        self.lastError = lastError
+        self.lastUsed = lastUsed
+    }
+
+    public var displayEmail: String {
+        if let email = auth.email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty {
+            return email
+        }
+        if let acct = auth.accountId?.trimmingCharacters(in: .whitespacesAndNewlines), !acct.isEmpty {
+            return "ChatGPT (\(acct.prefix(8)))"
+        }
+        return "ChatGPT"
+    }
+
+    public var normalizedPlan: String? {
+        guard let raw = quota?.planType?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return nil
+        }
+        return raw.uppercased()
+    }
+
+    public var tierScore: Int {
+        switch normalizedPlan {
+        case "PRO": return 1200
+        case "TEAM", "ENTERPRISE", "EDU": return 1100
+        case "PLUS": return 1000
+        case "FREE": return 200
+        default: return 800
+        }
+    }
+
+    public func isInCooldown(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
+        if let cd = cooldownUntil, cd > now { return true }
+        return false
+    }
+
+    public func isQuotaExhausted(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
+        quota?.isExhausted(now: now) ?? false
+    }
+
+    public func effectiveRemainingPercent(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Int {
+        if isInCooldown(now: now) { return 0 }
+        return quota?.effectiveRemainingPercent(now: now) ?? 100
+    }
+
+    public func nextResetAt(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Int64? {
+        let qReset = quota?.nextBlockingResetAt(now: now)
+        let cd = (cooldownUntil ?? 0) > now ? cooldownUntil : nil
+        switch (qReset, cd) {
+        case (let a?, let b?): return max(a, b)
+        case (let a?, nil): return a
+        case (nil, let b?): return b
+        case (nil, nil): return nil
+        }
+    }
+
+    public func isHealthyForUse(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
+        !disabled && !auth.accessToken.isEmpty && !isInCooldown(now: now) && !isQuotaExhausted(now: now)
+    }
+
+    public func matchesIdentity(of otherAuth: CodexAuthData) -> Bool {
+        if let a = auth.accountId?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty,
+           let b = otherAuth.accountId?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
+            return a.caseInsensitiveCompare(b) == .orderedSame
+        }
+        if let a = auth.email?.trimmingCharacters(in: .whitespacesAndNewlines), !a.isEmpty,
+           let b = otherAuth.email?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
+            return a.caseInsensitiveCompare(b) == .orderedSame
+        }
+        return id.caseInsensitiveCompare(otherAuth.canonicalAccountKey) == .orderedSame
+    }
+}
+
+public struct CodexAccountsDatabase: Codable, Equatable, Sendable {
+    public var version: Int
+    public var activeAccountId: String?
+    public var accounts: [CodexAccount]
+
+    public init(version: Int = 1, activeAccountId: String? = nil, accounts: [CodexAccount] = []) {
+        self.version = version
+        self.activeAccountId = activeAccountId
+        self.accounts = accounts
+    }
+}
+
+/// PKCE OAuth 2.0 helper for signing into additional ChatGPT Plus/Pro accounts in a browser
+/// without touching `~/.codex/auth.json` or logging out of Codex Desktop.
+public struct CodexPKCESession: Sendable {
+    public let codeVerifier: String
+    public let codeChallenge: String
+    public let redirectURI: String
+    public let state: String
+    public let authorizeURL: URL
+
+    public init(redirectURI: String, state: String) {
+        let verifier = Self.generateCodeVerifier()
+        let challenge = Self.computeS256Challenge(for: verifier)
+        self.codeVerifier = verifier
+        self.codeChallenge = challenge
+        self.redirectURI = redirectURI
+        self.state = state
+
+        var comps = URLComponents(string: "https://auth.openai.com/oauth/authorize")!
+        comps.queryItems = [
+            URLQueryItem(name: "response_type", value: "code"),
+            URLQueryItem(name: "client_id", value: CodexAuthStore.clientID),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "scope", value: "openid profile email offline_access"),
+            URLQueryItem(name: "code_challenge", value: challenge),
+            URLQueryItem(name: "code_challenge_method", value: "S256"),
+            URLQueryItem(name: "id_token_add_organizations", value: "true"),
+            URLQueryItem(name: "codex_cli_simplified_flow", value: "true"),
+            URLQueryItem(name: "originator", value: "codex_cli_rs"),
+            URLQueryItem(name: "prompt", value: "login"),
+            URLQueryItem(name: "state", value: state)
+        ]
+        self.authorizeURL = comps.url!
+    }
+
+    public static func generateCodeVerifier() -> String {
+        var bytes = [UInt8](repeating: 0, count: 32)
+        let status = SecRandomCopyBytes(kSecRandomDefault, bytes.count, &bytes)
+        if status != errSecSuccess {
+            for i in bytes.indices { bytes[i] = UInt8.random(in: 0...255) }
+        }
+        return base64URLEncode(Data(bytes))
+    }
+
+    public static func computeS256Challenge(for verifier: String) -> String {
+        let digest = SHA256.hash(data: Data(verifier.utf8))
+        return base64URLEncode(Data(digest))
+    }
+
+    private static func base64URLEncode(_ data: Data) -> String {
+        data.base64EncodedString()
+            .replacingOccurrences(of: "+", with: "-")
+            .replacingOccurrences(of: "/", with: "_")
+            .replacingOccurrences(of: "=", with: "")
+    }
 }
 
 public enum CodexError: LocalizedError, Sendable {
@@ -37,7 +305,7 @@ public enum CodexError: LocalizedError, Sendable {
     public var errorDescription: String? {
         switch self {
         case .notAuthenticated:
-            return "Codex OAuth token not found (~/.codex/auth.json or ~/.config/claude-code-proxy/codex/auth.json)"
+            return "Codex OAuth token not found — sign in with ChatGPT or import ~/.codex/auth.json"
         case .refreshFailed(let msg):
             return "Codex token refresh failed: \(msg)"
         case .httpError(let status, let msg):
@@ -48,13 +316,16 @@ public enum CodexError: LocalizedError, Sendable {
 
 public final class CodexAuthStore: @unchecked Sendable {
     public static let clientID = "app_EMoamEEZ73f0CkXaXp7hrann"
+    public static let oauthCallbackPort: UInt16 = 1455
     public static let tokenEndpoint = URL(string: "https://auth.openai.com/oauth/token")!
     public static let responsesEndpoint = URL(string: "https://chatgpt.com/backend-api/codex/responses")!
     public static let modelsEndpoint = URL(string: "https://chatgpt.com/backend-api/codex/models?client_version=0.177.3")!
+    public static let usageEndpoint = URL(string: "https://chatgpt.com/backend-api/wham/usage")!
 
     private let lock = NSLock()
-    private var inFlightRefreshTask: Task<CodexAuthData, Error>?
+    private var inFlightRefreshTasks: [String: Task<CodexAuthData, Error>] = [:]
     public let fileURL: URL
+    public let accountsFileURL: URL
     public let modelsFileURL: URL
     private let homeDirectory: URL
 
@@ -69,16 +340,26 @@ public final class CodexAuthStore: @unchecked Sendable {
         SystemOps.appSupportDirectory.appendingPathComponent("codex_auth.json")
     }
 
+    public static var defaultAccountsFileURL: URL {
+        SystemOps.appSupportDirectory.appendingPathComponent("codex_accounts.json")
+    }
+
     public static var defaultModelsFileURL: URL {
         SystemOps.appSupportDirectory.appendingPathComponent("codex_models.json")
     }
 
     public init(
         fileURL: URL = CodexAuthStore.defaultFileURL,
+        accountsFileURL: URL? = nil,
         modelsFileURL: URL? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) {
         self.fileURL = fileURL
+        if let accountsFileURL {
+            self.accountsFileURL = accountsFileURL
+        } else {
+            self.accountsFileURL = fileURL.deletingLastPathComponent().appendingPathComponent("codex_accounts.json")
+        }
         if let modelsFileURL {
             self.modelsFileURL = modelsFileURL
         } else {
@@ -87,78 +368,293 @@ public final class CodexAuthStore: @unchecked Sendable {
         self.homeDirectory = homeDirectory
     }
 
+    // MARK: - Multi-Account Pool Management
+
+    public func loadDatabase() -> CodexAccountsDatabase {
+        lock.lock()
+        defer { lock.unlock() }
+        return loadOrMigrateDatabaseLocked()
+    }
+
+    public func loadAccounts() -> [CodexAccount] {
+        loadDatabase().accounts
+    }
+
+    public func activeAccountId() -> String? {
+        loadDatabase().activeAccountId
+    }
+
+    /// Returns enabled accounts ordered for proxy routing:
+    /// 1. Sticky `activeAccountId` first (if healthy) to preserve OpenAI prompt caching without ping-ponging.
+    /// 2. Other healthy accounts ordered by tier (`pro > team > plus > free`), then remaining quota (min 5h/7d), then 5h quota.
+    /// 3. If ALL enabled accounts are currently in cooldown or 0%, returns the single account with the earliest reset time as a fallback probe.
+    public func rankedCandidateAccounts(now: Int64 = Int64(Date().timeIntervalSince1970)) -> [CodexAccount] {
+        let db = loadDatabase()
+        return Self.rankAccounts(db.accounts, activeAccountId: db.activeAccountId, now: now)
+    }
+
+    public static func rankAccounts(
+        _ accounts: [CodexAccount],
+        activeAccountId: String?,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> [CodexAccount] {
+        let enabled = accounts.filter { !$0.disabled && !$0.auth.accessToken.isEmpty }
+        guard !enabled.isEmpty else { return [] }
+
+        let healthy = enabled.filter { $0.isHealthyForUse(now: now) }
+        if !healthy.isEmpty {
+            let sorted = healthy.sorted { a, b in
+                let aSticky = (activeAccountId != nil && a.id == activeAccountId)
+                let bSticky = (activeAccountId != nil && b.id == activeAccountId)
+                if aSticky != bSticky { return aSticky }
+                if a.tierScore != b.tierScore { return a.tierScore > b.tierScore }
+                let ra = a.effectiveRemainingPercent(now: now)
+                let rb = b.effectiveRemainingPercent(now: now)
+                if ra != rb { return ra > rb }
+                let pa = a.quota?.primaryRemainingPercent(now: now) ?? 100
+                let pb = b.quota?.primaryRemainingPercent(now: now) ?? 100
+                if pa != pb { return pa > pb }
+                return a.displayEmail.localizedCaseInsensitiveCompare(b.displayEmail) == .orderedAscending
+            }
+            return sorted
+        }
+
+        // All enabled accounts are exhausted/in cooldown: return the one whose reset is soonest (or least stale)
+        let fallback = enabled.sorted { a, b in
+            let ra = a.nextResetAt(now: now) ?? Int64.max
+            let rb = b.nextResetAt(now: now) ?? Int64.max
+            if ra != rb { return ra < rb }
+            return a.displayEmail.localizedCaseInsensitiveCompare(b.displayEmail) == .orderedAscending
+        }
+        return Array(fallback.prefix(1))
+    }
+
+    @discardableResult
+    public func upsertAccount(
+        auth: CodexAuthData,
+        quota: CodexQuotaSnapshot? = nil,
+        makeActive: Bool = false
+    ) throws -> CodexAccount {
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        let saved = upsertLocked(auth: auth, quota: quota, makeActive: makeActive, into: &db)
+        try saveDatabaseLocked(db)
+        if db.activeAccountId == saved.id || db.accounts.count == 1 {
+            try? saveLegacyLocked(saved.auth)
+        }
+        return saved
+    }
+
+    public func removeAccount(id: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        db.accounts.removeAll { $0.id == id }
+        if db.activeAccountId == id {
+            db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id ?? db.accounts.first?.id
+        }
+        try saveDatabaseLocked(db)
+        if let active = db.accounts.first(where: { $0.id == db.activeAccountId }) ?? db.accounts.first {
+            try? saveLegacyLocked(active.auth)
+        } else {
+            try? FileManager.default.removeItem(at: fileURL)
+        }
+    }
+
+    public func setAccountDisabled(id: String, disabled: Bool) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        guard let idx = db.accounts.firstIndex(where: { $0.id == id }) else { return }
+        db.accounts[idx].disabled = disabled
+        if disabled && db.activeAccountId == id {
+            db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id
+        } else if !disabled && db.activeAccountId == nil {
+            db.activeAccountId = id
+        }
+        try saveDatabaseLocked(db)
+    }
+
+    public func setActiveAccount(id: String) throws {
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        guard let acc = db.accounts.first(where: { $0.id == id }) else { return }
+        db.activeAccountId = acc.id
+        try saveDatabaseLocked(db)
+        try? saveLegacyLocked(acc.auth)
+    }
+
+    public func recordSuccess(
+        accountId: String,
+        quotaUpdate: CodexQuotaSnapshot? = nil,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        db.accounts[idx].lastUsed = now
+        db.accounts[idx].lastError = nil
+        if let cd = db.accounts[idx].cooldownUntil, cd <= now {
+            db.accounts[idx].cooldownUntil = nil
+        }
+        if let q = quotaUpdate {
+            db.accounts[idx].quota = q
+            if q.isExhausted(now: now), let r = q.nextBlockingResetAt(now: now) {
+                db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, r)
+            }
+        }
+        if !db.accounts[idx].disabled {
+            db.activeAccountId = accountId
+        }
+        try? saveDatabaseLocked(db)
+    }
+
+    public func recordRateLimit(
+        accountId: String,
+        resetAt: Int64?,
+        error: String,
+        quotaUpdate: CodexQuotaSnapshot? = nil,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) {
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        let fallbackCooldown = now + 300 // 5m fallback if server gave no reset timestamp
+        let effectiveReset = max(resetAt ?? fallbackCooldown, now + 15)
+        db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, effectiveReset)
+        db.accounts[idx].lastError = String(error.prefix(180))
+        if var q = quotaUpdate ?? db.accounts[idx].quota {
+            q.limitReached = true
+            q.allowed = false
+            q.lastUpdated = now
+            if q.primaryResetAt == nil || (q.primaryResetAt ?? 0) <= now {
+                q.primaryResetAt = effectiveReset
+            }
+            db.accounts[idx].quota = q
+        } else {
+            db.accounts[idx].quota = CodexQuotaSnapshot(
+                allowed: false,
+                limitReached: true,
+                primaryUsedPercent: 100,
+                primaryResetAt: effectiveReset,
+                lastUpdated: now
+            )
+        }
+        // Automatically move sticky pointer to the next healthy account if one exists
+        if db.activeAccountId == accountId,
+           let next = Self.rankAccounts(db.accounts, activeAccountId: nil, now: now).first(where: { $0.id != accountId && $0.isHealthyForUse(now: now) }) {
+            db.activeAccountId = next.id
+        }
+        try? saveDatabaseLocked(db)
+    }
+
+    public func recordAuthError(accountId: String, error: String) {
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        db.accounts[idx].lastError = String(error.prefix(180))
+        try? saveDatabaseLocked(db)
+    }
+
+    public func updateQuota(accountId: String, quota: CodexQuotaSnapshot, now: Int64 = Int64(Date().timeIntervalSince1970)) {
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        db.accounts[idx].quota = quota
+        if quota.isExhausted(now: now) {
+            if let r = quota.nextBlockingResetAt(now: now) {
+                db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, r)
+            }
+        } else {
+            db.accounts[idx].cooldownUntil = nil
+            db.accounts[idx].lastError = nil
+        }
+        try? saveDatabaseLocked(db)
+    }
+
+    // MARK: - Backward-Compatible Single-Account APIs
+
     public func loadBestAvailable() -> CodexAuthData? {
         lock.lock()
         defer { lock.unlock() }
-
-        let existingOwn = readOwnFileLocked()
-        var candidates: [CodexAuthData] = []
-        if let own = existingOwn {
-            candidates.append(own)
+        let db = loadOrMigrateDatabaseLocked()
+        if let activeId = db.activeAccountId,
+           let acc = db.accounts.first(where: { $0.id == activeId }) {
+            return acc.auth
         }
-        if let ccp = Self.parseCCPAuthFile(homeDirectory.appendingPathComponent(".config/claude-code-proxy/codex/auth.json")) {
-            candidates.append(ccp)
-        }
-        if let cli = Self.parseCodexCLIAuthFile(homeDirectory.appendingPathComponent(".codex/auth.json")) {
-            candidates.append(cli)
-        }
-        guard var best = candidates.max(by: { a, b in
-            if a.expiresAt != b.expiresAt { return a.expiresAt < b.expiresAt }
-            return a.refreshToken.isEmpty && !b.refreshToken.isEmpty
-        }) else {
-            return nil
-        }
-        // Never overwrite a valid saved refreshToken with an empty one from an external source
-        if best.refreshToken.isEmpty,
-           let fallbackRefresh = candidates.first(where: { !$0.refreshToken.isEmpty })?.refreshToken {
-            best.refreshToken = fallbackRefresh
-        }
-        // Persist best candidate into our own store if ours was missing or older
-        if (existingOwn?.expiresAt ?? -1) < best.expiresAt || (existingOwn?.refreshToken.isEmpty == true && !best.refreshToken.isEmpty) {
-            try? saveLocked(best)
-        }
-        return best
+        return db.accounts.first?.auth
     }
 
+    @discardableResult
     public func importFromExternalSources() -> CodexAuthData? {
         lock.lock()
         defer { lock.unlock() }
 
-        var candidates: [CodexAuthData] = []
+        var external: [CodexAuthData] = []
         if let ccp = Self.parseCCPAuthFile(homeDirectory.appendingPathComponent(".config/claude-code-proxy/codex/auth.json")) {
-            candidates.append(ccp)
+            external.append(ccp)
         }
         if let cli = Self.parseCodexCLIAuthFile(homeDirectory.appendingPathComponent(".codex/auth.json")) {
-            candidates.append(cli)
+            external.append(cli)
         }
-        guard let best = candidates.max(by: { $0.expiresAt < $1.expiresAt }) else {
-            return nil
+        guard !external.isEmpty else {
+            return loadOrMigrateDatabaseLocked().accounts.first?.auth
         }
-        try? saveLocked(best)
-        return best
+
+        var db = loadOrMigrateDatabaseLocked()
+        var lastImported: CodexAccount?
+        for item in external {
+            lastImported = upsertLocked(auth: item, quota: nil, makeActive: db.accounts.isEmpty, into: &db)
+        }
+        try? saveDatabaseLocked(db)
+        if let active = db.accounts.first(where: { $0.id == db.activeAccountId }) ?? lastImported {
+            try? saveLegacyLocked(active.auth)
+            return active.auth
+        }
+        return lastImported?.auth
     }
 
     public func save(_ auth: CodexAuthData) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        try saveLocked(auth)
+        _ = try upsertAccount(auth: auth, quota: nil, makeActive: false)
     }
 
-    /// Ensures a fresh Codex OAuth access token using single-flight refresh coalescing so concurrent requests
-    /// never race on OpenAI's single-use rotating refresh tokens.
+    /// Ensures a fresh Codex OAuth access token for the best/active account (backward-compatible helper).
     public func ensureFreshAuth(forceRefresh: Bool = false) async throws -> CodexAuthData {
-        if let existingTask = lock.withLock({ inFlightRefreshTask }) {
+        let candidates = rankedCandidateAccounts()
+        guard let first = candidates.first ?? loadAccounts().first else {
+            throw CodexError.notAuthenticated
+        }
+        return try await ensureFreshAuth(forAccountId: first.id, forceRefresh: forceRefresh)
+    }
+
+    /// Ensures a fresh Codex OAuth access token for a specific account using per-account single-flight coalescing
+    /// so concurrent requests never race on OpenAI's single-use rotating refresh tokens.
+    public func ensureFreshAuth(forAccountId accountId: String, forceRefresh: Bool = false) async throws -> CodexAuthData {
+        if let existingTask = lock.withLock({ inFlightRefreshTasks[accountId] }) {
             return try await existingTask.value
         }
 
-        guard let current = loadBestAvailable() else {
+        let currentAccount: CodexAccount? = lock.withLock {
+            let db = loadOrMigrateDatabaseLocked()
+            return db.accounts.first(where: { $0.id == accountId })
+        }
+        guard let account = currentAccount else {
             throw CodexError.notAuthenticated
         }
-        if !forceRefresh && !current.isExpiredOrExpiringSoon {
-            return current
+        if !forceRefresh && !account.auth.isExpiredOrExpiringSoon {
+            return account.auth
         }
-        guard !current.refreshToken.isEmpty else {
-            throw CodexError.refreshFailed("Missing refresh_token")
+
+        // Before spending a rotating refresh token, check if Codex Desktop/CLI already refreshed this exact same account in ~/.codex/auth.json
+        if let fresherExternal = adoptNewerExternalTokenIfSameAccount(forAccountId: accountId),
+           !forceRefresh && !fresherExternal.isExpiredOrExpiringSoon {
+            return fresherExternal
         }
 
         enum Resolution {
@@ -167,23 +663,44 @@ public final class CodexAuthStore: @unchecked Sendable {
         }
 
         let resolution: Resolution = lock.withLock {
-            if let existingTask = inFlightRefreshTask {
+            if let existingTask = inFlightRefreshTasks[accountId] {
                 return .task(existingTask)
             }
-            let latest = readOwnFileLocked() ?? current
+            let db = loadOrMigrateDatabaseLocked()
+            let latest = db.accounts.first(where: { $0.id == accountId })?.auth ?? account.auth
             if !forceRefresh && !latest.isExpiredOrExpiringSoon {
                 return .immediate(latest)
             }
-            let seed = latest.refreshToken.isEmpty ? current : latest
+            let seed = latest.refreshToken.isEmpty ? account.auth : latest
             let newTask = Task<CodexAuthData, Error> {
                 defer {
-                    self.clearInFlightRefreshTask()
+                    self.clearInFlightRefreshTask(for: accountId)
                 }
-                let refreshed = try await Self.refreshOAuthToken(seed)
-                try self.save(refreshed)
-                return refreshed
+                guard !seed.refreshToken.isEmpty else {
+                    throw CodexError.refreshFailed("Missing refresh_token")
+                }
+                do {
+                    let refreshed = try await Self.refreshOAuthToken(seed)
+                    _ = try self.upsertAccount(auth: refreshed, quota: nil, makeActive: false)
+                    self.syncBackToCodexCLIIfSameAccount(refreshed)
+                    return refreshed
+                } catch {
+                    // Fallback: if Codex Desktop rotated the refresh token concurrently, adopt the newer ~/.codex/auth.json token
+                    if let adopted = self.adoptNewerExternalTokenIfSameAccount(forAccountId: accountId),
+                       adopted.refreshToken != seed.refreshToken {
+                        if !adopted.isExpiredOrExpiringSoon {
+                            return adopted
+                        }
+                        let retried = try await Self.refreshOAuthToken(adopted)
+                        _ = try self.upsertAccount(auth: retried, quota: nil, makeActive: false)
+                        self.syncBackToCodexCLIIfSameAccount(retried)
+                        return retried
+                    }
+                    self.recordAuthError(accountId: accountId, error: error.localizedDescription)
+                    throw error
+                }
             }
-            inFlightRefreshTask = newTask
+            inFlightRefreshTasks[accountId] = newTask
             return .task(newTask)
         }
 
@@ -195,10 +712,104 @@ public final class CodexAuthStore: @unchecked Sendable {
         }
     }
 
-    private func clearInFlightRefreshTask() {
+    private func clearInFlightRefreshTask(for accountId: String) {
         lock.withLock {
-            inFlightRefreshTask = nil
+            _ = inFlightRefreshTasks.removeValue(forKey: accountId)
         }
+    }
+
+    private func adoptNewerExternalTokenIfSameAccount(forAccountId accountId: String) -> CodexAuthData? {
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return nil }
+        let existing = db.accounts[idx]
+
+        let externalCandidates = [
+            Self.parseCodexCLIAuthFile(homeDirectory.appendingPathComponent(".codex/auth.json")),
+            Self.parseCCPAuthFile(homeDirectory.appendingPathComponent(".config/claude-code-proxy/codex/auth.json"))
+        ].compactMap { $0 }.filter { existing.matchesIdentity(of: $0) }
+
+        guard let newest = externalCandidates.max(by: { $0.expiresAt < $1.expiresAt }),
+              newest.expiresAt > existing.auth.expiresAt || newest.refreshToken != existing.auth.refreshToken else {
+            return nil
+        }
+        var merged = newest
+        if merged.refreshToken.isEmpty { merged.refreshToken = existing.auth.refreshToken }
+        if merged.email == nil { merged.email = existing.auth.email }
+        if merged.accountId == nil { merged.accountId = existing.auth.accountId }
+        db.accounts[idx].auth = merged
+        try? saveDatabaseLocked(db)
+        return merged
+    }
+
+    /// Keeps `~/.codex/auth.json` in sync ONLY when it already belongs to the exact same ChatGPT account,
+    /// preventing Codex Desktop from seeing a stale single-use refresh token while never switching its account.
+    private func syncBackToCodexCLIIfSameAccount(_ refreshed: CodexAuthData) {
+        let cliURL = homeDirectory.appendingPathComponent(".codex/auth.json")
+        guard let data = try? Data(contentsOf: cliURL),
+              var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              var tokens = obj["tokens"] as? [String: Any],
+              let cliAuth = Self.parseCodexCLIAuthData(data),
+              let a = cliAuth.accountId, !a.isEmpty,
+              let b = refreshed.accountId, !b.isEmpty,
+              a.caseInsensitiveCompare(b) == .orderedSame,
+              refreshed.expiresAt > cliAuth.expiresAt else {
+            return
+        }
+        tokens["access_token"] = refreshed.accessToken
+        if !refreshed.refreshToken.isEmpty {
+            tokens["refresh_token"] = refreshed.refreshToken
+        }
+        obj["tokens"] = tokens
+        if let updated = try? JSONSerialization.data(withJSONObject: obj, options: [.prettyPrinted, .sortedKeys]) {
+            try? SystemOps.atomicReplace(path: cliURL.path, data: updated, mode: 0o600)
+        }
+    }
+
+    // MARK: - OAuth PKCE Exchange & Token Refresh
+
+    public static func exchangeOAuthCode(
+        code: String,
+        codeVerifier: String,
+        redirectURI: String
+    ) async throws -> CodexAuthData {
+        var comps = URLComponents()
+        comps.queryItems = [
+            URLQueryItem(name: "grant_type", value: "authorization_code"),
+            URLQueryItem(name: "code", value: code),
+            URLQueryItem(name: "redirect_uri", value: redirectURI),
+            URLQueryItem(name: "client_id", value: clientID),
+            URLQueryItem(name: "code_verifier", value: codeVerifier)
+        ]
+        let formBody = comps.percentEncodedQuery ?? ""
+        var req = URLRequest(url: tokenEndpoint)
+        req.httpMethod = "POST"
+        req.setValue("application/x-www-form-urlencoded", forHTTPHeaderField: "Content-Type")
+        req.setValue("application/json", forHTTPHeaderField: "Accept")
+        req.httpBody = Data(formBody.utf8)
+
+        let (data, resp) = try await session.data(for: req)
+        let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+        guard (200..<300).contains(status),
+              let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+              let access = obj["access_token"] as? String, !access.isEmpty else {
+            let errText = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+            throw CodexError.refreshFailed(String(errText.prefix(240)))
+        }
+        let refresh = (obj["refresh_token"] as? String) ?? ""
+        let idToken = obj["id_token"] as? String
+        let expiresIn = (obj["expires_in"] as? NSNumber)?.int64Value ?? 3600
+        let accessMeta = decodeJWTMetadata(access)
+        let idMeta = idToken.map { decodeJWTMetadata($0) }
+        let expiresAt = accessMeta.exp ?? (Int64(Date().timeIntervalSince1970) + expiresIn)
+        return CodexAuthData(
+            accessToken: access,
+            refreshToken: refresh,
+            expiresAt: expiresAt,
+            accountId: accessMeta.accountId ?? idMeta?.accountId,
+            email: accessMeta.email ?? idMeta?.email
+        )
     }
 
     public static func refreshOAuthToken(_ current: CodexAuthData) async throws -> CodexAuthData {
@@ -221,16 +832,180 @@ public final class CodexAuthStore: @unchecked Sendable {
             throw CodexError.refreshFailed(String(errText.prefix(220)))
         }
         let newRefresh = (obj["refresh_token"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? current.refreshToken
+        let idToken = obj["id_token"] as? String
         let expiresIn = (obj["expires_in"] as? NSNumber)?.int64Value ?? 3600
         let jwtMeta = decodeJWTMetadata(access)
+        let idMeta = idToken.map { decodeJWTMetadata($0) }
         let expiresAt = jwtMeta.exp ?? (Int64(Date().timeIntervalSince1970) + expiresIn)
         return CodexAuthData(
             accessToken: access,
             refreshToken: newRefresh,
             expiresAt: expiresAt,
-            accountId: jwtMeta.accountId ?? current.accountId,
-            email: jwtMeta.email ?? current.email
+            accountId: jwtMeta.accountId ?? idMeta?.accountId ?? current.accountId,
+            email: jwtMeta.email ?? idMeta?.email ?? current.email
         )
+    }
+
+    // MARK: - Live Quota Fetching (`chatgpt.com/backend-api/wham/usage`) & Header Parsers
+
+    @discardableResult
+    public func fetchUsage(forAccountId accountId: String) async throws -> CodexQuotaSnapshot {
+        var auth = try await ensureFreshAuth(forAccountId: accountId)
+        for attempt in 0..<2 {
+            var req = URLRequest(url: Self.usageEndpoint)
+            req.httpMethod = "GET"
+            req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("codex_cli_rs/0.177.3 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
+            req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+            if let acct = auth.accountId, !acct.isEmpty {
+                req.setValue(acct, forHTTPHeaderField: "chatgpt-account-id")
+            }
+
+            let (data, resp) = try await Self.session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
+                auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true)
+                continue
+            }
+            guard (200..<300).contains(status) else {
+                let msg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+                throw CodexError.httpError(status: status, message: String(msg.prefix(200)))
+            }
+            guard let parsed = Self.parseWhamUsageJSON(data) else {
+                throw CodexError.httpError(status: status, message: "Malformed wham/usage payload")
+            }
+            updateQuota(accountId: accountId, quota: parsed.quota)
+            // Backfill missing email/accountId from wham/usage response if JWT lacked them
+            if (auth.email == nil && parsed.email != nil) || (auth.accountId == nil && parsed.accountId != nil) {
+                var enriched = auth
+                enriched.email = enriched.email ?? parsed.email
+                enriched.accountId = enriched.accountId ?? parsed.accountId
+                _ = try? upsertAccount(auth: enriched, quota: parsed.quota, makeActive: false)
+            }
+            return parsed.quota
+        }
+        throw CodexError.httpError(status: 401, message: "Unauthorized")
+    }
+
+    @discardableResult
+    public func refreshAllQuotas() async -> [CodexAccount] {
+        let accounts = loadAccounts()
+        await withTaskGroup(of: Void.self) { group in
+            for acc in accounts where !acc.disabled {
+                let accId = acc.id
+                group.addTask {
+                    _ = try? await self.fetchUsage(forAccountId: accId)
+                }
+            }
+        }
+        return loadAccounts()
+    }
+
+    public static func parseWhamUsageJSON(
+        _ data: Data,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> (quota: CodexQuotaSnapshot, email: String?, accountId: String?)? {
+        guard let root = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] else {
+            return nil
+        }
+        let email = (root["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let accountId = (root["account_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let planType = (root["plan_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let rl = root["rate_limit"] as? [String: Any]
+        let allowed = (rl?["allowed"] as? Bool) ?? true
+        let limitReached = (rl?["limit_reached"] as? Bool) ?? false
+
+        func parseWindow(_ obj: [String: Any]?) -> (used: Int?, resetAt: Int64?) {
+            guard let obj else { return (nil, nil) }
+            let used = (obj["used_percent"] as? NSNumber)?.intValue
+            let resetAt: Int64?
+            if let r = (obj["reset_at"] as? NSNumber)?.int64Value, r > 0 {
+                resetAt = r
+            } else if let after = (obj["reset_after_seconds"] as? NSNumber)?.int64Value, after > 0 {
+                resetAt = now + after
+            } else {
+                resetAt = nil
+            }
+            return (used, resetAt)
+        }
+
+        let primary = parseWindow(rl?["primary_window"] as? [String: Any])
+        let secondary = parseWindow(rl?["secondary_window"] as? [String: Any])
+
+        let snap = CodexQuotaSnapshot(
+            planType: planType,
+            allowed: allowed,
+            limitReached: limitReached,
+            primaryUsedPercent: primary.used,
+            primaryResetAt: primary.resetAt,
+            secondaryUsedPercent: secondary.used,
+            secondaryResetAt: secondary.resetAt,
+            lastUpdated: now
+        )
+        return (snap, email, accountId)
+    }
+
+    /// Extracts passive live Codex quota headers (`x-codex-primary-used-percent`, `x-codex-secondary-used-percent`, etc.)
+    /// returned by `chatgpt.com/backend-api/codex/responses` without extra network calls.
+    public static func parseRateLimitHeaders(
+        _ headers: [String: String],
+        existing: CodexQuotaSnapshot?,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> CodexQuotaSnapshot? {
+        let pUsed = headers["x-codex-primary-used-percent"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        let sUsed = headers["x-codex-secondary-used-percent"].flatMap { Int($0.trimmingCharacters(in: .whitespaces)) }
+        let plan = headers["x-codex-plan-type"]?.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard pUsed != nil || sUsed != nil || (plan?.isEmpty == false) else { return nil }
+
+        let pReset: Int64? = headers["x-codex-primary-reset-at"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }
+            ?? headers["x-codex-primary-reset-after-seconds"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }.map { now + $0 }
+            ?? existing?.primaryResetAt
+        let sReset: Int64? = headers["x-codex-secondary-reset-at"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }
+            ?? headers["x-codex-secondary-reset-after-seconds"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }.map { now + $0 }
+            ?? existing?.secondaryResetAt
+
+        let effPrimary = pUsed ?? existing?.primaryUsedPercent
+        let effSecondary = sUsed ?? existing?.secondaryUsedPercent
+        let exhausted = (effPrimary ?? 0) >= 100 || (effSecondary ?? 0) >= 100
+        return CodexQuotaSnapshot(
+            planType: (plan?.isEmpty == false ? plan : nil) ?? existing?.planType,
+            allowed: !exhausted,
+            limitReached: exhausted,
+            primaryUsedPercent: effPrimary,
+            primaryResetAt: pReset,
+            secondaryUsedPercent: effSecondary,
+            secondaryResetAt: sReset,
+            lastUpdated: now
+        )
+    }
+
+    /// Parses OpenAI/ChatGPT 429 error JSON (`error.resets_at`, `error.resets_in_seconds`, `Retry-After`, or `x-codex-*` headers)
+    /// into a Unix timestamp for automatic cooldown & rotation.
+    public static func parseRateLimitErrorResetAt(
+        body: Data,
+        headers: [String: String],
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> Int64? {
+        if let obj = (try? JSONSerialization.jsonObject(with: body)) as? [String: Any] {
+            let errObj = (obj["error"] as? [String: Any]) ?? obj
+            if let r = (errObj["resets_at"] as? NSNumber)?.int64Value, r > now {
+                return r
+            }
+            if let sec = (errObj["resets_in_seconds"] as? NSNumber)?.int64Value, sec > 0 {
+                return now + sec
+            }
+        }
+        if let ra = headers["retry-after"].flatMap({ Int64($0.trimmingCharacters(in: .whitespaces)) }), ra > 0 {
+            return now + ra
+        }
+        if let pReset = headers["x-codex-primary-reset-at"].flatMap({ Int64($0.trimmingCharacters(in: .whitespaces)) }), pReset > now {
+            return pReset
+        }
+        if let pAfter = headers["x-codex-primary-reset-after-seconds"].flatMap({ Int64($0.trimmingCharacters(in: .whitespaces)) }), pAfter > 0 {
+            return now + pAfter
+        }
+        return nil
     }
 
     // MARK: - File Parsers (unit-tested)
@@ -272,13 +1047,15 @@ public final class CodexAuthStore: @unchecked Sendable {
             return nil
         }
         let refresh = (tokens["refresh_token"] as? String) ?? ""
+        let idToken = tokens["id_token"] as? String
         let jwt = decodeJWTMetadata(access)
+        let idJwt = idToken.map { decodeJWTMetadata($0) }
         return CodexAuthData(
             accessToken: access,
             refreshToken: refresh,
             expiresAt: jwt.exp ?? 0,
-            accountId: (tokens["account_id"] as? String) ?? jwt.accountId,
-            email: jwt.email
+            accountId: (tokens["account_id"] as? String) ?? jwt.accountId ?? idJwt?.accountId,
+            email: jwt.email ?? idJwt?.email
         )
     }
 
@@ -302,7 +1079,82 @@ public final class CodexAuthStore: @unchecked Sendable {
         return (exp, email, accountId)
     }
 
-    private func readOwnFileLocked() -> CodexAuthData? {
+    // MARK: - Persistence Internals (called under `lock`)
+
+    private func loadOrMigrateDatabaseLocked() -> CodexAccountsDatabase {
+        if let data = try? Data(contentsOf: accountsFileURL),
+           var db = try? JSONDecoder().decode(CodexAccountsDatabase.self, from: data) {
+            if db.activeAccountId == nil || !db.accounts.contains(where: { $0.id == db.activeAccountId }) {
+                db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id ?? db.accounts.first?.id
+            }
+            return db
+        }
+
+        // First-time migration from legacy single-account `codex_auth.json`, CCP, and `~/.codex/auth.json`
+        var db = CodexAccountsDatabase()
+        var seeds: [CodexAuthData] = []
+        if let legacy = readLegacyFileLocked() {
+            seeds.append(legacy)
+        }
+        if let ccp = Self.parseCCPAuthFile(homeDirectory.appendingPathComponent(".config/claude-code-proxy/codex/auth.json")) {
+            seeds.append(ccp)
+        }
+        if let cli = Self.parseCodexCLIAuthFile(homeDirectory.appendingPathComponent(".codex/auth.json")) {
+            seeds.append(cli)
+        }
+        for seed in seeds {
+            _ = upsertLocked(auth: seed, quota: nil, makeActive: db.accounts.isEmpty, into: &db)
+        }
+        if !db.accounts.isEmpty {
+            try? saveDatabaseLocked(db)
+        }
+        return db
+    }
+
+    @discardableResult
+    private func upsertLocked(
+        auth: CodexAuthData,
+        quota: CodexQuotaSnapshot?,
+        makeActive: Bool,
+        into db: inout CodexAccountsDatabase
+    ) -> CodexAccount {
+        if let idx = db.accounts.firstIndex(where: { $0.matchesIdentity(of: auth) }) {
+            var existing = db.accounts[idx]
+            let isNewerOrFresh = auth.expiresAt >= existing.auth.expiresAt
+                || (existing.auth.refreshToken.isEmpty && !auth.refreshToken.isEmpty)
+            if isNewerOrFresh {
+                var merged = auth
+                if merged.refreshToken.isEmpty { merged.refreshToken = existing.auth.refreshToken }
+                if merged.email == nil { merged.email = existing.auth.email }
+                if merged.accountId == nil { merged.accountId = existing.auth.accountId }
+                existing.auth = merged
+                existing.lastError = nil
+            } else {
+                if existing.auth.refreshToken.isEmpty && !auth.refreshToken.isEmpty {
+                    existing.auth.refreshToken = auth.refreshToken
+                }
+                if existing.auth.email == nil { existing.auth.email = auth.email }
+                if existing.auth.accountId == nil { existing.auth.accountId = auth.accountId }
+            }
+            if let q = quota {
+                existing.quota = q
+            }
+            db.accounts[idx] = existing
+            if makeActive || db.activeAccountId == nil {
+                db.activeAccountId = existing.id
+            }
+            return existing
+        }
+
+        let created = CodexAccount(auth: auth, quota: quota)
+        db.accounts.append(created)
+        if makeActive || db.activeAccountId == nil {
+            db.activeAccountId = created.id
+        }
+        return created
+    }
+
+    private func readLegacyFileLocked() -> CodexAuthData? {
         guard let data = try? Data(contentsOf: fileURL),
               let auth = try? JSONDecoder().decode(CodexAuthData.self, from: data),
               !auth.accessToken.isEmpty else {
@@ -311,11 +1163,18 @@ public final class CodexAuthStore: @unchecked Sendable {
         return auth
     }
 
-    private func saveLocked(_ auth: CodexAuthData) throws {
+    private func saveLegacyLocked(_ auth: CodexAuthData) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(auth)
         try SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
+    }
+
+    private func saveDatabaseLocked(_ db: CodexAccountsDatabase) throws {
+        let enc = JSONEncoder()
+        enc.outputFormatting = [.prettyPrinted, .sortedKeys]
+        let data = try enc.encode(db)
+        try SystemOps.atomicReplace(path: accountsFileURL.path, data: data, mode: 0o600)
     }
 
     // MARK: - Live & Cached Codex Model Catalog
@@ -338,37 +1197,49 @@ public final class CodexAuthStore: @unchecked Sendable {
         return []
     }
 
-    /// Queries `chatgpt.com/backend-api/codex/models` using the active Codex OAuth token and persists the response.
+    /// Queries `chatgpt.com/backend-api/codex/models` using the best available Codex account (failing over if needed) and persists the response.
     public func fetchAvailableModels() async throws -> [CatalogModel] {
-        var auth = try await ensureFreshAuth()
-        for attempt in 0..<2 {
-            var req = URLRequest(url: Self.modelsEndpoint)
-            req.httpMethod = "GET"
-            req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Accept")
-            req.setValue("codex_cli_rs/0.177.3 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
-            req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
-            if let acct = auth.accountId, !acct.isEmpty {
-                req.setValue(acct, forHTTPHeaderField: "chatgpt-account-id")
-            }
+        let candidates = rankedCandidateAccounts()
+        let pool = candidates.isEmpty ? loadAccounts() : candidates
+        guard !pool.isEmpty else { throw CodexError.notAuthenticated }
 
-            let (data, resp) = try await Self.session.data(for: req)
-            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
-                auth = try await ensureFreshAuth(forceRefresh: true)
+        var lastError: Error = CodexError.notAuthenticated
+        for account in pool {
+            do {
+                var auth = try await ensureFreshAuth(forAccountId: account.id)
+                for attempt in 0..<2 {
+                    var req = URLRequest(url: Self.modelsEndpoint)
+                    req.httpMethod = "GET"
+                    req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+                    req.setValue("application/json", forHTTPHeaderField: "Accept")
+                    req.setValue("codex_cli_rs/0.177.3 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
+                    req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+                    if let acct = auth.accountId, !acct.isEmpty {
+                        req.setValue(acct, forHTTPHeaderField: "chatgpt-account-id")
+                    }
+
+                    let (data, resp) = try await Self.session.data(for: req)
+                    let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+                    if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
+                        auth = try await ensureFreshAuth(forAccountId: account.id, forceRefresh: true)
+                        continue
+                    }
+                    guard (200..<300).contains(status) else {
+                        let msg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+                        throw CodexError.httpError(status: status, message: String(msg.prefix(200)))
+                    }
+                    let parsed = Self.parseCodexModelsJSON(data)
+                    if !parsed.isEmpty {
+                        try? SystemOps.atomicReplace(path: modelsFileURL.path, data: data, mode: 0o600)
+                    }
+                    return parsed
+                }
+            } catch {
+                lastError = error
                 continue
             }
-            guard (200..<300).contains(status) else {
-                let msg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
-                throw CodexError.httpError(status: status, message: String(msg.prefix(200)))
-            }
-            let parsed = Self.parseCodexModelsJSON(data)
-            if !parsed.isEmpty {
-                try? SystemOps.atomicReplace(path: modelsFileURL.path, data: data, mode: 0o600)
-            }
-            return parsed
         }
-        return []
+        throw lastError
     }
 
     public static func normalizeCodexDisplayName(_ rawName: String?, slug: String) -> String {

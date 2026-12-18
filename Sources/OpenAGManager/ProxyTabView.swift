@@ -8,6 +8,7 @@ struct ProxyTabView: View {
     @State private var portText: String = ""
     @State private var showAddProvider = false
     @State private var showAddRoute = false
+    @State private var codexAccountToDelete: CodexAccount? = nil
 
     // Add / Edit Provider fields
     @State private var editingProviderId: String? = nil
@@ -76,6 +77,7 @@ struct ProxyTabView: View {
         .onAppear {
             portText = String(engine.config.port)
             engine.refreshClientStatuses()
+            Task { await engine.refreshCodexQuotasIfStale() }
         }
         .onChange(of: engine.config.port) { newPort in
             portText = String(newPort)
@@ -85,6 +87,24 @@ struct ProxyTabView: View {
         }
         .sheet(isPresented: $showAddRoute) {
             addRouteSheet
+        }
+        .alert(
+            "Remove ChatGPT account?",
+            isPresented: Binding(
+                get: { codexAccountToDelete != nil },
+                set: { if !$0 { codexAccountToDelete = nil } }
+            ),
+            presenting: codexAccountToDelete
+        ) { acc in
+            Button("Remove", role: .destructive) {
+                engine.removeCodexAccount(id: acc.id)
+                codexAccountToDelete = nil
+            }
+            Button("Cancel", role: .cancel) {
+                codexAccountToDelete = nil
+            }
+        } message: { acc in
+            Text("Removes \(acc.displayEmail) from Open AGManager's Codex pool. Your ChatGPT account and ~/.codex/auth.json are not deleted.")
         }
     }
 
@@ -335,93 +355,8 @@ struct ProxyTabView: View {
             .padding(10)
             .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
 
-            // Built-in Native Codex (ChatGPT Subscription — replaces external daemon)
-            HStack(spacing: 10) {
-                ZStack {
-                    RoundedRectangle(cornerRadius: 8, style: .continuous)
-                        .fill(Color.green.opacity(engine.config.codexEnabled ? 0.14 : 0.06))
-                        .frame(width: 30, height: 30)
-                    Image(systemName: "cpu.fill")
-                        .font(.system(size: 13, weight: .semibold))
-                        .foregroundStyle(engine.config.codexEnabled ? .green : .secondary)
-                }
-
-                VStack(alignment: .leading, spacing: 2) {
-                    HStack(spacing: 6) {
-                        Text("Native Codex (ChatGPT)")
-                            .font(.system(size: 12.5, weight: .semibold))
-                            .foregroundStyle(engine.config.codexEnabled ? .primary : .secondary)
-                        if let auth = engine.codexAuth {
-                            Text(auth.email ?? "Connected")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.green)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Color.green.opacity(0.14), in: Capsule())
-                        } else {
-                            Text("No token")
-                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
-                                .foregroundStyle(.orange)
-                                .padding(.horizontal, 6)
-                                .padding(.vertical, 1.5)
-                                .background(Color.orange.opacity(0.14), in: Capsule())
-                        }
-                        if engine.config.codexEnabled && engine.config.defaultTargetId == ProxyConfig.codexTargetId {
-                            Text("DEFAULT")
-                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
-                                .foregroundStyle(.indigo)
-                                .padding(.horizontal, 5)
-                                .padding(.vertical, 1.5)
-                                .background(Color.indigo.opacity(0.14), in: Capsule())
-                        }
-                    }
-                    Text("Direct ChatGPT Responses API · auto-refreshes OAuth (no external daemon)")
-                        .font(.system(size: 10.5))
-                        .foregroundStyle(.secondary)
-                }
-
-                Spacer()
-
-                Picker("Codex Model", selection: Binding(
-                    get: { engine.config.defaultCodexModel },
-                    set: { engine.updateDefaultCodexModel($0) }
-                )) {
-                    ForEach(codexPickerModels, id: \.id) { item in
-                        Text(item.name).tag(item.id)
-                    }
-                }
-                .labelsHidden()
-                .controlSize(.small)
-                .frame(width: 136)
-                .disabled(!engine.config.codexEnabled)
-
-                Button {
-                    engine.reloadCodexAuth()
-                } label: {
-                    Image(systemName: "arrow.clockwise")
-                }
-                .buttonStyle(.bordered)
-                .controlSize(.small)
-                .help("Reload Codex OAuth token & refresh available Codex models")
-
-                if engine.config.codexEnabled && engine.config.defaultTargetId != ProxyConfig.codexTargetId {
-                    Button("Set Default") {
-                        engine.updateDefaultTarget(ProxyConfig.codexTargetId)
-                    }
-                    .buttonStyle(.bordered)
-                    .controlSize(.small)
-                }
-
-                Toggle("", isOn: Binding(
-                    get: { engine.config.codexEnabled },
-                    set: { engine.setCodexEnabled($0) }
-                ))
-                .toggleStyle(.switch)
-                .labelsHidden()
-                .controlSize(.small)
-            }
-            .padding(10)
-            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
+            // Built-in Native Codex Multi-Account Pool (ChatGPT Plus/Pro Subscriptions)
+            nativeCodexPoolCard
 
             // Custom Providers
             ForEach(engine.config.providers) { prov in
@@ -531,6 +466,329 @@ struct ProxyTabView: View {
         .padding(14)
         .background(RoundedRectangle(cornerRadius: 12, style: .continuous).fill(Color(nsColor: .controlBackgroundColor)))
         .overlay(RoundedRectangle(cornerRadius: 12, style: .continuous).strokeBorder(Color.primary.opacity(0.08), lineWidth: 1))
+    }
+
+    // MARK: - Native Codex Multi-Account Pool Card
+
+    private var nativeCodexPoolCard: some View {
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let totalCount = engine.codexAccounts.count
+        let readyCount = engine.codexAccounts.filter { $0.isHealthyForUse(now: nowSec) }.count
+        let pausedCount = engine.codexAccounts.filter(\.disabled).count
+
+        return VStack(alignment: .leading, spacing: 8) {
+            HStack(spacing: 10) {
+                ZStack {
+                    RoundedRectangle(cornerRadius: 8, style: .continuous)
+                        .fill(Color.green.opacity(engine.config.codexEnabled ? 0.14 : 0.06))
+                        .frame(width: 30, height: 30)
+                    Image(systemName: "cpu.fill")
+                        .font(.system(size: 13, weight: .semibold))
+                        .foregroundStyle(engine.config.codexEnabled ? .green : .secondary)
+                }
+
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Text("Native Codex (ChatGPT)")
+                            .font(.system(size: 12.5, weight: .semibold))
+                            .foregroundStyle(engine.config.codexEnabled ? .primary : .secondary)
+                        if totalCount > 0 {
+                            let badgeText = totalCount == 1
+                                ? (readyCount == 1 ? "1 ready" : "0/1 ready")
+                                : "\(readyCount)/\(totalCount) ready"
+                            Text(badgeText)
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(readyCount > 0 ? .green : .orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background((readyCount > 0 ? Color.green : Color.orange).opacity(0.14), in: Capsule())
+                        } else {
+                            Text("No accounts")
+                                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.orange.opacity(0.14), in: Capsule())
+                        }
+                        if pausedCount > 0 {
+                            Text("\(pausedCount) paused")
+                                .font(.system(size: 10, weight: .medium, design: .monospaced))
+                                .foregroundStyle(.orange)
+                                .padding(.horizontal, 6)
+                                .padding(.vertical, 1.5)
+                                .background(Color.orange.opacity(0.12), in: Capsule())
+                        }
+                        if engine.config.codexEnabled && engine.config.defaultTargetId == ProxyConfig.codexTargetId {
+                            Text("DEFAULT")
+                                .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                .foregroundStyle(.indigo)
+                                .padding(.horizontal, 5)
+                                .padding(.vertical, 1.5)
+                                .background(Color.indigo.opacity(0.14), in: Capsule())
+                        }
+                    }
+                    Text(totalCount > 1
+                         ? "Auto-rotates ChatGPT accounts on rate limits · direct Responses API"
+                         : "Direct ChatGPT Responses API · add a 2nd account for automatic failover")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+
+                Spacer()
+
+                Picker("Codex Model", selection: Binding(
+                    get: { engine.config.defaultCodexModel },
+                    set: { engine.updateDefaultCodexModel($0) }
+                )) {
+                    ForEach(codexPickerModels, id: \.id) { item in
+                        Text(item.name).tag(item.id)
+                    }
+                }
+                .labelsHidden()
+                .controlSize(.small)
+                .frame(width: 132)
+                .disabled(!engine.config.codexEnabled)
+
+                Button {
+                    engine.signInCodexAccount(openBrowser: true)
+                } label: {
+                    Label("Add", systemImage: "person.badge.plus")
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(engine.isSigningInCodex)
+                .help("Sign in another ChatGPT Plus/Pro account via browser OAuth (never overwrites ~/.codex/auth.json)")
+
+                Button {
+                    engine.reloadCodexAuth()
+                } label: {
+                    if engine.isRefreshingCodexQuotas {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.65)
+                    } else {
+                        Image(systemName: "arrow.clockwise")
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                .disabled(engine.isRefreshingCodexQuotas)
+                .help("Import ~/.codex/auth.json, refresh 5h/7d quotas & sync Codex models")
+
+                if engine.config.codexEnabled && engine.config.defaultTargetId != ProxyConfig.codexTargetId {
+                    Button("Set Default") {
+                        engine.updateDefaultTarget(ProxyConfig.codexTargetId)
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                Toggle("", isOn: Binding(
+                    get: { engine.config.codexEnabled },
+                    set: { engine.setCodexEnabled($0) }
+                ))
+                .toggleStyle(.switch)
+                .labelsHidden()
+                .controlSize(.small)
+            }
+
+            if engine.isSigningInCodex {
+                HStack(spacing: 8) {
+                    ProgressView()
+                        .controlSize(.small)
+                        .scaleEffect(0.7)
+                    Text("Waiting for ChatGPT sign-in (localhost:1455)… For a 2nd account, paste URL in Incognito or another browser profile.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                        .lineLimit(2)
+                    Spacer()
+                    Button("Copy URL") {
+                        engine.copyCodexSignInURL()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                    Button("Cancel") {
+                        engine.cancelCodexSignIn()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.mini)
+                }
+                .padding(.horizontal, 10)
+                .padding(.vertical, 7)
+                .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(Color.green.opacity(0.08)))
+                .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(Color.green.opacity(0.25), lineWidth: 1))
+            }
+
+            if !engine.codexAccounts.isEmpty {
+                VStack(spacing: 5) {
+                    ForEach(engine.codexAccounts) { acc in
+                        codexAccountRow(acc, nowSec: nowSec)
+                    }
+                }
+                .padding(.top, 2)
+            }
+        }
+        .padding(10)
+        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
+    }
+
+    private func codexAccountRow(_ acc: CodexAccount, nowSec: Int64) -> some View {
+        let isActive = (acc.id == engine.activeCodexAccountId)
+        let healthy = acc.isHealthyForUse(now: nowSec)
+        let exhausted = acc.isInCooldown(now: nowSec) || acc.isQuotaExhausted(now: nowSec)
+        let dotColor: Color = acc.disabled ? .secondary.opacity(0.45) : (exhausted ? .orange : (isActive ? .green : .teal.opacity(0.75)))
+        let plan = acc.normalizedPlan
+        let planColor: Color = plan == "PRO" ? .purple : (plan == "PLUS" ? .green : .secondary)
+        let p5 = acc.quota?.primaryRemainingPercent(now: nowSec)
+        let p7 = acc.quota?.secondaryRemainingPercent(now: nowSec)
+        let resetText: String = {
+            guard exhausted else { return "" }
+            if let r = acc.nextResetAt(now: nowSec) {
+                return "Limit · \(formatCodexReset(r, now: nowSec))"
+            }
+            return "Limit reached"
+        }()
+        let rowFill: Color = (isActive && !acc.disabled)
+            ? Color.green.opacity(0.06)
+            : Color(nsColor: .controlBackgroundColor).opacity(0.65)
+        let rowStroke: Color = (isActive && !acc.disabled)
+            ? Color.green.opacity(0.22)
+            : Color.primary.opacity(0.06)
+
+        return HStack(spacing: 8) {
+            Circle()
+                .fill(dotColor)
+                .frame(width: 6.5, height: 6.5)
+
+            Text(acc.displayEmail)
+                .font(.system(size: 11, weight: isActive ? .semibold : .medium, design: .monospaced))
+                .foregroundStyle(acc.disabled ? .secondary : .primary)
+                .lineLimit(1)
+                .truncationMode(.middle)
+
+            if let plan {
+                Text(plan)
+                    .font(.system(size: 9, weight: .bold, design: .monospaced))
+                    .foregroundStyle(planColor)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(planColor.opacity(0.13), in: Capsule())
+            }
+
+            if isActive && !acc.disabled {
+                Text("ACTIVE")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.green)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.green.opacity(0.14), in: Capsule())
+            } else if acc.disabled {
+                Text("PAUSED")
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.orange)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.orange.opacity(0.14), in: Capsule())
+            }
+
+            Spacer()
+
+            codexAccountQuotaBadges(p5: p5, p7: p7, exhausted: exhausted, resetText: resetText, healthy: healthy)
+            codexAccountMenu(acc, isActive: isActive)
+        }
+        .padding(.horizontal, 9)
+        .padding(.vertical, 5.5)
+        .background(RoundedRectangle(cornerRadius: 7, style: .continuous).fill(rowFill))
+        .overlay(RoundedRectangle(cornerRadius: 7, style: .continuous).strokeBorder(rowStroke, lineWidth: 1))
+        .opacity(acc.disabled ? 0.65 : 1.0)
+    }
+
+    @ViewBuilder
+    private func codexAccountQuotaBadges(p5: Int?, p7: Int?, exhausted: Bool, resetText: String, healthy: Bool) -> some View {
+        if exhausted {
+            Text(resetText)
+                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .foregroundStyle(.orange)
+                .padding(.horizontal, 6)
+                .padding(.vertical, 1.5)
+                .background(Color.orange.opacity(0.13), in: Capsule())
+        }
+        if let p5 {
+            HStack(spacing: 3) {
+                Text("5h")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text("\(p5)%")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(codexQuotaColor(p5))
+            }
+        }
+        if let p7 {
+            HStack(spacing: 3) {
+                Text("7d")
+                    .font(.system(size: 9.5, design: .monospaced))
+                    .foregroundStyle(.secondary)
+                Text("\(p7)%")
+                    .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(codexQuotaColor(p7))
+            }
+        }
+        if p5 == nil && p7 == nil && !exhausted {
+            Text(healthy ? "ready" : "error")
+                .font(.system(size: 10, design: .monospaced))
+                .foregroundStyle(healthy ? Color.secondary : Color.orange)
+        }
+    }
+
+    private func codexAccountMenu(_ acc: CodexAccount, isActive: Bool) -> some View {
+        Menu {
+            if !isActive && !acc.disabled {
+                Button {
+                    engine.setActiveCodexAccount(id: acc.id)
+                } label: {
+                    Label("Use Now (Set Active)", systemImage: "checkmark.circle")
+                }
+            }
+            Button {
+                Task { await engine.refreshCodexQuota(for: acc.id) }
+            } label: {
+                Label("Refresh Quota", systemImage: "arrow.clockwise")
+            }
+            Button {
+                engine.toggleCodexAccountDisabled(id: acc.id)
+            } label: {
+                Label(acc.disabled ? "Resume in Pool" : "Pause in Pool", systemImage: acc.disabled ? "play.circle" : "pause.circle")
+            }
+            Divider()
+            Button(role: .destructive) {
+                codexAccountToDelete = acc
+            } label: {
+                Label("Remove Account", systemImage: "trash")
+            }
+        } label: {
+            Image(systemName: "ellipsis.circle")
+                .font(.system(size: 12))
+                .foregroundStyle(.secondary)
+        }
+        .menuStyle(.borderlessButton)
+        .fixedSize()
+    }
+
+    private func codexQuotaColor(_ pct: Int) -> Color {
+        if pct <= 0 { return .red }
+        if pct <= 25 { return .orange }
+        return .green
+    }
+
+    private func formatCodexReset(_ unixSeconds: Int64, now: Int64) -> String {
+        let diff = max(0, Int(unixSeconds - now))
+        if diff <= 0 { return "ready" }
+        let days = diff / 86_400
+        let hours = (diff % 86_400) / 3600
+        let mins = (diff % 3600) / 60
+        if days > 0 { return "\(days)d \(hours)h" }
+        if hours > 0 { return "\(hours)h \(mins)m" }
+        return "\(max(1, mins))m"
     }
 
     // MARK: - Model Routing Rules

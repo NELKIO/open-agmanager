@@ -167,7 +167,7 @@ private final class AsyncClientConnection: @unchecked Sendable {
 
 private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
     private let lock = NSLock()
-    private var responseContinuation: CheckedContinuation<(Int, AsyncThrowingStream<Data, Error>), Error>?
+    private var responseContinuation: CheckedContinuation<(Int, [String: String], AsyncThrowingStream<Data, Error>), Error>?
     private var chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation?
     private var hasResponded = false
     private var isCancelled = false
@@ -175,7 +175,7 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
 
     func attach(
         task: URLSessionDataTask,
-        responseContinuation: CheckedContinuation<(Int, AsyncThrowingStream<Data, Error>), Error>
+        responseContinuation: CheckedContinuation<(Int, [String: String], AsyncThrowingStream<Data, Error>), Error>
     ) {
         lock.lock()
         if isCancelled || hasResponded {
@@ -211,7 +211,14 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
         didReceive response: URLResponse,
         completionHandler: @escaping (URLSession.ResponseDisposition) -> Void
     ) {
-        let status = (response as? HTTPURLResponse)?.statusCode ?? 502
+        let httpResp = response as? HTTPURLResponse
+        let status = httpResp?.statusCode ?? 502
+        var headers: [String: String] = [:]
+        if let rawHeaders = httpResp?.allHeaderFields {
+            for (k, v) in rawHeaders {
+                headers[String(describing: k).lowercased()] = String(describing: v)
+            }
+        }
         var streamCont: AsyncThrowingStream<Data, Error>.Continuation?
         let stream = AsyncThrowingStream<Data, Error> { cont in
             streamCont = cont
@@ -233,7 +240,7 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
         self.hasResponded = true
         lock.unlock()
 
-        respCont?.resume(returning: (status, stream))
+        respCont?.resume(returning: (status, headers, stream))
         completionHandler(.allow)
     }
 
@@ -307,9 +314,11 @@ public final class LocalProxyServer: @unchecked Sendable {
     private var activeConnections: [UUID: AsyncClientConnection] = [:]
     private var inFlightAccountRefreshes: [String: Task<OAuthTokenData, Error>] = [:]
     private let codexStore: CodexAuthStore
+    private let codexResponsesURL: URL
 
     public var onRequestLog: (@Sendable (ProxyRequestLog) -> Void)?
     public var onAccountTokenRefreshed: (@Sendable (ManagedAccount) -> Void)?
+    public var onCodexAccountsChanged: (@Sendable () -> Void)?
     public var onUnexpectedStop: (@Sendable (String) -> Void)?
 
     private static let antigravityStreamEndpoints: [URL] = [
@@ -333,12 +342,14 @@ public final class LocalProxyServer: @unchecked Sendable {
         config: ProxyConfig = ProxyConfig(),
         accounts: [ManagedAccount] = [],
         codexModels: [CatalogModel] = [],
-        codexStore: CodexAuthStore = CodexAuthStore()
+        codexStore: CodexAuthStore = CodexAuthStore(),
+        codexResponsesURL: URL = CodexAuthStore.responsesEndpoint
     ) {
         self.currentConfig = config
         self.currentAccounts = accounts
         self.currentCodexModels = codexModels
         self.codexStore = codexStore
+        self.codexResponsesURL = codexResponsesURL
     }
 
     public var isRunning: Bool {
@@ -568,6 +579,11 @@ public final class LocalProxyServer: @unchecked Sendable {
     // MARK: - Upstream Buffered Streaming Helper
 
     private static func openUpstreamStream(for request: URLRequest) async throws -> (Int, AsyncThrowingStream<Data, Error>) {
+        let (status, _, stream) = try await openUpstreamStreamWithHeaders(for: request)
+        return (status, stream)
+    }
+
+    private static func openUpstreamStreamWithHeaders(for request: URLRequest) async throws -> (Int, [String: String], AsyncThrowingStream<Data, Error>) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 600
         cfg.timeoutIntervalForResource = 3600
@@ -1381,7 +1397,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: "Antigravity Pool", status: lastStatus, startTime: startTime, error: String(lastErrorMsg.prefix(120)))
     }
 
-    // MARK: - Native Codex (ChatGPT Subscription Responses API)
+    // MARK: - Native Codex (ChatGPT Multi-Account Pool with Auto-Failover)
 
     private func handleCodexRequest(
         client: AsyncClientConnection,
@@ -1396,12 +1412,12 @@ public final class LocalProxyServer: @unchecked Sendable {
     ) async {
         let codexEffort = CodexTranslators.resolveReasoningEffort(requestedEffort, model: resolvedModel)
         let loggedModel = codexEffort.map { "\(resolvedModel) (\($0))" } ?? resolvedModel
-        var auth: CodexAuthData
-        do {
-            auth = try await codexStore.ensureFreshAuth()
-        } catch {
-            await writeErrorJSON(to: client, status: 401, message: error.localizedDescription, isAnthropic: isAnthropic)
-            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: "Native Codex", status: 401, startTime: startTime, error: error.localizedDescription)
+
+        let candidates = codexStore.rankedCandidateAccounts()
+        guard !candidates.isEmpty else {
+            let msg = CodexError.notAuthenticated.localizedDescription
+            await writeErrorJSON(to: client, status: 401, message: msg, isAnthropic: isAnthropic)
+            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: "Native Codex", status: 401, startTime: startTime, error: msg)
             return
         }
 
@@ -1414,120 +1430,219 @@ public final class LocalProxyServer: @unchecked Sendable {
             return
         }
 
-        for attempt in 0..<2 {
+        var lastStatus = 502
+        var lastErrorMsg = "All Codex accounts failed"
+        var lastRoute = "Native Codex"
+
+        for (candidateIdx, candidate) in candidates.enumerated() {
             if client.isClosed { return }
-            var req = URLRequest(url: CodexAuthStore.responsesEndpoint)
-            req.httpMethod = "POST"
-            req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
-            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
-            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
-            req.setValue("codex_cli_rs/0.1.0 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
-            req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
-            if let acct = auth.accountId, !acct.isEmpty {
-                req.setValue(acct, forHTTPHeaderField: "chatgpt-account-id")
-            }
-            req.httpBody = payloadData
+            let hasMoreCandidates = (candidateIdx + 1) < candidates.count
 
-            let routeLabel = "Codex (\(auth.email ?? "ChatGPT"))"
-            var sseHeadersSent = false
+            var auth: CodexAuthData
             do {
-                let (status, stream) = try await Self.openUpstreamStream(for: req)
+                auth = try await codexStore.ensureFreshAuth(forAccountId: candidate.id)
+            } catch {
+                lastStatus = 401
+                lastErrorMsg = error.localizedDescription
+                lastRoute = "Codex (\(candidate.displayEmail))"
+                onCodexAccountsChanged?()
+                if hasMoreCandidates {
+                    continue
+                }
+                break
+            }
 
-                if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
-                    let initialErrData = await Self.collectErrorBody(from: stream)
-                    if let refreshed = try? await codexStore.ensureFreshAuth(forceRefresh: true) {
-                        auth = refreshed
-                        continue
+            for authAttempt in 0..<2 {
+                if client.isClosed { return }
+                var req = URLRequest(url: codexResponsesURL)
+                req.httpMethod = "POST"
+                req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+                req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+                req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+                req.setValue("codex_cli_rs/0.177.3 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
+                req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+                if let acct = auth.accountId, !acct.isEmpty {
+                    req.setValue(acct, forHTTPHeaderField: "chatgpt-account-id")
+                }
+                req.httpBody = payloadData
+
+                let routeLabel = "Codex (\(auth.email ?? candidate.displayEmail))"
+                var sseHeadersSent = false
+                do {
+                    let (status, respHeaders, stream) = try await Self.openUpstreamStreamWithHeaders(for: req)
+                    let headerQuota = CodexAuthStore.parseRateLimitHeaders(respHeaders, existing: candidate.quota)
+
+                    if status == 401 {
+                        let initialErrData = await Self.collectErrorBody(from: stream)
+                        if authAttempt == 0 && !auth.refreshToken.isEmpty,
+                           let refreshed = try? await codexStore.ensureFreshAuth(forAccountId: candidate.id, forceRefresh: true) {
+                            auth = refreshed
+                            onCodexAccountsChanged?()
+                            continue
+                        }
+                        let errStr = String(data: initialErrData, encoding: .utf8) ?? "Codex HTTP 401"
+                        codexStore.recordAuthError(accountId: candidate.id, error: errStr)
+                        onCodexAccountsChanged?()
+                        lastStatus = 401
+                        lastErrorMsg = errStr
+                        lastRoute = routeLabel
+                        if hasMoreCandidates {
+                            break // Fail over to next ChatGPT account
+                        }
+                        await writeErrorJSON(to: client, status: 401, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
+                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 401, startTime: startTime, error: String(errStr.prefix(120)))
+                        return
                     }
-                    let errStr = String(data: initialErrData, encoding: .utf8) ?? "Codex HTTP 401"
-                    await writeErrorJSON(to: client, status: 401, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
-                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 401, startTime: startTime, error: String(errStr.prefix(120)))
-                    return
-                }
 
-                guard (200..<300).contains(status) else {
-                    let errData = await Self.collectErrorBody(from: stream)
-                    let errStr = String(data: errData, encoding: .utf8) ?? "Codex HTTP \(status)"
-                    await writeErrorJSON(to: client, status: status, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
-                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: status, startTime: startTime, error: String(errStr.prefix(120)))
-                    return
-                }
-
-                var usage = UsageTracker()
-                if isStream {
-                    guard await writeSSEHeaders(to: client) else { return }
-                    sseHeadersSent = true
-                    let aConv = isAnthropic ? CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: requestedModel) : nil
-                    let oConv = isAnthropic ? nil : CodexTranslators.CodexToOpenAISSEConverter(requestedModel: requestedModel)
-
-                    let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
-                        usage.absorbJSON(d, detectFirstToken: true)
-                        let outEvents = isAnthropic
-                            ? (aConv?.processEvent(d) ?? [])
-                            : (oConv?.processEvent(d) ?? [])
-                        for ev in outEvents {
-                            if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
-                                return false
+                    if status == 429 || status == 402 || status == 403 {
+                        let errData = await Self.collectErrorBody(from: stream)
+                        let errStr = String(data: errData, encoding: .utf8) ?? "Codex HTTP \(status)"
+                        let resetAt = CodexAuthStore.parseRateLimitErrorResetAt(body: errData, headers: respHeaders)
+                        codexStore.recordRateLimit(
+                            accountId: candidate.id,
+                            resetAt: resetAt,
+                            error: errStr,
+                            quotaUpdate: headerQuota
+                        )
+                        onCodexAccountsChanged?()
+                        // Refresh exact 5h/7d windows in background for real endpoints
+                        if codexResponsesURL == CodexAuthStore.responsesEndpoint {
+                            let storeRef = codexStore
+                            let cid = candidate.id
+                            let cb = onCodexAccountsChanged
+                            Task.detached(priority: .utility) {
+                                _ = try? await storeRef.fetchUsage(forAccountId: cid)
+                                cb?()
                             }
                         }
-                        return true
-                    }
-                    if completed {
-                        let finalEvents = isAnthropic ? (aConv?.finish() ?? []) : (oConv?.finish() ?? [])
-                        for ev in finalEvents {
-                            if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
+                        lastStatus = status
+                        lastErrorMsg = errStr
+                        lastRoute = routeLabel
+                        if hasMoreCandidates {
+                            emitLog(
+                                method: "POST",
+                                path: path,
+                                reqModel: requestedModel,
+                                resModel: loggedModel,
+                                route: routeLabel,
+                                status: status,
+                                startTime: startTime,
+                                error: "Limit reached — rotating to next ChatGPT account"
+                            )
+                            break // Seamless failover to next ChatGPT account on the same request
                         }
-                        await finishChunkedStream(to: client)
+                        await writeErrorJSON(to: client, status: status, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
+                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: status, startTime: startTime, error: String(errStr.prefix(120)))
+                        return
                     }
-                    emitLog(
-                        method: "POST",
-                        path: path,
-                        reqModel: requestedModel,
-                        resModel: loggedModel,
-                        route: routeLabel,
-                        status: completed ? 200 : 499,
-                        startTime: startTime,
-                        usage: usage,
-                        isStream: true,
-                        error: completed ? nil : "Client disconnected"
-                    )
-                } else {
-                    let agg = CodexTranslators.CodexResponseAggregator()
-                    let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
-                        usage.absorbJSON(d)
-                        agg.processEvent(d)
-                        return !client.isClosed
+
+                    if !(200..<300).contains(status) {
+                        let errData = await Self.collectErrorBody(from: stream)
+                        let errStr = String(data: errData, encoding: .utf8) ?? "Codex HTTP \(status)"
+                        if let headerQuota {
+                            codexStore.updateQuota(accountId: candidate.id, quota: headerQuota)
+                            onCodexAccountsChanged?()
+                        }
+                        lastStatus = status
+                        lastErrorMsg = errStr
+                        lastRoute = routeLabel
+                        if status >= 500 && hasMoreCandidates {
+                            break // Fail over on 5xx upstream error
+                        }
+                        await writeErrorJSON(to: client, status: status, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
+                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: status, startTime: startTime, error: String(errStr.prefix(120)))
+                        return
                     }
-                    if completed {
-                        let outData = isAnthropic
-                            ? agg.buildAnthropicJSON(requestedModel: requestedModel)
-                            : agg.buildOpenAIJSON(requestedModel: requestedModel)
-                        await writeJSONResponse(to: client, status: 200, body: outData)
+
+                    codexStore.recordSuccess(accountId: candidate.id, quotaUpdate: headerQuota)
+                    onCodexAccountsChanged?()
+
+                    var usage = UsageTracker()
+                    if isStream {
+                        guard await writeSSEHeaders(to: client) else { return }
+                        sseHeadersSent = true
+                        let aConv = isAnthropic ? CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: requestedModel) : nil
+                        let oConv = isAnthropic ? nil : CodexTranslators.CodexToOpenAISSEConverter(requestedModel: requestedModel)
+
+                        let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
+                            usage.absorbJSON(d, detectFirstToken: true)
+                            let outEvents = isAnthropic
+                                ? (aConv?.processEvent(d) ?? [])
+                                : (oConv?.processEvent(d) ?? [])
+                            for ev in outEvents {
+                                if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
+                                    return false
+                                }
+                            }
+                            return true
+                        }
+                        if completed {
+                            let finalEvents = isAnthropic ? (aConv?.finish() ?? []) : (oConv?.finish() ?? [])
+                            for ev in finalEvents {
+                                if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
+                            }
+                            await finishChunkedStream(to: client)
+                        }
+                        emitLog(
+                            method: "POST",
+                            path: path,
+                            reqModel: requestedModel,
+                            resModel: loggedModel,
+                            route: routeLabel,
+                            status: completed ? 200 : 499,
+                            startTime: startTime,
+                            usage: usage,
+                            isStream: true,
+                            error: completed ? nil : "Client disconnected"
+                        )
+                    } else {
+                        let agg = CodexTranslators.CodexResponseAggregator()
+                        let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
+                            usage.absorbJSON(d)
+                            agg.processEvent(d)
+                            return !client.isClosed
+                        }
+                        if completed {
+                            let outData = isAnthropic
+                                ? agg.buildAnthropicJSON(requestedModel: requestedModel)
+                                : agg.buildOpenAIJSON(requestedModel: requestedModel)
+                            await writeJSONResponse(to: client, status: 200, body: outData)
+                        }
+                        emitLog(
+                            method: "POST",
+                            path: path,
+                            reqModel: requestedModel,
+                            resModel: loggedModel,
+                            route: routeLabel,
+                            status: completed ? 200 : 499,
+                            startTime: startTime,
+                            usage: usage,
+                            isStream: false,
+                            error: completed ? nil : "Client disconnected"
+                        )
                     }
-                    emitLog(
-                        method: "POST",
-                        path: path,
-                        reqModel: requestedModel,
-                        resModel: loggedModel,
-                        route: routeLabel,
-                        status: completed ? 200 : 499,
-                        startTime: startTime,
-                        usage: usage,
-                        isStream: false,
-                        error: completed ? nil : "Client disconnected"
-                    )
-                }
-                return
-            } catch {
-                if sseHeadersSent {
-                    await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic)
-                } else {
+                    return
+                } catch {
+                    if sseHeadersSent {
+                        await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic)
+                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 502, startTime: startTime, error: error.localizedDescription)
+                        return
+                    }
+                    lastStatus = 502
+                    lastErrorMsg = error.localizedDescription
+                    lastRoute = routeLabel
+                    if hasMoreCandidates {
+                        break // Try next healthy ChatGPT account on pre-stream network error
+                    }
                     await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 502, startTime: startTime, error: error.localizedDescription)
+                    return
                 }
-                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 502, startTime: startTime, error: error.localizedDescription)
-                return
             }
         }
+
+        await writeErrorJSON(to: client, status: lastStatus, message: String(lastErrorMsg.prefix(400)), isAnthropic: isAnthropic)
+        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: lastRoute, status: lastStatus, startTime: startTime, error: String(lastErrorMsg.prefix(120)))
     }
 
     // MARK: - Custom Provider Forwarding (Same-Protocol Passthrough + Cross-Protocol Translation)

@@ -2523,6 +2523,275 @@ struct OpenAGCoreTests {
             Issue.record("Expected accountUnhealthy failure for disabled account")
         }
     }
+
+    @Test("Codex multi-account pool: PKCE S256, wham/usage & header parsing, sticky ranking, and live HTTP 429 failover")
+    func codexMultiAccountPoolFailoverAndPKCE() async throws {
+        // 1. RFC 7636 PKCE S256 vector & authorize URL parameters
+        let rfcChallenge = CodexPKCESession.computeS256Challenge(for: "dBjftJeZ4CVP-mB92K27uhbUJU1p1r_wW1gFWFOEjXk")
+        #expect(rfcChallenge == "E9Melhoa2OwvFrEMTJguCHaoeK1t8URWbuGJSstw-cM")
+
+        let pkce = CodexPKCESession(redirectURI: "http://localhost:1455/auth/callback", state: "st-123")
+        let comps = try #require(URLComponents(url: pkce.authorizeURL, resolvingAgainstBaseURL: false))
+        let qMap = Dictionary(uniqueKeysWithValues: (comps.queryItems ?? []).map { ($0.name, $0.value ?? "") })
+        #expect(qMap["client_id"] == CodexAuthStore.clientID)
+        #expect(qMap["redirect_uri"] == "http://localhost:1455/auth/callback")
+        #expect(qMap["code_challenge_method"] == "S256")
+        #expect(qMap["code_challenge"] == pkce.codeChallenge)
+        #expect(qMap["prompt"] == "login")
+        #expect(qMap["state"] == "st-123")
+
+        // 2. OAuthLoopbackServer custom `/auth/callback` path round-trip
+        let loopback = OAuthLoopbackServer(port: 0, callbackPath: "/auth/callback", redirectHost: "localhost")
+        try loopback.start()
+        defer { loopback.stop() }
+        let waitTask = Task { try await loopback.waitForCode(timeoutSeconds: 10) }
+        try await Task.sleep(nanoseconds: 50_000_000)
+        // Speculative /favicon.ico must be ignored with 404
+        let (_, favResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(loopback.port)/favicon.ico")!)
+        #expect((favResp as? HTTPURLResponse)?.statusCode == 404)
+        let (_, cbResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(loopback.port)/auth/callback?code=codex-code-77&state=\(loopback.state)")!)
+        #expect((cbResp as? HTTPURLResponse)?.statusCode == 200)
+        let receivedCode = try await waitTask.value
+        #expect(receivedCode == "codex-code-77")
+
+        // 3. wham/usage JSON parsing + automatic window reset unlocking + passive header parsing
+        let now: Int64 = 1_800_000_000
+        let whamJSON = """
+        {
+          "account_id": "acct-1",
+          "email": "plus1@example.com",
+          "plan_type": "plus",
+          "rate_limit": {
+            "allowed": true,
+            "limit_reached": false,
+            "primary_window": { "used_percent": 40, "reset_at": \(now + 3600) },
+            "secondary_window": { "used_percent": 15, "reset_at": \(now + 86400) }
+          }
+        }
+        """
+        let parsedWham = try #require(CodexAuthStore.parseWhamUsageJSON(Data(whamJSON.utf8), now: now))
+        #expect(parsedWham.email == "plus1@example.com")
+        #expect(parsedWham.quota.planType == "plus")
+        #expect(parsedWham.quota.primaryRemainingPercent(now: now) == 60)
+        #expect(parsedWham.quota.secondaryRemainingPercent(now: now) == 85)
+        #expect(parsedWham.quota.effectiveRemainingPercent(now: now) == 60)
+        // Once reset_at passes, primary window resets to 100% automatically
+        #expect(parsedWham.quota.primaryRemainingPercent(now: now + 3601) == 100)
+
+        let headerSnap = try #require(CodexAuthStore.parseRateLimitHeaders([
+            "x-codex-primary-used-percent": "100",
+            "x-codex-primary-reset-after-seconds": "1800",
+            "x-codex-secondary-used-percent": "20",
+            "x-codex-plan-type": "plus"
+        ], existing: nil, now: now))
+        #expect(headerSnap.isExhausted(now: now) == true)
+        #expect(headerSnap.isExhausted(now: now + 1801) == false)
+
+        // 4. Multi-account store migration, non-destructive import, sticky ranking & pause
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-codex-pool-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp.appendingPathComponent(".codex"), withIntermediateDirectories: true)
+
+        let legacyFile = tmp.appendingPathComponent("codex_auth.json")
+        let futureExp = Int64(Date().timeIntervalSince1970) + 7200
+        let auth1 = CodexAuthData(accessToken: "tok-1", refreshToken: "rt-1", expiresAt: futureExp, accountId: "acct-1", email: "plus1@example.com")
+        let auth2 = CodexAuthData(accessToken: "tok-2", refreshToken: "rt-2", expiresAt: futureExp, accountId: "acct-2", email: "plus2@example.com")
+        try JSONEncoder().encode(auth1).write(to: legacyFile)
+
+        let store = CodexAuthStore(fileURL: legacyFile, homeDirectory: tmp)
+        #expect(store.loadAccounts().count == 1)
+        #expect(store.activeAccountId() == "acct-1")
+
+        _ = try store.upsertAccount(auth: auth2, quota: CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 5, secondaryUsedPercent: 5))
+        #expect(store.loadAccounts().count == 2)
+
+        // Sticky ranking keeps active acct-1 first while healthy (preserves prompt cache)
+        #expect(store.rankedCandidateAccounts().map(\.id) == ["acct-1", "acct-2"])
+
+        // Importing a newer ~/.codex/auth.json for acct-1 must NOT erase acct-2
+        let cliJSON = """
+        {"tokens":{"access_token":"tok-1-new","refresh_token":"rt-1-new","account_id":"acct-1"}}
+        """
+        try Data(cliJSON.utf8).write(to: tmp.appendingPathComponent(".codex/auth.json"))
+        _ = store.importFromExternalSources()
+        #expect(store.loadAccounts().count == 2)
+
+        // Pausing acct-1 immediately promotes acct-2
+        try store.setAccountDisabled(id: "acct-1", disabled: true)
+        #expect(store.rankedCandidateAccounts().map(\.id) == ["acct-2"])
+        try store.setAccountDisabled(id: "acct-1", disabled: false)
+        try store.setActiveAccount(id: "acct-1")
+        #expect(store.rankedCandidateAccounts().map(\.id) == ["acct-1", "acct-2"])
+
+        // 5. Real HTTP end-to-end 429 failover test via LocalProxyServer
+        let mockUpstream = MockCodexFailoverUpstreamServer()
+        let upPort = try mockUpstream.start()
+        defer { mockUpstream.stop() }
+
+        let proxy = LocalProxyServer(
+            config: ProxyConfig(port: 0, defaultTargetId: ProxyConfig.codexTargetId, antigravityEnabled: false, codexEnabled: true),
+            codexStore: store,
+            codexResponsesURL: URL(string: "http://127.0.0.1:\(upPort)/codex/responses")!
+        )
+        try proxy.start(port: 0)
+        defer { proxy.stop() }
+
+        // Request #1: acct-1 returns 429 -> LocalProxyServer seamlessly fails over to acct-2 and returns 200 OK!
+        var req1 = URLRequest(url: URL(string: "http://127.0.0.1:\(proxy.activePort)/v1/messages")!)
+        req1.httpMethod = "POST"
+        req1.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req1.httpBody = Data("{\"model\":\"gpt-6.3-astra\",\"stream\":false,\"max_tokens\":32,\"messages\":[{\"role\":\"user\",\"content\":\"hello\"}]}".utf8)
+        let (respData1, resp1) = try await URLSession.shared.data(for: req1)
+        #expect((resp1 as? HTTPURLResponse)?.statusCode == 200)
+        let respText1 = String(data: respData1, encoding: .utf8) ?? ""
+        #expect(respText1.contains("Rotated to account 2!"))
+        #expect(mockUpstream.seenAccountIds == ["acct-1", "acct-2"])
+
+        // Verify store state after automatic rotation: acct-1 in cooldown, acct-2 is now sticky active with passive quota headers
+        let afterAccounts = store.loadAccounts()
+        let after1 = try #require(afterAccounts.first(where: { $0.id == "acct-1" }))
+        let after2 = try #require(afterAccounts.first(where: { $0.id == "acct-2" }))
+        #expect(after1.isInCooldown() == true)
+        #expect(after1.quota?.primaryRemainingPercent() == 0)
+        #expect(store.activeAccountId() == "acct-2")
+        #expect(after2.quota?.primaryRemainingPercent() == 88)
+        #expect(after2.quota?.secondaryRemainingPercent() == 95)
+
+        // Request #2: must skip cooled-down acct-1 completely and go straight to acct-2!
+        let (respData2, resp2) = try await URLSession.shared.data(for: req1)
+        #expect((resp2 as? HTTPURLResponse)?.statusCode == 200)
+        #expect((String(data: respData2, encoding: .utf8) ?? "").contains("Rotated to account 2!"))
+        #expect(mockUpstream.seenAccountIds == ["acct-1", "acct-2", "acct-2"])
+    }
+}
+
+/// Minimal local mock ChatGPT Codex Responses server: returns HTTP 429 on `acct-1` and HTTP 200 SSE on `acct-2`.
+private final class MockCodexFailoverUpstreamServer: @unchecked Sendable {
+    private let lock = NSLock()
+    private var listenFD: Int32 = -1
+    private var running = false
+    private var _seenAccountIds: [String] = []
+
+    var seenAccountIds: [String] {
+        lock.withLock { _seenAccountIds }
+    }
+
+    func start() throws -> UInt16 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0, listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw POSIXError(.EADDRINUSE)
+        }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &len)
+            }
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+        lock.withLock {
+            listenFD = fd
+            running = true
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.acceptLoop(listenFD: fd)
+        }
+        return port
+    }
+
+    func stop() {
+        let fd: Int32 = lock.withLock {
+            let cur = listenFD
+            listenFD = -1
+            running = false
+            return cur
+        }
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+    }
+
+    private func acceptLoop(listenFD: Int32) {
+        while lock.withLock({ running }) {
+            var cAddr = sockaddr_in()
+            var cLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &cAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.accept(listenFD, sa, &cLen)
+                }
+            }
+            if cfd < 0 { break }
+            var noSig: Int32 = 1
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                defer { Darwin.close(cfd) }
+                self?.handleClient(cfd)
+            }
+        }
+    }
+
+    private func handleClient(_ fd: Int32) {
+        var raw = Data()
+        var buf = [UInt8](repeating: 0, count: 16384)
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let delim = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        while raw.range(of: delim) == nil {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            raw.append(buf, count: n)
+        }
+        if let r = raw.range(of: delim),
+           let hdr = String(data: raw[..<r.lowerBound], encoding: .utf8) {
+            var cl = 0
+            var acctId = ""
+            for line in hdr.components(separatedBy: "\r\n") {
+                let lower = line.lowercased()
+                if lower.hasPrefix("content-length:") {
+                    cl = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+                } else if lower.hasPrefix("chatgpt-account-id:") {
+                    acctId = String(line.dropFirst(19)).trimmingCharacters(in: .whitespaces)
+                }
+            }
+            while raw.count - r.upperBound < cl {
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                if n <= 0 { break }
+                raw.append(buf, count: n)
+            }
+            lock.withLock { _seenAccountIds.append(acctId) }
+
+            if acctId == "acct-1" {
+                let errBody = "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"You have reached your usage limit\",\"resets_in_seconds\":3600}}"
+                let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nx-codex-primary-used-percent: 100\r\nx-codex-primary-reset-after-seconds: 3600\r\nx-codex-plan-type: plus\r\nContent-Length: \(errBody.utf8.count)\r\nConnection: close\r\n\r\n\(errBody)"
+                _ = resp.withCString { Darwin.send(fd, $0, strlen($0), 0) }
+                return
+            }
+
+            let sse = """
+            data: {"type":"response.output_text.delta","delta":"Rotated to account 2!"}
+
+            data: {"type":"response.completed","response":{"id":"resp_ok","status":"completed","usage":{"input_tokens":10,"output_tokens":5}}}
+
+            """
+            let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-primary-used-percent: 12\r\nx-codex-secondary-used-percent: 5\r\nx-codex-plan-type: plus\r\nContent-Length: \(sse.utf8.count)\r\nConnection: close\r\n\r\n\(sse)"
+            _ = resp.withCString { Darwin.send(fd, $0, strlen($0), 0) }
+        }
+    }
 }
 
 private final class LogRecorder: @unchecked Sendable {
