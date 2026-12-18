@@ -2601,12 +2601,13 @@ struct OpenAGCoreTests {
         let store = CodexAuthStore(fileURL: legacyFile, homeDirectory: tmp)
         #expect(store.loadAccounts().count == 1)
         #expect(store.activeAccountId() == "acct-1")
+        store.updateQuota(accountId: "acct-1", quota: CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 30, secondaryUsedPercent: 20))
 
         _ = try store.upsertAccount(auth: auth2, quota: CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 5, secondaryUsedPercent: 5))
         #expect(store.loadAccounts().count == 2)
 
-        // Sticky ranking keeps active acct-1 first while healthy (preserves prompt cache)
-        #expect(store.rankedCandidateAccounts().map(\.id) == ["acct-1", "acct-2"])
+        // Sticky ranking keeps active PLUS acct-1 first while healthy even if PLUS acct-2 has higher quota (preserves prompt cache)
+        #expect(store.rankedCandidateAccounts(forModel: "gpt-6.3-astra").map(\.id) == ["acct-1", "acct-2"])
 
         // Importing a newer ~/.codex/auth.json for acct-1 must NOT erase acct-2
         let cliJSON = """
@@ -2662,6 +2663,33 @@ struct OpenAGCoreTests {
         #expect((resp2 as? HTTPURLResponse)?.statusCode == 200)
         #expect((String(data: respData2, encoding: .utf8) ?? "").contains("Rotated to account 2!"))
         #expect(mockUpstream.seenAccountIds == ["acct-1", "acct-2", "acct-2"])
+
+        // 6. FREE accounts must be excluded from paid Astra/Sol models and never stay sticky over a recovered PLUS account!
+        let freeAuth = CodexAuthData(accessToken: "tok-free", refreshToken: "rt-free", expiresAt: futureExp, accountId: "acct-free", email: "free@example.com")
+        let freeAcc = CodexAccount(
+            id: "acct-free",
+            auth: freeAuth,
+            quota: CodexQuotaSnapshot(planType: "free", primaryUsedPercent: 0),
+            supportedModels: ["gpt-6-luna", "gpt-5.6-luna"]
+        )
+        let plusAcc = CodexAccount(
+            id: "acct-plus",
+            auth: auth1,
+            quota: CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 20, secondaryUsedPercent: 10),
+            supportedModels: ["gpt-6.3-astra", "gpt-6-luna"]
+        )
+        // Even if acct-free was sticky, recovered PLUS wins for both gpt-6-luna and gpt-6.3-astra!
+        #expect(CodexAuthStore.rankAccounts([freeAcc, plusAcc], activeAccountId: "acct-free", modelHint: "gpt-6.3-astra").map(\.id) == ["acct-plus"])
+        #expect(CodexAuthStore.rankAccounts([freeAcc, plusAcc], activeAccountId: "acct-free", modelHint: "gpt-6-luna").map(\.id) == ["acct-plus", "acct-free"])
+        // If PLUS is exhausted, requesting gpt-6.3-astra must NOT fall back to FREE (keeps PLUS so real 429 is returned instead of FREE's 400!)
+        let plusExhausted = CodexAccount(
+            id: "acct-plus",
+            auth: auth1,
+            quota: CodexQuotaSnapshot(planType: "plus", allowed: false, limitReached: true, primaryUsedPercent: 100, primaryResetAt: now + 3600),
+            cooldownUntil: now + 3600,
+            supportedModels: ["gpt-6.3-astra", "gpt-6-luna"]
+        )
+        #expect(CodexAuthStore.rankAccounts([freeAcc, plusExhausted], activeAccountId: "acct-plus", modelHint: "gpt-6.3-astra", now: now).map(\.id) == ["acct-plus"])
     }
 }
 

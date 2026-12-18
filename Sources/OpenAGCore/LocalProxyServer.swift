@@ -1413,11 +1413,15 @@ public final class LocalProxyServer: @unchecked Sendable {
         let codexEffort = CodexTranslators.resolveReasoningEffort(requestedEffort, model: resolvedModel)
         let loggedModel = codexEffort.map { "\(resolvedModel) (\($0))" } ?? resolvedModel
 
-        let candidates = codexStore.rankedCandidateAccounts()
+        let candidates = codexStore.rankedCandidateAccounts(forModel: resolvedModel)
         guard !candidates.isEmpty else {
-            let msg = CodexError.notAuthenticated.localizedDescription
-            await writeErrorJSON(to: client, status: 401, message: msg, isAnthropic: isAnthropic)
-            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: "Native Codex", status: 401, startTime: startTime, error: msg)
+            let hasAnyAccount = !codexStore.loadAccounts().isEmpty
+            let statusCode = hasAnyAccount ? 400 : 401
+            let msg = hasAnyAccount
+                ? "No enabled ChatGPT account in the pool supports '\(resolvedModel)' (Plus/Pro subscription required)"
+                : CodexError.notAuthenticated.localizedDescription
+            await writeErrorJSON(to: client, status: statusCode, message: msg, isAnthropic: isAnthropic)
+            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: "Native Codex", status: statusCode, startTime: startTime, error: msg)
             return
         }
 
@@ -1433,6 +1437,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         var lastStatus = 502
         var lastErrorMsg = "All Codex accounts failed"
         var lastRoute = "Native Codex"
+        var rateLimitedFallback: (status: Int, message: String, route: String)? = nil
 
         for (candidateIdx, candidate) in candidates.enumerated() {
             if client.isClosed { return }
@@ -1518,6 +1523,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                         lastStatus = status
                         lastErrorMsg = errStr
                         lastRoute = routeLabel
+                        if status == 429 && rateLimitedFallback == nil {
+                            rateLimitedFallback = (status, errStr, routeLabel)
+                        }
                         if hasMoreCandidates {
                             emitLog(
                                 method: "POST",
@@ -1542,6 +1550,34 @@ public final class LocalProxyServer: @unchecked Sendable {
                         if let headerQuota {
                             codexStore.updateQuota(accountId: candidate.id, quota: headerQuota)
                             onCodexAccountsChanged?()
+                        }
+                        let lowerErr = errStr.lowercased()
+                        let isUnsupportedModel = (status == 400 || status == 404) && (
+                            lowerErr.contains("model_not_in_accessible_catalog")
+                            || lowerErr.contains("model_not_found")
+                            || lowerErr.contains("is not supported when using codex")
+                        )
+                        if isUnsupportedModel {
+                            codexStore.recordUnsupportedModel(accountId: candidate.id, model: resolvedModel)
+                            onCodexAccountsChanged?()
+                            if hasMoreCandidates {
+                                emitLog(
+                                    method: "POST",
+                                    path: path,
+                                    reqModel: requestedModel,
+                                    resModel: loggedModel,
+                                    route: routeLabel,
+                                    status: status,
+                                    startTime: startTime,
+                                    error: "Model unsupported on account — trying next ChatGPT account"
+                                )
+                                break
+                            }
+                            if let rl = rateLimitedFallback {
+                                await writeErrorJSON(to: client, status: rl.status, message: String(rl.message.prefix(400)), isAnthropic: isAnthropic)
+                                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: rl.route, status: rl.status, startTime: startTime, error: String(rl.message.prefix(120)))
+                                return
+                            }
                         }
                         lastStatus = status
                         lastErrorMsg = errStr

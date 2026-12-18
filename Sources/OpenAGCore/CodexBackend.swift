@@ -141,6 +141,8 @@ public struct CodexAccount: Codable, Identifiable, Equatable, Sendable {
     public var cooldownUntil: Int64? // Unix seconds (set on 429 / usage limit)
     public var lastError: String?
     public var lastUsed: Int64?
+    public var supportedModels: [String]?
+    public var unsupportedModels: [String]?
 
     public init(
         id: String? = nil,
@@ -149,7 +151,9 @@ public struct CodexAccount: Codable, Identifiable, Equatable, Sendable {
         disabled: Bool = false,
         cooldownUntil: Int64? = nil,
         lastError: String? = nil,
-        lastUsed: Int64? = nil
+        lastUsed: Int64? = nil,
+        supportedModels: [String]? = nil,
+        unsupportedModels: [String]? = nil
     ) {
         self.id = id ?? auth.canonicalAccountKey
         self.auth = auth
@@ -158,6 +162,8 @@ public struct CodexAccount: Codable, Identifiable, Equatable, Sendable {
         self.cooldownUntil = cooldownUntil
         self.lastError = lastError
         self.lastUsed = lastUsed
+        self.supportedModels = supportedModels
+        self.unsupportedModels = unsupportedModels
     }
 
     public var displayEmail: String {
@@ -214,6 +220,30 @@ public struct CodexAccount: Codable, Identifiable, Equatable, Sendable {
 
     public func isHealthyForUse(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
         !disabled && !auth.accessToken.isEmpty && !isInCooldown(now: now) && !isQuotaExhausted(now: now)
+    }
+
+    /// Checks whether this ChatGPT account can serve `model` based on its discovered `/codex/models` catalog,
+    /// runtime `model_not_in_accessible_catalog` rejections, and plan tier (`FREE` accounts only get Luna/mini models).
+    public func supportsModel(_ model: String?) -> Bool {
+        guard let raw = model?.trimmingCharacters(in: .whitespacesAndNewlines), !raw.isEmpty else {
+            return true
+        }
+        let lower = raw.lowercased()
+        if let unsupported = unsupportedModels,
+           unsupported.contains(where: { $0.lowercased() == lower }) {
+            return false
+        }
+        if let supported = supportedModels, !supported.isEmpty {
+            return supported.contains(where: { $0.lowercased() == lower })
+        }
+        // Fallback before per-account catalog is fetched: ChatGPT FREE accounts never have Astra/Sol/Terra/Pro Codex models
+        if normalizedPlan == "FREE" {
+            if lower.contains("astra") || lower.contains("sol") || lower.contains("terra")
+                || lower.contains("codex") || lower.contains("pro") {
+                return false
+            }
+        }
+        return true
     }
 
     public func matchesIdentity(of otherAuth: CodexAuthData) -> Bool {
@@ -384,30 +414,38 @@ public final class CodexAuthStore: @unchecked Sendable {
         loadDatabase().activeAccountId
     }
 
-    /// Returns enabled accounts ordered for proxy routing:
-    /// 1. Sticky `activeAccountId` first (if healthy) to preserve OpenAI prompt caching without ping-ponging.
-    /// 2. Other healthy accounts ordered by tier (`pro > team > plus > free`), then remaining quota (min 5h/7d), then 5h quota.
-    /// 3. If ALL enabled accounts are currently in cooldown or 0%, returns the single account with the earliest reset time as a fallback probe.
-    public func rankedCandidateAccounts(now: Int64 = Int64(Date().timeIntervalSince1970)) -> [CodexAccount] {
+    /// Returns enabled accounts eligible for `modelHint`, ordered for proxy routing:
+    /// 1. Higher subscription tier FIRST (`pro > team > plus > free`) so a Free account never stays sticky over a recovered Plus/Pro account.
+    /// 2. Within the same tier, sticky `activeAccountId` FIRST (if healthy) to preserve OpenAI prompt caching without ping-ponging.
+    /// 3. Remaining quota (min 5h/7d), then 5h quota.
+    /// 4. If ALL eligible accounts are currently in cooldown or 0%, returns the single eligible account with the earliest reset time.
+    public func rankedCandidateAccounts(
+        forModel modelHint: String? = nil,
+        now: Int64 = Int64(Date().timeIntervalSince1970)
+    ) -> [CodexAccount] {
         let db = loadDatabase()
-        return Self.rankAccounts(db.accounts, activeAccountId: db.activeAccountId, now: now)
+        return Self.rankAccounts(db.accounts, activeAccountId: db.activeAccountId, modelHint: modelHint, now: now)
     }
 
     public static func rankAccounts(
         _ accounts: [CodexAccount],
         activeAccountId: String?,
+        modelHint: String? = nil,
         now: Int64 = Int64(Date().timeIntervalSince1970)
     ) -> [CodexAccount] {
         let enabled = accounts.filter { !$0.disabled && !$0.auth.accessToken.isEmpty }
         guard !enabled.isEmpty else { return [] }
 
-        let healthy = enabled.filter { $0.isHealthyForUse(now: now) }
+        let modelEligible = enabled.filter { $0.supportsModel(modelHint) }
+        guard !modelEligible.isEmpty else { return [] }
+
+        let healthy = modelEligible.filter { $0.isHealthyForUse(now: now) }
         if !healthy.isEmpty {
             let sorted = healthy.sorted { a, b in
+                if a.tierScore != b.tierScore { return a.tierScore > b.tierScore }
                 let aSticky = (activeAccountId != nil && a.id == activeAccountId)
                 let bSticky = (activeAccountId != nil && b.id == activeAccountId)
                 if aSticky != bSticky { return aSticky }
-                if a.tierScore != b.tierScore { return a.tierScore > b.tierScore }
                 let ra = a.effectiveRemainingPercent(now: now)
                 let rb = b.effectiveRemainingPercent(now: now)
                 if ra != rb { return ra > rb }
@@ -419,11 +457,12 @@ public final class CodexAuthStore: @unchecked Sendable {
             return sorted
         }
 
-        // All enabled accounts are exhausted/in cooldown: return the one whose reset is soonest (or least stale)
-        let fallback = enabled.sorted { a, b in
+        // All eligible accounts are exhausted/in cooldown: return the highest-tier / soonest-reset eligible account
+        let fallback = modelEligible.sorted { a, b in
             let ra = a.nextResetAt(now: now) ?? Int64.max
             let rb = b.nextResetAt(now: now) ?? Int64.max
             if ra != rb { return ra < rb }
+            if a.tierScore != b.tierScore { return a.tierScore > b.tierScore }
             return a.displayEmail.localizedCaseInsensitiveCompare(b.displayEmail) == .orderedAscending
         }
         return Array(fallback.prefix(1))
@@ -544,10 +583,43 @@ public final class CodexAuthStore: @unchecked Sendable {
                 lastUpdated: now
             )
         }
-        // Automatically move sticky pointer to the next healthy account if one exists
-        if db.activeAccountId == accountId,
-           let next = Self.rankAccounts(db.accounts, activeAccountId: nil, now: now).first(where: { $0.id != accountId && $0.isHealthyForUse(now: now) }) {
-            db.activeAccountId = next.id
+        // Automatically move sticky pointer to the next healthy account in the same or higher tier (never demote Plus/Pro onto Free)
+        if db.activeAccountId == accountId {
+            let curTier = db.accounts[idx].tierScore
+            if let next = Self.rankAccounts(db.accounts, activeAccountId: nil, now: now)
+                .first(where: { $0.id != accountId && $0.isHealthyForUse(now: now) && $0.tierScore >= curTier }) {
+                db.activeAccountId = next.id
+            }
+        }
+        try? saveDatabaseLocked(db)
+    }
+
+    public func recordUnsupportedModel(accountId: String, model: String) {
+        let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        guard !trimmed.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        var list = db.accounts[idx].unsupportedModels ?? []
+        if !list.contains(where: { $0.lowercased() == trimmed }) {
+            list.append(trimmed)
+            db.accounts[idx].unsupportedModels = list
+            try? saveDatabaseLocked(db)
+        }
+    }
+
+    public func updateSupportedModels(accountId: String, modelSlugs: [String]) {
+        guard !modelSlugs.isEmpty else { return }
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        db.accounts[idx].supportedModels = modelSlugs
+        if let unsupported = db.accounts[idx].unsupportedModels {
+            let slugSet = Set(modelSlugs.map { $0.lowercased() })
+            let remaining = unsupported.filter { !slugSet.contains($0.lowercased()) }
+            db.accounts[idx].unsupportedModels = remaining.isEmpty ? nil : remaining
         }
         try? saveDatabaseLocked(db)
     }
@@ -896,10 +968,44 @@ public final class CodexAuthStore: @unchecked Sendable {
                 let accId = acc.id
                 group.addTask {
                     _ = try? await self.fetchUsage(forAccountId: accId)
+                    _ = try? await self.fetchSupportedModels(forAccountId: accId)
                 }
             }
         }
         return loadAccounts()
+    }
+
+    @discardableResult
+    public func fetchSupportedModels(forAccountId accountId: String) async throws -> [CatalogModel] {
+        var auth = try await ensureFreshAuth(forAccountId: accountId)
+        for attempt in 0..<2 {
+            var req = URLRequest(url: Self.modelsEndpoint)
+            req.httpMethod = "GET"
+            req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Accept")
+            req.setValue("codex_cli_rs/0.177.3 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
+            req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+            if let acct = auth.accountId, !acct.isEmpty {
+                req.setValue(acct, forHTTPHeaderField: "chatgpt-account-id")
+            }
+
+            let (data, resp) = try await Self.session.data(for: req)
+            let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
+            if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
+                auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true)
+                continue
+            }
+            guard (200..<300).contains(status) else {
+                let msg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+                throw CodexError.httpError(status: status, message: String(msg.prefix(200)))
+            }
+            let parsed = Self.parseCodexModelsJSON(data)
+            if !parsed.isEmpty {
+                updateSupportedModels(accountId: accountId, modelSlugs: parsed.map(\.id))
+            }
+            return parsed
+        }
+        return []
     }
 
     public static func parseWhamUsageJSON(
@@ -1197,10 +1303,15 @@ public final class CodexAuthStore: @unchecked Sendable {
         return []
     }
 
-    /// Queries `chatgpt.com/backend-api/codex/models` using the best available Codex account (failing over if needed) and persists the response.
+    /// Queries `chatgpt.com/backend-api/codex/models` using the highest-tier available Codex account
+    /// (even if in 5h responses cooldown, so a Free account never overwrites the paid catalog) and persists the response.
     public func fetchAvailableModels() async throws -> [CatalogModel] {
-        let candidates = rankedCandidateAccounts()
-        let pool = candidates.isEmpty ? loadAccounts() : candidates
+        let all = loadAccounts().filter { !$0.disabled && !$0.auth.accessToken.isEmpty }
+        let pool = all.sorted { a, b in
+            if a.tierScore != b.tierScore { return a.tierScore > b.tierScore }
+            if a.isHealthyForUse() != b.isHealthyForUse() { return a.isHealthyForUse() }
+            return a.displayEmail.localizedCaseInsensitiveCompare(b.displayEmail) == .orderedAscending
+        }
         guard !pool.isEmpty else { throw CodexError.notAuthenticated }
 
         var lastError: Error = CodexError.notAuthenticated
@@ -1230,6 +1341,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                     }
                     let parsed = Self.parseCodexModelsJSON(data)
                     if !parsed.isEmpty {
+                        updateSupportedModels(accountId: account.id, modelSlugs: parsed.map(\.id))
                         try? SystemOps.atomicReplace(path: modelsFileURL.path, data: data, mode: 0o600)
                     }
                     return parsed
