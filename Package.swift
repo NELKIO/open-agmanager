@@ -9,6 +9,7 @@ let package = Package(
     products: [
         .executable(name: "OpenAGManager", targets: ["OpenAGManager"]),
         .executable(name: "agy-pty", targets: ["OpenAGPTY"]),
+        .executable(name: "agy-pool", targets: ["OpenAGPool"]),
         .library(name: "OpenAGCore", targets: ["OpenAGCore"]),
         .executable(name: "OpenAGSelfTest", targets: ["OpenAGSelfTest"])
     ],
@@ -26,6 +27,11 @@ let package = Package(
             name: "OpenAGPTY",
             dependencies: ["OpenAGCore"],
             path: "Sources/OpenAGPTY"
+        ),
+        .executableTarget(
+            name: "OpenAGPool",
+            dependencies: ["OpenAGCore"],
+            path: "Sources/OpenAGPool"
         ),
         .executableTarget(
             name: "OpenAGSelfTest",

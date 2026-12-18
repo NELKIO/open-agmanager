@@ -2385,6 +2385,114 @@ struct OpenAGCoreTests {
         let fpAfter = CLIConversationMonitor.fileFingerprint(forDB: subDB)
         #expect(fpBefore != fpAfter)
     }
+
+    @Test("AGYPoolSupport compact table, capability tags, model alias folding, and account selection")
+    func agyPoolSupportEndToEnd() {
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        let reset2h = ISO8601DateFormatter().string(from: now.addingTimeInterval(7200 + 600))
+
+        func mkAcc(
+            id: String,
+            email: String,
+            tier: String,
+            isTrial: Bool,
+            g5: Double?,
+            g7: Double?,
+            c5: Double?,
+            c7: Double?,
+            models: [String],
+            gDesc: String = "Models: Gemini 4 Neon, Gemini 4 Carbon, Gemini 4 Hydrogen",
+            disabled: Bool = false
+        ) -> ManagedAccount {
+            var groups: [QuotaGroup] = []
+            if g5 != nil || g7 != nil {
+                var buckets: [QuotaBucket] = []
+                if let g5 {
+                    buckets.append(QuotaBucket(bucketId: "g-5h", window: "5h", remainingFraction: g5, resetTime: g5 == 0 ? reset2h : "", displayName: "Five Hour"))
+                }
+                if let g7 {
+                    buckets.append(QuotaBucket(bucketId: "g-7d", window: "weekly", remainingFraction: g7, resetTime: g7 == 0 ? reset2h : "", displayName: "Weekly"))
+                }
+                groups.append(QuotaGroup(displayName: "Gemini Models", description: gDesc, buckets: buckets))
+            }
+            if c5 != nil || c7 != nil {
+                var buckets: [QuotaBucket] = []
+                if let c5 {
+                    buckets.append(QuotaBucket(bucketId: "c-5h", window: "5h", remainingFraction: c5, resetTime: "", displayName: "Five Hour"))
+                }
+                if let c7 {
+                    buckets.append(QuotaBucket(bucketId: "c-7d", window: "weekly", remainingFraction: c7, resetTime: "", displayName: "Weekly"))
+                }
+                groups.append(QuotaGroup(displayName: "Claude and GPT models", description: "Claude Opus/Sonnet", buckets: buckets))
+            }
+            let modelQuotas = models.map { ModelQuota(name: $0, percentage: 100, resetTime: "") }
+            let quota = AccountQuota(
+                models: modelQuotas,
+                quotaGroups: groups,
+                subscriptionTier: tier,
+                tierDisplayName: isTrial ? "Google AI Pro · Trial" : "Google AI Pro",
+                isTrial: isTrial,
+                isForbidden: false,
+                lastUpdated: Int64(now.timeIntervalSince1970)
+            )
+            return ManagedAccount(
+                id: id,
+                email: email,
+                token: OAuthTokenData(accessToken: "at", refreshToken: "rt-\(id)", expiresIn: 3600, expiryTimestamp: Int64(now.timeIntervalSince1970) + 3600),
+                quota: quota,
+                disabled: disabled
+            )
+        }
+
+        let proActive = mkAcc(id: "p1", email: "alpha@example.com", tier: "PRO", isTrial: false, g5: 0.90, g7: 0.20, c5: 1.0, c7: 0.80, models: ["gemini-4-neon", "gemini-4-hydrogen", "claude-opus-5-5"])
+        let proDepletedG = mkAcc(id: "p2", email: "beta@example.com", tier: "PRO", isTrial: false, g5: 1.0, g7: 0.0, c5: 1.0, c7: 0.70, models: ["claude-opus-5-5"])
+        let trialHydro = mkAcc(id: "t1", email: "trial-one@example.com", tier: "PRO", isTrial: true, g5: 1.0, g7: 0.95, c5: nil, c7: nil, models: ["gemini-4-hydrogen"], gDesc: "Models: Gemini 4 Hydrogen")
+        let offAcc = mkAcc(id: "p3", email: "paused@example.com", tier: "PRO", isTrial: false, g5: 1.0, g7: 1.0, c5: 1.0, c7: 1.0, models: ["gemini-4-neon"], disabled: true)
+        let accounts = [offAcc, trialHydro, proDepletedG, proActive]
+
+        // 1. Capability tags
+        #expect(AGYPoolFormatter.capabilityTag(for: proActive) == "neon+hydro+claude")
+        #expect(AGYPoolFormatter.capabilityTag(for: proDepletedG) == "neon+hydro+claude")
+        #expect(AGYPoolFormatter.capabilityTag(for: trialHydro) == "hydro-only")
+
+        // 2. Compact table formatting (minimal tokens, sorted non-trial Pro -> Trial, active `*`, reset countdown on 0%)
+        let table = AGYPoolFormatter.formatCompactTable(accounts: accounts, activeEmail: "alpha@example.com", now: now)
+        let lines = table.split(separator: "\n").map(String.init)
+        #expect(lines.count == 5)
+        #expect(lines[1].contains("alpha@example.com | pro | neon+hydro+claude | 90/20% | 100/80% | ok*"))
+        #expect(lines[2].contains("beta@example.com | pro | neon+hydro+claude | 100/0(2h10m)% | 100/70% | ok"))
+        #expect(lines[3].contains("paused@example.com | pro | neon+hydro+claude | 100/100% | 100/100% | off"))
+        #expect(lines[4].contains("trial-one@example.com | trial | hydro-only | 100/95% | - | ok"))
+
+        // 3. Model alias normalization & argument preparation
+        #expect(AGYPoolSelector.normalizeModelID("neon", effort: "xhigh") == "gemini-4-neon-xhigh")
+        #expect(AGYPoolSelector.normalizeModelID("hydro", effort: "low") == "gemini-4-hydrogen-low")
+        #expect(AGYPoolSelector.normalizeModelID("opus") == "claude-opus-5-5-high")
+        let prep = AGYPoolSelector.prepareAgyArguments(from: ["-m", "neon", "--effort", "xhigh", "--quiet", "-p", "solve it"])
+        #expect(prep.modelHint == "gemini-4-neon-xhigh")
+        #expect(prep.agyArgs == ["--model", "gemini-4-neon-xhigh", "-p", "solve it"])
+        #expect(prep.quietMeta == true)
+
+        // 4. Account resolution & pre-flight capability checks
+        #expect((try? AGYPoolSelector.selectAccount(selector: "1", from: accounts, modelHint: "gemini-4-neon-high").get().email) == "alpha@example.com")
+        #expect((try? AGYPoolSelector.selectAccount(selector: "trial-one", from: accounts, modelHint: "gemini-4-hydrogen-high").get().email) == "trial-one@example.com")
+        #expect((try? AGYPoolSelector.selectAccount(selector: "trial", from: accounts, modelHint: "gemini-4-hydrogen-high").get().email) == "trial-one@example.com")
+        #expect((try? AGYPoolSelector.selectAccount(selector: "auto", from: accounts, modelHint: "gemini-4-neon-high").get().email) == "alpha@example.com")
+
+        // Requesting Neon on a hydro-only Trial account must fail fast before spawning `agy`
+        if case .failure(.unsupportedModel(let email, let caps, _)) = AGYPoolSelector.selectAccount(selector: "trial-one", from: accounts, modelHint: "gemini-4-neon-high") {
+            #expect(email == "trial-one@example.com")
+            #expect(caps == "hydro-only")
+        } else {
+            Issue.record("Expected unsupportedModel failure for Neon on hydro-only Trial account")
+        }
+        // Disabled account rejected
+        if case .failure(.accountUnhealthy(let email, _)) = AGYPoolSelector.selectAccount(selector: "paused", from: accounts) {
+            #expect(email == "paused@example.com")
+        } else {
+            Issue.record("Expected accountUnhealthy failure for disabled account")
+        }
+    }
 }
 
 private final class LogRecorder: @unchecked Sendable {

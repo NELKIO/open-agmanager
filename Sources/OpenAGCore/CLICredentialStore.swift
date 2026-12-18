@@ -211,30 +211,48 @@ public enum CLICredentialStore {
         return nil
     }
 
-    public static func switchActiveCLIAccount(
-        _ account: ManagedAccount,
-        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
-    ) throws {
-        let payload = try buildKeyringJSONPayload(token: account.token)
-        let encoded = encodeGoKeyringValue(payload)
+    /// Reads the raw `go-keyring-base64:...` secret currently stored in macOS Keychain for `agy`.
+    public static func readRawKeychainSecret() -> String? {
+        let res = SystemOps.runProcess("/usr/bin/security", arguments: [
+            "find-generic-password",
+            "-s", keychainService,
+            "-a", keychainAccount,
+            "-w"
+        ], timeout: 5)
+        guard res.exitCode == 0 else { return nil }
+        let secret = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
+        return secret.isEmpty ? nil : secret
+    }
 
-        // Pass the secret via stdin to `/usr/bin/security -i` so it never appears in process argv,
-        // and omit `-A` so macOS never prompts to modify the Keychain item's ACL.
-        let cmd = buildSecurityUpdateCommand(encodedValue: encoded)
+    /// Updates ONLY the macOS Keychain item (`service="gemini"`, `account="antigravity"`) without touching
+    /// `~/.gemini/antigravity-cli/antigravity-oauth-token` (so open `agy-pty` sessions are never disrupted).
+    public static func writeKeychainOnly(encodedValue: String) throws {
+        let cmd = buildSecurityUpdateCommand(encodedValue: encodedValue)
         var res = SystemOps.runProcess("/usr/bin/security", arguments: ["-i"], stdin: Data(cmd.utf8), timeout: 15)
         if res.exitCode != 0 {
-            // If a legacy item exists with a conflicting ACL owned by another binary, recreate cleanly
-            // under `/usr/bin/security` (still without `-A`) so future switches are prompt-free.
             let recreateCmd =
                 "delete-generic-password -s \(keychainService) -a \(keychainAccount)\n"
-                + "add-generic-password -s \(keychainService) -a \(keychainAccount) -w \(encoded)\n"
+                + "add-generic-password -s \(keychainService) -a \(keychainAccount) -w \(encodedValue)\n"
             res = SystemOps.runProcess("/usr/bin/security", arguments: ["-i"], stdin: Data(recreateCmd.utf8), timeout: 15)
         }
         if res.exitCode != 0 {
             let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
             throw CLICredentialError.securityFailed(errText.isEmpty ? "security -i exited with \(res.exitCode)" : errText)
         }
+    }
 
+    /// Encodes `token` and updates ONLY the macOS Keychain item (prompt-free, zero local file side effects).
+    public static func writeKeychainOnly(token: OAuthTokenData) throws {
+        let payload = try buildKeyringJSONPayload(token: token)
+        let encoded = encodeGoKeyringValue(payload)
+        try writeKeychainOnly(encodedValue: encoded)
+    }
+
+    public static func switchActiveCLIAccount(
+        _ account: ManagedAccount,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) throws {
+        try writeKeychainOnly(token: account.token)
         try syncLocalFiles(account: account, homeDirectory: homeDirectory)
     }
 }
