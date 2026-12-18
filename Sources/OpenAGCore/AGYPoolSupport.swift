@@ -40,18 +40,22 @@ public enum AGYPoolFormatter {
 
         var hasNeon = modelNames.contains(where: { $0.contains("neon") || $0.contains("carbon") })
             || groupTexts.contains(where: { $0.contains("neon") || $0.contains("carbon") })
+        var hasHelium = modelNames.contains(where: { $0.contains("helium") })
+            || groupTexts.contains(where: { $0.contains("helium") })
         var hasHydro = modelNames.contains(where: { $0.contains("hydrogen") })
             || groupTexts.contains(where: { $0.contains("hydrogen") || $0.contains("gemini") })
         var hasClaude = modelNames.contains(where: { $0.contains("claude") || $0.contains("opus") || $0.contains("sonnet") })
             || groupTexts.contains(where: { $0.contains("claude") || $0.contains("3p") })
 
         // Fallback when Google omits exhausted models from `models[]` while tier metadata is known
-        if !hasNeon && !hasHydro && !hasClaude {
+        if !hasNeon && !hasHelium && !hasHydro && !hasClaude {
             if account.isPaidNonTrial {
                 hasNeon = true
+                hasHelium = true
                 hasHydro = true
                 hasClaude = true
             } else if account.isTrialSubscription || account.normalizedTier == "FREE" {
+                hasHelium = true
                 hasHydro = true
             }
         }
@@ -65,11 +69,11 @@ public enum AGYPoolFormatter {
             }
         }
 
-        if hasNeon && hasHydro && hasClaude { return "neon+hydro+claude" }
-        if hasNeon && hasHydro { return "neon+hydro" }
-        if hasNeon && hasClaude { return "neon+claude" }
+        if hasNeon && hasClaude { return "neon+helium+claude" }
+        if hasNeon && (hasHelium || hasHydro) { return "neon+helium" }
         if hasNeon { return "neon" }
-        if hasHydro && hasClaude { return "hydro+claude" }
+        if (hasHelium || hasHydro) && hasClaude { return "helium+claude" }
+        if hasHelium { return "helium-only" }
         if hasHydro { return "hydro-only" }
         if hasClaude { return "claude-only" }
         return "none"
@@ -279,6 +283,12 @@ public enum AGYPoolSelector {
         case "neon-high": baseResolved = "gemini-4-neon-high"
         case "neon-xhigh", "neon-max": baseResolved = "gemini-4-neon-xhigh"
 
+        case "helium", "gemini-helium", "gemini-4-helium": baseResolved = "gemini-helium-xhigh"
+        case "helium-low", "gemini-4-helium-low": baseResolved = "gemini-helium-low"
+        case "helium-medium", "helium-med", "gemini-4-helium-medium": baseResolved = "gemini-helium-medium"
+        case "helium-high", "gemini-4-helium-high": baseResolved = "gemini-helium-high"
+        case "helium-xhigh", "helium-max", "gemini-4-helium-xhigh": baseResolved = "gemini-helium-xhigh"
+
         case "hydro", "hydrogen", "gemini-4-hydrogen": baseResolved = "gemini-4-hydrogen-high"
         case "hydro-low", "hydrogen-low": baseResolved = "gemini-4-hydrogen-low"
         case "hydro-medium", "hydro-med", "hydrogen-medium": baseResolved = "gemini-4-hydrogen-medium"
@@ -305,9 +315,9 @@ public enum AGYPoolSelector {
         case "orchestrator-neon":
             return "gemini-pro-orchestrator-neon"
         default:
-            baseResolved = (lower.hasPrefix("gemini-4-neon-") || lower.hasPrefix("gemini-4-hydrogen-")
-                || lower.hasPrefix("gemini-4-carbon-") || lower.hasPrefix("claude-opus-5-5-")
-                || lower.hasPrefix("claude-sonnet-5-5-")) ? lower : trimmed
+            baseResolved = (lower.hasPrefix("gemini-4-neon-") || lower.hasPrefix("gemini-helium-")
+                || lower.hasPrefix("gemini-4-hydrogen-") || lower.hasPrefix("gemini-4-carbon-")
+                || lower.hasPrefix("claude-opus-5-5-") || lower.hasPrefix("claude-sonnet-5-5-")) ? lower : trimmed
         }
 
         guard let eff = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
@@ -317,6 +327,7 @@ public enum AGYPoolSelector {
 
         let families: [(prefix: String, supportsXHigh: Bool)] = [
             ("gemini-4-neon", true),
+            ("gemini-helium", true),
             ("gemini-4-hydrogen", true),
             ("gemini-4-carbon", false),
             ("claude-opus-5-5", false),
@@ -536,7 +547,7 @@ public enum AGYPoolSelector {
         // Handle paid Pro accounts whose Gemini 7d quota hit 0% (Google temporarily drops Gemini models from `models[]`
         // while `quotaGroups` still lists Gemini 4 Neon/Carbon/Hydrogen). Let the caller see real 429 or check caps.
         let lower = modelHint.lowercased()
-        let isGemini = lower.contains("gemini") || lower.contains("neon") || lower.contains("carbon") || lower.contains("hydrogen")
+        let isGemini = lower.contains("gemini") || lower.contains("neon") || lower.contains("carbon") || lower.contains("helium") || lower.contains("hydrogen")
         if isGemini && account.isPaidNonTrial {
             if let q = account.quota, q.quotaGroups.contains(where: { $0.displayName.lowercased().contains("gemini") }) {
                 return true

@@ -2451,21 +2451,25 @@ struct OpenAGCoreTests {
         let accounts = [offAcc, trialHydro, proDepletedG, proActive]
 
         // 1. Capability tags
-        #expect(AGYPoolFormatter.capabilityTag(for: proActive) == "neon+hydro+claude")
-        #expect(AGYPoolFormatter.capabilityTag(for: proDepletedG) == "neon+hydro+claude")
+        #expect(AGYPoolFormatter.capabilityTag(for: proActive) == "neon+helium+claude")
+        #expect(AGYPoolFormatter.capabilityTag(for: proDepletedG) == "neon+helium+claude")
         #expect(AGYPoolFormatter.capabilityTag(for: trialHydro) == "hydro-only")
 
         // 2. Compact table formatting (minimal tokens, sorted non-trial Pro -> Trial, active `*`, reset countdown on 0%)
         let table = AGYPoolFormatter.formatCompactTable(accounts: accounts, activeEmail: "alpha@example.com", now: now)
         let lines = table.split(separator: "\n").map(String.init)
         #expect(lines.count == 5)
-        #expect(lines[1].contains("alpha@example.com | pro | neon+hydro+claude | 90/20% | 100/80% | ok*"))
-        #expect(lines[2].contains("beta@example.com | pro | neon+hydro+claude | 100/0(2h10m)% | 100/70% | ok"))
-        #expect(lines[3].contains("paused@example.com | pro | neon+hydro+claude | 100/100% | 100/100% | off"))
+        #expect(lines[1].contains("alpha@example.com | pro | neon+helium+claude | 90/20% | 100/80% | ok*"))
+        #expect(lines[2].contains("beta@example.com | pro | neon+helium+claude | 100/0(2h10m)% | 100/70% | ok"))
+        #expect(lines[3].contains("paused@example.com | pro | neon+helium+claude | 100/100% | 100/100% | off"))
         #expect(lines[4].contains("trial-one@example.com | trial | hydro-only | 100/95% | - | ok"))
 
         // 3. Model alias normalization & argument preparation (including valued flag protection & suffixed --effort override)
         #expect(AGYPoolSelector.normalizeModelID("neon", effort: "xhigh") == "gemini-4-neon-xhigh")
+        #expect(AGYPoolSelector.normalizeModelID("helium") == "gemini-helium-xhigh")
+        #expect(AGYPoolSelector.normalizeModelID("helium-xhigh") == "gemini-helium-xhigh")
+        #expect(AGYPoolSelector.normalizeModelID("helium-low", effort: "xhigh") == "gemini-helium-xhigh")
+        #expect(AGYPoolSelector.normalizeModelID("gemini-4-helium-xhigh") == "gemini-helium-xhigh")
         #expect(AGYPoolSelector.normalizeModelID("gemini-4-neon-high", effort: "xhigh") == "gemini-4-neon-xhigh")
         #expect(AGYPoolSelector.normalizeModelID("hydro-xhigh", effort: "low") == "gemini-4-hydrogen-low")
         #expect(AGYPoolSelector.normalizeModelID("claude-opus-5-5-low", effort: "xhigh") == "claude-opus-5-5-high")

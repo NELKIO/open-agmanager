@@ -581,11 +581,11 @@ private func printUsage() {
     print("""
     agy-pool — multi-account quota viewer & concurrent launcher for `agy`
     Usage:
-      agy-pool ls [--cached|--refresh]          Compact quotas & model caps (neon+hydro+claude vs hydro-only)
+      agy-pool ls [--cached|--refresh]          Compact quotas & model caps (neon+helium+claude vs helium-only)
       agy-pool pick [model] [--tier pro|trial]  Print best idle account email for model/tier
       agy-pool run <acct|auto|pro|trial> [-m <model>] [agy flags...] -p "<prompt>"
         acct: 1-based index, email/prefix (e.g. alice, work), auto, pro, or trial
-        -m aliases: neon[-low|medium|high|xhigh], hydro[-low|medium|high|xhigh], carbon, opus, sonnet
+        -m aliases: helium[-low|medium|high|xhigh], neon[-low|medium|high|xhigh], hydro, carbon, opus, sonnet
         Supports parallel multi-account sessions without changing global `agy` account.
     """)
 }
