@@ -57,7 +57,8 @@ public enum CLIWrapperArgBuilder {
         return false
     }
 
-    /// Extracts an explicit `--log-file` path from CLI arguments (if provided by the user).
+    /// Extracts an explicit `--log-file` path from CLI arguments (if provided by the user),
+    /// skipping values belonging to other valued flags (such as `-p "--log-file=/tmp/fake"`).
     public static func extractLogFilePath(from args: [String]) -> String? {
         var i = 0
         while i < args.count {
@@ -73,6 +74,10 @@ public enum CLIWrapperArgBuilder {
             if a.hasPrefix("--log-file=") {
                 let v = String(a.dropFirst("--log-file=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty { return v }
+            }
+            if valuedFlags.contains(a) {
+                i += 2
+                continue
             }
             i += 1
         }

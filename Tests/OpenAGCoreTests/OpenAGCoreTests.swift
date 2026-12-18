@@ -2464,8 +2464,11 @@ struct OpenAGCoreTests {
         #expect(lines[3].contains("paused@example.com | pro | neon+hydro+claude | 100/100% | 100/100% | off"))
         #expect(lines[4].contains("trial-one@example.com | trial | hydro-only | 100/95% | - | ok"))
 
-        // 3. Model alias normalization & argument preparation
+        // 3. Model alias normalization & argument preparation (including valued flag protection & suffixed --effort override)
         #expect(AGYPoolSelector.normalizeModelID("neon", effort: "xhigh") == "gemini-4-neon-xhigh")
+        #expect(AGYPoolSelector.normalizeModelID("gemini-4-neon-high", effort: "xhigh") == "gemini-4-neon-xhigh")
+        #expect(AGYPoolSelector.normalizeModelID("hydro-xhigh", effort: "low") == "gemini-4-hydrogen-low")
+        #expect(AGYPoolSelector.normalizeModelID("claude-opus-5-5-low", effort: "xhigh") == "claude-opus-5-5-high")
         #expect(AGYPoolSelector.normalizeModelID("hydro", effort: "low") == "gemini-4-hydrogen-low")
         #expect(AGYPoolSelector.normalizeModelID("opus") == "claude-opus-5-5-high")
         let prep = AGYPoolSelector.prepareAgyArguments(from: ["-m", "neon", "--effort", "xhigh", "--quiet", "-p", "solve it"])
@@ -2473,11 +2476,38 @@ struct OpenAGCoreTests {
         #expect(prep.agyArgs == ["--model", "gemini-4-neon-xhigh", "-p", "solve it"])
         #expect(prep.quietMeta == true)
 
-        // 4. Account resolution & pre-flight capability checks
+        // Values of valued `agy` flags like `-p "-q"` or `-p "--log-file=/tmp/fake"` must NEVER be stolen!
+        let flagLikePrompt = AGYPoolSelector.prepareAgyArguments(from: ["-m", "hydro-low", "-p", "-q", "--add-dir", "-m"])
+        #expect(flagLikePrompt.quietMeta == false)
+        #expect(flagLikePrompt.modelHint == "gemini-4-hydrogen-low")
+        #expect(flagLikePrompt.agyArgs == ["--model", "gemini-4-hydrogen-low", "-p", "-q", "--add-dir", "-m"])
+        #expect(CLIWrapperArgBuilder.extractLogFilePath(from: ["-p", "--log-file=/tmp/fake", "-m", "hydro-low"]) == nil)
+        #expect(CLIWrapperArgBuilder.extractLogFilePath(from: ["-p", "--log-file", "--log-file", "/tmp/real.log"]) == "/tmp/real.log")
+
+        // 4. Account resolution, lease-aware parallel load-spreading, & pre-flight capability checks
+        let trialHydro2 = mkAcc(id: "t2", email: "trial-two@example.com", tier: "PRO", isTrial: true, g5: 1.0, g7: 0.08, c5: nil, c7: nil, models: ["gemini-4-hydrogen"], gDesc: "Models: Gemini 4 Hydrogen")
+        let allWith2Trials = accounts + [trialHydro2]
+
         #expect((try? AGYPoolSelector.selectAccount(selector: "1", from: accounts, modelHint: "gemini-4-neon-high").get().email) == "alpha@example.com")
         #expect((try? AGYPoolSelector.selectAccount(selector: "trial-one", from: accounts, modelHint: "gemini-4-hydrogen-high").get().email) == "trial-one@example.com")
-        #expect((try? AGYPoolSelector.selectAccount(selector: "trial", from: accounts, modelHint: "gemini-4-hydrogen-high").get().email) == "trial-one@example.com")
+        #expect((try? AGYPoolSelector.selectAccount(selector: "trial", from: allWith2Trials, modelHint: "gemini-4-hydrogen-high").get().email) == "trial-one@example.com")
+        // Even with a large quota gap (95% vs 8%), an active lease on trial-one spreads the 2nd parallel call to idle trial-two!
+        #expect((try? AGYPoolSelector.selectAccount(selector: "trial", from: allWith2Trials, modelHint: "gemini-4-hydrogen-high", activeLeaseCounts: ["t1": 1]).get().email) == "trial-two@example.com")
+        // Busy paid Pro accounts NEVER spill onto Trial while paid quota remains
+        #expect((try? AGYPoolSelector.selectAccount(selector: "auto", from: allWith2Trials, modelHint: "gemini-4-hydrogen-high", activeLeaseCounts: ["p1": 4]).get().email) == "alpha@example.com")
         #expect((try? AGYPoolSelector.selectAccount(selector: "auto", from: accounts, modelHint: "gemini-4-neon-high").get().email) == "alpha@example.com")
+
+        // 5. AGYPoolLeaseStore registers live PIDs, prunes dead PIDs, and shows `(Nrun)` in compact table
+        let leaseURL = FileManager.default.temporaryDirectory.appendingPathComponent("openag-leases-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: leaseURL) }
+        AGYPoolLeaseStore.register(pid: 1001, accountId: "t1", in: leaseURL, now: 1000, isAlive: { $0 == 1001 || $0 == 1002 })
+        AGYPoolLeaseStore.register(pid: 9999, accountId: "t1", in: leaseURL, now: 1000, isAlive: { $0 == 1001 || $0 == 1002 })
+        let counts = AGYPoolLeaseStore.activeCounts(from: leaseURL, now: 1005, isAlive: { $0 == 1001 })
+        #expect(counts == ["t1": 1])
+        let busyTable = AGYPoolFormatter.formatCompactTable(accounts: accounts, activeEmail: "alpha@example.com", activeLeaseCounts: counts, now: now)
+        #expect(busyTable.contains("trial-one@example.com | trial | hydro-only | 100/95% | - | ok(1run)"))
+        AGYPoolLeaseStore.unregister(pid: 1001, in: leaseURL, now: 1006, isAlive: { $0 == 1001 })
+        #expect(AGYPoolLeaseStore.activeCounts(from: leaseURL, now: 1006, isAlive: { _ in true }).isEmpty)
 
         // Requesting Neon on a hydro-only Trial account must fail fast before spawning `agy`
         if case .failure(.unsupportedModel(let email, let caps, _)) = AGYPoolSelector.selectAccount(selector: "trial-one", from: accounts, modelHint: "gemini-4-neon-high") {

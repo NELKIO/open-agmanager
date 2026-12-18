@@ -140,6 +140,7 @@ public enum AGYPoolFormatter {
     public static func formatCompactTable(
         accounts: [ManagedAccount],
         activeEmail: String? = nil,
+        activeLeaseCounts: [String: Int] = [:],
         now: Date = Date()
     ) -> String {
         let sorted = ManagedAccount.sortedForDisplay(accounts)
@@ -168,16 +169,100 @@ public enum AGYPoolFormatter {
                 : nil
             let gStr = formatGroupQuota(geminiGroup, fallbackPct: geminiFallback, now: now)
             let cStr = formatGroupQuota(claudeGroup, fallbackPct: claudeFallback, now: now)
-            let st = shortStatus(for: acc, isActive: isActive)
+            let baseSt = shortStatus(for: acc, isActive: isActive)
+            let runs = activeLeaseCounts[acc.id] ?? 0
+            let st = runs > 0 ? "\(baseSt)(\(runs)run)" : baseSt
             lines.append("\(idx + 1) \(acc.email) | \(tier) | \(caps) | \(gStr) | \(cStr) | \(st)")
         }
         return lines.joined(separator: "\n")
     }
 }
 
+/// PID-tracked in-flight session lease for spreading parallel `agy-pool run auto|pro|trial` calls across accounts.
+public struct AGYPoolLease: Codable, Equatable, Sendable {
+    public let pid: Int32
+    public let accountId: String
+    public let startedAt: Int64
+
+    public init(pid: Int32, accountId: String, startedAt: Int64) {
+        self.pid = pid
+        self.accountId = accountId
+        self.startedAt = startedAt
+    }
+}
+
+public enum AGYPoolLeaseStore {
+    public static var defaultFileURL: URL {
+        SystemOps.appSupportDirectory.appendingPathComponent("pool_leases.json")
+    }
+
+    public static func defaultIsProcessAlive(_ pid: Int32) -> Bool {
+        guard pid > 1 else { return false }
+        if kill(pid, 0) == 0 { return true }
+        return errno == EPERM
+    }
+
+    /// Loads live leases, pruning dead PIDs and entries older than 24 hours.
+    public static func loadLiveLeases(
+        from fileURL: URL = defaultFileURL,
+        now: Int64 = Int64(Date().timeIntervalSince1970),
+        isAlive: (Int32) -> Bool = defaultIsProcessAlive
+    ) -> [AGYPoolLease] {
+        guard let data = try? Data(contentsOf: fileURL),
+              let decoded = try? JSONDecoder().decode([AGYPoolLease].self, from: data) else {
+            return []
+        }
+        return decoded.filter { lease in
+            lease.pid > 1 && (now - lease.startedAt) < 86_400 && isAlive(lease.pid)
+        }
+    }
+
+    public static func activeCounts(
+        from fileURL: URL = defaultFileURL,
+        now: Int64 = Int64(Date().timeIntervalSince1970),
+        isAlive: (Int32) -> Bool = defaultIsProcessAlive
+    ) -> [String: Int] {
+        var counts: [String: Int] = [:]
+        for lease in loadLiveLeases(from: fileURL, now: now, isAlive: isAlive) {
+            counts[lease.accountId, default: 0] += 1
+        }
+        return counts
+    }
+
+    public static func register(
+        pid: Int32,
+        accountId: String,
+        in fileURL: URL = defaultFileURL,
+        now: Int64 = Int64(Date().timeIntervalSince1970),
+        isAlive: (Int32) -> Bool = defaultIsProcessAlive
+    ) {
+        var live = loadLiveLeases(from: fileURL, now: now, isAlive: isAlive).filter { $0.pid != pid }
+        live.append(AGYPoolLease(pid: pid, accountId: accountId, startedAt: now))
+        if let data = try? JSONEncoder().encode(live) {
+            try? SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
+        }
+    }
+
+    public static func unregister(
+        pid: Int32,
+        in fileURL: URL = defaultFileURL,
+        now: Int64 = Int64(Date().timeIntervalSince1970),
+        isAlive: (Int32) -> Bool = defaultIsProcessAlive
+    ) {
+        let remaining = loadLiveLeases(from: fileURL, now: now, isAlive: isAlive).filter { $0.pid != pid }
+        if remaining.isEmpty {
+            try? FileManager.default.removeItem(at: fileURL)
+        } else if let data = try? JSONEncoder().encode(remaining) {
+            try? SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
+        }
+    }
+}
+
 /// Account picker & model alias normalizer for `agy-pool`.
 public enum AGYPoolSelector {
     /// Resolves short aliases (`neon`, `neon-xhigh`, `hydro`, `carbon`, `opus`, `sonnet`) into real `agy --model` IDs.
+    /// If `effort` is explicitly provided alongside a suffixed family ID (e.g. `gemini-4-neon-high` + `xhigh`),
+    /// updates the suffix cleanly.
     public static func normalizeModelID(_ raw: String, effort: String? = nil) -> String {
         let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return trimmed }
@@ -185,70 +270,82 @@ public enum AGYPoolSelector {
         if lower.hasPrefix("ag/") {
             lower = String(lower.dropFirst(3))
         }
-        let cleanEffort = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
 
-        func withEffort(_ family: String, defaultSuffix: String, supportsXHigh: Bool) -> String {
-            guard let eff = cleanEffort, !eff.isEmpty else {
-                return "\(family)-\(defaultSuffix)"
-            }
-            switch eff {
-            case "none", "minimal", "low": return "\(family)-low"
-            case "medium", "med": return "\(family)-medium"
-            case "high": return "\(family)-high"
-            case "xhigh", "max", "ultra", "persistent": return "\(family)-\(supportsXHigh ? "xhigh" : "high")"
-            default: return "\(family)-\(defaultSuffix)"
-            }
-        }
-
+        let baseResolved: String
         switch lower {
-        case "neon", "gemini-4-neon":
-            return withEffort("gemini-4-neon", defaultSuffix: "high", supportsXHigh: true)
-        case "neon-low": return "gemini-4-neon-low"
-        case "neon-medium", "neon-med": return "gemini-4-neon-medium"
-        case "neon-high": return "gemini-4-neon-high"
-        case "neon-xhigh", "neon-max": return "gemini-4-neon-xhigh"
+        case "neon", "gemini-4-neon": baseResolved = "gemini-4-neon-high"
+        case "neon-low": baseResolved = "gemini-4-neon-low"
+        case "neon-medium", "neon-med": baseResolved = "gemini-4-neon-medium"
+        case "neon-high": baseResolved = "gemini-4-neon-high"
+        case "neon-xhigh", "neon-max": baseResolved = "gemini-4-neon-xhigh"
 
-        case "hydro", "hydrogen", "gemini-4-hydrogen":
-            return withEffort("gemini-4-hydrogen", defaultSuffix: "high", supportsXHigh: true)
-        case "hydro-low", "hydrogen-low": return "gemini-4-hydrogen-low"
-        case "hydro-medium", "hydro-med", "hydrogen-medium": return "gemini-4-hydrogen-medium"
-        case "hydro-high", "hydrogen-high": return "gemini-4-hydrogen-high"
-        case "hydro-xhigh", "hydro-max", "hydrogen-xhigh": return "gemini-4-hydrogen-xhigh"
+        case "hydro", "hydrogen", "gemini-4-hydrogen": baseResolved = "gemini-4-hydrogen-high"
+        case "hydro-low", "hydrogen-low": baseResolved = "gemini-4-hydrogen-low"
+        case "hydro-medium", "hydro-med", "hydrogen-medium": baseResolved = "gemini-4-hydrogen-medium"
+        case "hydro-high", "hydrogen-high": baseResolved = "gemini-4-hydrogen-high"
+        case "hydro-xhigh", "hydro-max", "hydrogen-xhigh": baseResolved = "gemini-4-hydrogen-xhigh"
 
-        case "carbon", "gemini-4-carbon":
-            return withEffort("gemini-4-carbon", defaultSuffix: "high", supportsXHigh: false)
-        case "carbon-low": return "gemini-4-carbon-low"
-        case "carbon-medium", "carbon-med": return "gemini-4-carbon-medium"
-        case "carbon-high": return "gemini-4-carbon-high"
+        case "carbon", "gemini-4-carbon": baseResolved = "gemini-4-carbon-high"
+        case "carbon-low": baseResolved = "gemini-4-carbon-low"
+        case "carbon-medium", "carbon-med": baseResolved = "gemini-4-carbon-medium"
+        case "carbon-high": baseResolved = "gemini-4-carbon-high"
 
-        case "opus", "claude-opus-5-5":
-            return withEffort("claude-opus-5-5", defaultSuffix: "high", supportsXHigh: false)
-        case "opus-low": return "claude-opus-5-5-low"
-        case "opus-medium", "opus-med": return "claude-opus-5-5-medium"
-        case "opus-high": return "claude-opus-5-5-high"
+        case "opus", "claude-opus-5-5": baseResolved = "claude-opus-5-5-high"
+        case "opus-low": baseResolved = "claude-opus-5-5-low"
+        case "opus-medium", "opus-med": baseResolved = "claude-opus-5-5-medium"
+        case "opus-high": baseResolved = "claude-opus-5-5-high"
 
-        case "sonnet", "claude-sonnet-5-5":
-            return withEffort("claude-sonnet-5-5", defaultSuffix: "high", supportsXHigh: false)
-        case "sonnet-low": return "claude-sonnet-5-5-low"
-        case "sonnet-medium", "sonnet-med": return "claude-sonnet-5-5-medium"
-        case "sonnet-high": return "claude-sonnet-5-5-high"
+        case "sonnet", "claude-sonnet-5-5": baseResolved = "claude-sonnet-5-5-high"
+        case "sonnet-low": baseResolved = "claude-sonnet-5-5-low"
+        case "sonnet-medium", "sonnet-med": baseResolved = "claude-sonnet-5-5-medium"
+        case "sonnet-high": baseResolved = "claude-sonnet-5-5-high"
 
         case "orchestrator", "orchestrator-carbon":
             return "gemini-pro-orchestrator"
         case "orchestrator-neon":
             return "gemini-pro-orchestrator-neon"
         default:
-            return trimmed
+            baseResolved = (lower.hasPrefix("gemini-4-neon-") || lower.hasPrefix("gemini-4-hydrogen-")
+                || lower.hasPrefix("gemini-4-carbon-") || lower.hasPrefix("claude-opus-5-5-")
+                || lower.hasPrefix("claude-sonnet-5-5-")) ? lower : trimmed
         }
+
+        guard let eff = effort?.trimmingCharacters(in: .whitespacesAndNewlines).lowercased(),
+              !eff.isEmpty else {
+            return baseResolved
+        }
+
+        let families: [(prefix: String, supportsXHigh: Bool)] = [
+            ("gemini-4-neon", true),
+            ("gemini-4-hydrogen", true),
+            ("gemini-4-carbon", false),
+            ("claude-opus-5-5", false),
+            ("claude-sonnet-5-5", false)
+        ]
+        let lowerResolved = baseResolved.lowercased()
+        for fam in families where lowerResolved == fam.prefix || lowerResolved.hasPrefix("\(fam.prefix)-") {
+            switch eff {
+            case "none", "minimal", "low": return "\(fam.prefix)-low"
+            case "medium", "med": return "\(fam.prefix)-medium"
+            case "high": return "\(fam.prefix)-high"
+            case "xhigh", "max", "ultra", "persistent": return "\(fam.prefix)-\(fam.supportsXHigh ? "xhigh" : "high")"
+            default: return baseResolved
+            }
+        }
+        return baseResolved
     }
 
     /// Translates `agy-pool run <acct> ...` flags into clean arguments for real `agy`, expanding `-m` / short aliases
-    /// and folding `--effort` into suffixed model IDs (since `agy` rejects `--effort` on suffixed IDs).
+    /// and folding `--effort` into suffixed model IDs while never stealing values belonging to `agy`'s own valued flags
+    /// (such as `-p "-q"` or `-p "-m foo"`).
     public static func prepareAgyArguments(from rawArgs: [String]) -> (modelHint: String?, agyArgs: [String], quietMeta: Bool) {
         var quietMeta = false
         var explicitModel: String? = nil
         var explicitEffort: String? = nil
         var passthrough: [String] = []
+
+        // Valued `agy` flags whose next argument must be forwarded verbatim and never parsed as an `agy-pool` flag
+        let passthroughValuedFlags = CLIWrapperArgBuilder.valuedFlags.subtracting(["--model", "--effort"])
 
         var i = 0
         var afterDoubleDash = false
@@ -261,6 +358,9 @@ public enum AGYPoolSelector {
             }
             if a == "--" {
                 afterDoubleDash = true
+                if !passthrough.isEmpty {
+                    passthrough.append(a)
+                }
                 i += 1
                 continue
             }
@@ -298,6 +398,16 @@ public enum AGYPoolSelector {
                 i += 1
                 continue
             }
+            if passthroughValuedFlags.contains(a) {
+                passthrough.append(a)
+                if i + 1 < rawArgs.count {
+                    passthrough.append(rawArgs[i + 1])
+                    i += 2
+                } else {
+                    i += 1
+                }
+                continue
+            }
             passthrough.append(a)
             i += 1
         }
@@ -309,7 +419,6 @@ public enum AGYPoolSelector {
             resolvedModel = norm
             finalArgs.append("--model")
             finalArgs.append(norm)
-            // Only forward standalone --effort if the model wasn't normalized into a suffixed agy slug
             let lowerNorm = norm.lowercased()
             let hasEffortSuffix = lowerNorm.hasSuffix("-low") || lowerNorm.hasSuffix("-medium")
                 || lowerNorm.hasSuffix("-high") || lowerNorm.hasSuffix("-xhigh")
@@ -327,10 +436,13 @@ public enum AGYPoolSelector {
 
     /// Resolves an account selector (`auto`, `pro`, `trial`, `auto:pro`, `auto:trial`, 1-based index from `agy-pool ls`,
     /// exact email, or unique case-insensitive prefix/substring) and validates model eligibility.
+    /// When `activeLeaseCounts` is provided, `auto`/`pro`/`trial` automatically spreads concurrent sessions across
+    /// idle accounts with remaining quota before stacking on already-busy accounts.
     public static func selectAccount(
         selector: String,
         from accounts: [ManagedAccount],
-        modelHint: String? = nil
+        modelHint: String? = nil,
+        activeLeaseCounts: [String: Int] = [:]
     ) -> Result<ManagedAccount, AGYPoolError> {
         let sorted = ManagedAccount.sortedForDisplay(accounts)
         let q = selector.trimmingCharacters(in: .whitespacesAndNewlines)
@@ -346,8 +458,26 @@ public enum AGYPoolSelector {
                 pool = sorted
             }
 
+            func tierBand(_ acc: ManagedAccount) -> Int {
+                if acc.isPaidNonTrial { return 2 }
+                if acc.isTrialSubscription { return 1 }
+                return 0
+            }
+
             let ranked = AccountRotation.rankedHealthyAccounts(pool, modelHint: modelHint)
-            guard let picked = AccountRotation.pickBestReplacement(from: ranked, modelHint: modelHint) else {
+                .filter { $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0 }
+            let spread = ranked.sorted { a, b in
+                let ta = tierBand(a), tb = tierBand(b)
+                if ta != tb { return ta > tb }
+                let la = activeLeaseCounts[a.id, default: 0]
+                let lb = activeLeaseCounts[b.id, default: 0]
+                if la != lb { return la < lb }
+                let sa = AccountRotation.score(a, modelHint: modelHint)
+                let sb = AccountRotation.score(b, modelHint: modelHint)
+                if sa != sb { return sa > sb }
+                return a.email.localizedCaseInsensitiveCompare(b.email) == .orderedAscending
+            }
+            guard let picked = spread.first else {
                 let targetDesc = modelHint.map { "for \($0)" } ?? "with remaining quota"
                 return .failure(.noEligibleAccount("no healthy \(lower) account \(targetDesc)"))
             }

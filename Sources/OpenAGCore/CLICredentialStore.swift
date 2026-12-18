@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum CLICredentialError: LocalizedError, Sendable {
@@ -248,11 +249,35 @@ public enum CLICredentialStore {
         try writeKeychainOnly(encodedValue: encoded)
     }
 
+    public static var keychainLockFileURL: URL {
+        SystemOps.appSupportDirectory.appendingPathComponent(".agy-pool-auth.lock")
+    }
+
+    /// Serializes macOS Keychain updates and transient `agy-pool` startup handshakes across all processes
+    /// (`Open AGManager` GUI, `agy-pty`, and concurrent `agy-pool` invocations).
+    public static func withKeychainLock<T>(_ body: () throws -> T) rethrows -> T {
+        let dir = SystemOps.appSupportDirectory
+        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
+        let fd = open(keychainLockFileURL.path, O_CREAT | O_RDWR, 0o600)
+        if fd >= 0 {
+            _ = flock(fd, LOCK_EX)
+        }
+        defer {
+            if fd >= 0 {
+                _ = flock(fd, LOCK_UN)
+                close(fd)
+            }
+        }
+        return try body()
+    }
+
     public static func switchActiveCLIAccount(
         _ account: ManagedAccount,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
-        try writeKeychainOnly(token: account.token)
-        try syncLocalFiles(account: account, homeDirectory: homeDirectory)
+        try withKeychainLock {
+            try writeKeychainOnly(token: account.token)
+            try syncLocalFiles(account: account, homeDirectory: homeDirectory)
+        }
     }
 }
