@@ -24,6 +24,9 @@ final class ProxyEngine: ObservableObject {
     @Published var isSigningInCodex: Bool = false
     @Published var codexSignInURL: URL? = nil
     @Published var isRefreshingCodexQuotas: Bool = false
+    @Published var warmingUpCodexIds: Set<String> = []
+    @Published var isWarmingUpAllCodex: Bool = false
+    @Published var codexVaultCredentials: [CodexLoginCredential] = []
     @Published var codexModels: [CatalogModel] = []
     @Published var banner: ProxyBanner? = nil
     @Published var fetchingProviderIds: Set<String> = []
@@ -36,6 +39,7 @@ final class ProxyEngine: ObservableObject {
 
     private let store: ProxyConfigStore
     private let codexStore: CodexAuthStore
+    private let codexVaultStore: CodexVaultStore
     private let server: LocalProxyServer
     private let autoLoadEnabled: Bool
     private let logSink: (LogLevel, String) -> Void
@@ -49,12 +53,14 @@ final class ProxyEngine: ObservableObject {
     init(
         store: ProxyConfigStore = ProxyConfigStore(),
         codexStore: CodexAuthStore = CodexAuthStore(),
+        codexVaultStore: CodexVaultStore = CodexVaultStore(),
         autoLoad: Bool = true,
         logSink: @escaping (LogLevel, String) -> Void,
         onAccountTokenRefreshed: @escaping @Sendable (ManagedAccount) -> Void
     ) {
         self.store = store
         self.codexStore = codexStore
+        self.codexVaultStore = codexVaultStore
         self.autoLoadEnabled = autoLoad
         self.logSink = logSink
         let loaded = autoLoad ? store.load() : ProxyConfig()
@@ -65,6 +71,7 @@ final class ProxyEngine: ObservableObject {
         self.codexAccounts = initialCodexDB.accounts
         self.activeCodexAccountId = initialCodexDB.activeAccountId
         self.codexAuth = initialCodexDB.accounts.first(where: { $0.id == initialCodexDB.activeAccountId })?.auth ?? initialCodexDB.accounts.first?.auth
+        self.codexVaultCredentials = autoLoad ? codexVaultStore.loadAll() : []
         self.codexModels = initialCodexModels
         self.server = LocalProxyServer(config: loaded, codexModels: initialCodexModels, codexStore: codexStore)
         self.isClaudeCodeLinked = autoLoad ? ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: loaded.port) : false
@@ -324,7 +331,7 @@ final class ProxyEngine: ObservableObject {
         }
     }
 
-    func signInCodexAccount(openBrowser: Bool = true) {
+    func signInCodexAccount(openBrowser: Bool = true, isolatedProfileAccountId: String? = nil) {
         if isSigningInCodex { return }
         let oauthServer = OAuthLoopbackServer(
             port: CodexAuthStore.oauthCallbackPort,
@@ -340,12 +347,26 @@ final class ProxyEngine: ObservableObject {
             return
         }
 
-        let pkce = CodexPKCESession(redirectURI: oauthServer.redirectURI, state: oauthServer.state)
+        let pkce = CodexPKCESession(
+            redirectURI: oauthServer.redirectURI,
+            state: oauthServer.state,
+            forceLoginPrompt: isolatedProfileAccountId == nil
+        )
         codexOAuthServer = oauthServer
         codexSignInURL = pkce.authorizeURL
         isSigningInCodex = true
         logSink(.step, "Waiting for ChatGPT OAuth sign-in on localhost:\(oauthServer.port)…")
-        if openBrowser {
+        if let profileId = isolatedProfileAccountId {
+            do {
+                try CodexBrowserProfileManager.launchIsolatedBrowser(for: profileId, url: pkce.authorizeURL)
+            } catch {
+                flashBanner(error.localizedDescription, isError: true)
+                logSink(.error, error.localizedDescription)
+                if openBrowser {
+                    NSWorkspace.shared.open(pkce.authorizeURL)
+                }
+            }
+        } else if openBrowser {
             NSWorkspace.shared.open(pkce.authorizeURL)
         }
 
@@ -467,6 +488,200 @@ final class ProxyEngine: ObservableObject {
             logSink(.info, "Removed ChatGPT Codex account \(email)")
         } catch {
             flashBanner("Could not remove Codex account: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    // MARK: - Codex Warm-Up, Export / Import, Local Vault & Isolated Browser Profiles
+
+    func warmUpCodexAccount(id: String) async {
+        guard autoLoadEnabled, !warmingUpCodexIds.contains(id) else { return }
+        warmingUpCodexIds.insert(id)
+        defer { warmingUpCodexIds.remove(id) }
+
+        let result = await codexStore.warmUpAccount(forAccountId: id)
+        syncCodexAccountsFromStore()
+        if result.success {
+            flashBanner("Warmed up \(result.email) via \(result.model) (low)")
+            logSink(.success, "Codex warm-up OK: \(result.email) via \(result.model) (low)")
+        } else {
+            let reason = result.error ?? "HTTP \(result.statusCode)"
+            flashBanner("Warm-up failed for \(result.email): \(reason)", isError: true)
+            logSink(.warning, "Codex warm-up failed for \(result.email) (\(result.model)): \(reason)")
+        }
+    }
+
+    func warmUpAllCodexAccounts() async {
+        guard autoLoadEnabled, !isWarmingUpAllCodex else { return }
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        let targets = codexAccounts.filter { !$0.disabled && !$0.isInCooldown(now: nowSec) && !$0.isQuotaExhausted(now: nowSec) }
+        guard !targets.isEmpty else {
+            flashBanner("No ready ChatGPT accounts to warm up", isError: true)
+            return
+        }
+
+        isWarmingUpAllCodex = true
+        for t in targets { warmingUpCodexIds.insert(t.id) }
+        defer {
+            for t in targets { warmingUpCodexIds.remove(t.id) }
+            isWarmingUpAllCodex = false
+        }
+
+        logSink(.step, "Warming up \(targets.count) ChatGPT account(s) with lightweight Sol/Luna (low)…")
+        let storeRef = codexStore
+        let ids = targets.map(\.id)
+        let results: [CodexAuthStore.WarmUpResult] = await withTaskGroup(of: CodexAuthStore.WarmUpResult.self) { group in
+            for id in ids {
+                group.addTask {
+                    await storeRef.warmUpAccount(forAccountId: id)
+                }
+            }
+            var out: [CodexAuthStore.WarmUpResult] = []
+            for await item in group { out.append(item) }
+            return out
+        }
+        syncCodexAccountsFromStore()
+        let ok = results.filter(\.success).count
+        let fail = results.count - ok
+        if fail == 0 {
+            flashBanner("Warmed up \(ok) ChatGPT account(s) — 5h timers active")
+            logSink(.success, "Codex warm-up complete: \(ok)/\(results.count) OK")
+        } else {
+            flashBanner("Warmed up \(ok)/\(results.count) ChatGPT accounts (\(fail) failed)", isError: true)
+            logSink(.warning, "Codex warm-up partial: \(ok)/\(results.count) OK, \(fail) failed")
+        }
+    }
+
+    func copyCodexAccountExportJSON(id: String) {
+        guard let acc = codexAccounts.first(where: { $0.id == id }) else { return }
+        do {
+            let data = try CodexAuthStore.exportSingleAccountJSON(acc)
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            flashBanner("Copied \(acc.displayEmail) JSON (paste into Open AGManager or ~/.codex/auth.json)")
+            logSink(.info, "Copied portable Codex token JSON for \(acc.displayEmail)")
+        } catch {
+            flashBanner("Export failed: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func exportCodexAccountJSON(id: String, to url: URL) {
+        guard let acc = codexAccounts.first(where: { $0.id == id }) else { return }
+        do {
+            let data = try CodexAuthStore.exportSingleAccountJSON(acc)
+            try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600)
+            flashBanner("Exported \(acc.displayEmail) to \(url.lastPathComponent) (0600)")
+            logSink(.success, "Exported Codex account \(acc.displayEmail) to \(url.lastPathComponent)")
+        } catch {
+            flashBanner("Export failed: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func copyAllCodexAccountsExportJSON() {
+        guard !codexAccounts.isEmpty else { return }
+        do {
+            let data = try codexStore.exportAllAccountsJSON()
+            guard let text = String(data: data, encoding: .utf8) else { return }
+            NSPasteboard.general.clearContents()
+            NSPasteboard.general.setString(text, forType: .string)
+            flashBanner("Copied \(codexAccounts.count) ChatGPT account(s) JSON to clipboard")
+            logSink(.info, "Copied portable Codex batch JSON (\(codexAccounts.count) account(s))")
+        } catch {
+            flashBanner("Export failed: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func exportAllCodexAccountsJSON(to url: URL) {
+        guard !codexAccounts.isEmpty else { return }
+        do {
+            let data = try codexStore.exportAllAccountsJSON()
+            try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600)
+            flashBanner("Exported \(codexAccounts.count) ChatGPT account(s) to \(url.lastPathComponent) (0600)")
+            logSink(.success, "Exported \(codexAccounts.count) Codex account(s) to \(url.lastPathComponent)")
+        } catch {
+            flashBanner("Export failed: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    @discardableResult
+    func importCodexAccountsFromJSONData(_ data: Data) -> Bool {
+        do {
+            let imported = try codexStore.importAccounts(from: data)
+            syncCodexAccountsFromStore()
+            flashBanner("Imported \(imported.count) ChatGPT account(s)")
+            logSink(.success, "Imported \(imported.count) Codex account(s) into pool")
+            Task { @MainActor [weak self] in
+                await self?.refreshCodexQuotas(quiet: true)
+                await self?.refreshCodexModels(quiet: true)
+            }
+            return true
+        } catch {
+            flashBanner("Import failed: \(error.localizedDescription)", isError: true)
+            logSink(.error, "Codex import failed: \(error.localizedDescription)")
+            return false
+        }
+    }
+
+    func vaultCredential(for account: CodexAccount) -> CodexLoginCredential? {
+        guard let email = account.auth.email, !email.isEmpty else { return nil }
+        return codexVaultCredentials.first(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame })
+    }
+
+    func saveCodexVaultCredential(_ cred: CodexLoginCredential) {
+        do {
+            try codexVaultStore.upsert(cred)
+            codexVaultCredentials = codexVaultStore.loadAll()
+            flashBanner("Saved local credentials & offline 2FA for \(cred.email)")
+            logSink(.info, "Saved local Codex vault entry for \(cred.email) (0600)")
+        } catch {
+            flashBanner("Could not save vault entry: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func importCodexVaultLines(_ rawText: String) -> Int {
+        let parsed = CodexVaultStore.parseVendorLines(rawText)
+        guard !parsed.isEmpty else {
+            flashBanner("No `email | password | 2fa` lines found", isError: true)
+            return 0
+        }
+        do {
+            let count = try codexVaultStore.upsertMany(parsed)
+            codexVaultCredentials = codexVaultStore.loadAll()
+            flashBanner("Saved \(count) account(s) to local 2FA vault (0600)")
+            logSink(.success, "Imported \(count) credential(s) into local Codex vault")
+            return count
+        } catch {
+            flashBanner("Could not save vault entries: \(error.localizedDescription)", isError: true)
+            return 0
+        }
+    }
+
+    func deleteCodexVaultCredential(email: String) {
+        do {
+            try codexVaultStore.remove(email: email)
+            codexVaultCredentials = codexVaultStore.loadAll()
+            flashBanner("Removed local credentials for \(email)")
+        } catch {
+            flashBanner("Could not remove vault entry: \(error.localizedDescription)", isError: true)
+        }
+    }
+
+    func hasSavedBrowserProfile(for account: CodexAccount) -> Bool {
+        CodexBrowserProfileManager.hasSavedSession(for: account.id)
+    }
+
+    func openCodexBrowserProfile(for accountId: String) {
+        guard let acc = codexAccounts.first(where: { $0.id == accountId }) else { return }
+        do {
+            try CodexBrowserProfileManager.launchIsolatedBrowser(
+                for: acc.id,
+                url: URL(string: "https://chatgpt.com")!
+            )
+            flashBanner("Opened isolated Chrome profile for \(acc.displayEmail)")
+            logSink(.info, "Launched isolated browser profile for \(acc.displayEmail)")
+        } catch {
+            flashBanner(error.localizedDescription, isError: true)
+            logSink(.error, error.localizedDescription)
         }
     }
 

@@ -88,6 +88,29 @@ public struct CodexQuotaSnapshot: Codable, Equatable, Sendable {
         return max(0, min(100, 100 - used))
     }
 
+    /// Returns the real 5h reset timestamp if the 5h window timer is actively ticking
+    /// (either `used > 0%` or OpenAI reported `reset_after < 5h` at `lastUpdated`, e.g. after a light warm-up ping).
+    public func activePrimaryResetAt(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Int64? {
+        guard let resetAt = primaryResetAt, resetAt > now else { return nil }
+        let used = primaryUsedPercent ?? 0
+        if used > 0 || limitReached || !allowed { return resetAt }
+        if lastUpdated > 0 && (resetAt - lastUpdated) < 17_940 {
+            return resetAt
+        }
+        return nil
+    }
+
+    /// Returns the real 7d reset timestamp if the weekly window timer is actively ticking.
+    public func activeSecondaryResetAt(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Int64? {
+        guard let resetAt = secondaryResetAt, resetAt > now else { return nil }
+        let used = secondaryUsedPercent ?? 0
+        if used > 0 { return resetAt }
+        if lastUpdated > 0 && (resetAt - lastUpdated) < 604_200 {
+            return resetAt
+        }
+        return nil
+    }
+
     public func effectiveRemainingPercent(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Int {
         if isExhausted(now: now) { return 0 }
         let p = primaryRemainingPercent(now: now)
@@ -280,7 +303,7 @@ public struct CodexPKCESession: Sendable {
     public let state: String
     public let authorizeURL: URL
 
-    public init(redirectURI: String, state: String) {
+    public init(redirectURI: String, state: String, forceLoginPrompt: Bool = true) {
         let verifier = Self.generateCodeVerifier()
         let challenge = Self.computeS256Challenge(for: verifier)
         self.codeVerifier = verifier
@@ -289,7 +312,7 @@ public struct CodexPKCESession: Sendable {
         self.state = state
 
         var comps = URLComponents(string: "https://auth.openai.com/oauth/authorize")!
-        comps.queryItems = [
+        var items: [URLQueryItem] = [
             URLQueryItem(name: "response_type", value: "code"),
             URLQueryItem(name: "client_id", value: CodexAuthStore.clientID),
             URLQueryItem(name: "redirect_uri", value: redirectURI),
@@ -299,9 +322,12 @@ public struct CodexPKCESession: Sendable {
             URLQueryItem(name: "id_token_add_organizations", value: "true"),
             URLQueryItem(name: "codex_cli_simplified_flow", value: "true"),
             URLQueryItem(name: "originator", value: "codex_cli_rs"),
-            URLQueryItem(name: "prompt", value: "login"),
             URLQueryItem(name: "state", value: state)
         ]
+        if forceLoginPrompt {
+            items.append(URLQueryItem(name: "prompt", value: "login"))
+        }
+        comps.queryItems = items
         self.authorizeURL = comps.url!
     }
 
@@ -1185,11 +1211,281 @@ public final class CodexAuthStore: @unchecked Sendable {
         return (exp, email, accountId)
     }
 
+    public struct WarmUpResult: Equatable, Sendable {
+        public let accountId: String
+        public let email: String
+        public let model: String
+        public let success: Bool
+        public let statusCode: Int
+        public let error: String?
+    }
+
+    /// Selects a lightweight warm-up model for starting the 5h window without spending Astra quota:
+    /// - Paid (Plus/Pro/Team) accounts: latest Sol (`gpt-6.2-sol` -> `gpt-6.1-sol` -> `gpt-6-sol` -> any `*sol*`).
+    /// - Free accounts (or when Sol is unavailable): lightest Luna (`gpt-6-luna` -> `gpt-5.6-luna`).
+    public static func warmUpModel(for account: CodexAccount) -> String {
+        let supported = (account.supportedModels ?? []).map { $0.trimmingCharacters(in: .whitespacesAndNewlines) }.filter { !$0.isEmpty }
+        let isFree = account.normalizedPlan == "FREE"
+
+        if !isFree {
+            for preferred in ["gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-sol"] {
+                if let match = supported.first(where: { $0.caseInsensitiveCompare(preferred) == .orderedSame }) {
+                    return match
+                }
+            }
+            if let anySol = supported.first(where: { $0.lowercased().contains("sol") }) {
+                return anySol
+            }
+            if supported.isEmpty {
+                return "gpt-6.2-sol"
+            }
+        }
+
+        for light in ["gpt-6-luna", "gpt-5.6-luna"] {
+            if let match = supported.first(where: { $0.caseInsensitiveCompare(light) == .orderedSame }) {
+                return match
+            }
+        }
+        if let anyLuna = supported.first(where: { $0.lowercased().contains("luna") || $0.lowercased().contains("mini") }) {
+            return anyLuna
+        }
+        return supported.first ?? (isFree ? "gpt-6-luna" : "gpt-6.2-sol")
+    }
+
+    /// Sends a minimal `low`-effort warm-up ping using a lightweight model (latest Sol on paid plans, Luna on Free)
+    /// to trigger the 5h reset timer early, then refreshes `wham/usage` immediately.
+    @discardableResult
+    public func warmUpAccount(forAccountId accountId: String) async -> WarmUpResult {
+        guard let account = loadAccounts().first(where: { $0.id == accountId }) else {
+            return WarmUpResult(accountId: accountId, email: accountId, model: "gpt-6.2-sol", success: false, statusCode: 404, error: "Account not found")
+        }
+        let model = Self.warmUpModel(for: account)
+        var auth: CodexAuthData
+        do {
+            auth = try await ensureFreshAuth(forAccountId: accountId)
+        } catch {
+            return WarmUpResult(accountId: accountId, email: account.displayEmail, model: model, success: false, statusCode: 401, error: error.localizedDescription)
+        }
+
+        let payload: [String: Any] = [
+            "model": model,
+            "instructions": "Reply with OK.",
+            "input": [[
+                "role": "user",
+                "content": [["type": "input_text", "text": "ping"]]
+            ]],
+            "reasoning": ["effort": "low"],
+            "store": false,
+            "stream": true
+        ]
+        guard let bodyData = try? JSONSerialization.data(withJSONObject: payload) else {
+            return WarmUpResult(accountId: accountId, email: account.displayEmail, model: model, success: false, statusCode: 500, error: "Failed to encode payload")
+        }
+
+        for attempt in 0..<2 {
+            var req = URLRequest(url: Self.responsesEndpoint)
+            req.httpMethod = "POST"
+            req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
+            req.setValue("codex_cli_rs/0.177.3 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
+            req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+            if let acct = auth.accountId, !acct.isEmpty {
+                req.setValue(acct, forHTTPHeaderField: "chatgpt-account-id")
+            }
+            req.httpBody = bodyData
+
+            do {
+                let (data, resp) = try await Self.session.data(for: req)
+                let httpResp = resp as? HTTPURLResponse
+                let status = httpResp?.statusCode ?? 0
+                var headers: [String: String] = [:]
+                if let raw = httpResp?.allHeaderFields {
+                    for (k, v) in raw {
+                        headers[String(describing: k).lowercased()] = String(describing: v)
+                    }
+                }
+                let headerQuota = Self.parseRateLimitHeaders(headers, existing: account.quota)
+
+                if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
+                    auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true)
+                    continue
+                }
+                if (200..<300).contains(status) {
+                    if let headerQuota {
+                        updateQuota(accountId: accountId, quota: headerQuota)
+                    }
+                    _ = try? await fetchUsage(forAccountId: accountId)
+                    return WarmUpResult(accountId: accountId, email: account.displayEmail, model: model, success: true, statusCode: status, error: nil)
+                }
+                let errText = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
+                if status == 429 {
+                    let resetAt = Self.parseRateLimitErrorResetAt(body: data, headers: headers)
+                    recordRateLimit(accountId: accountId, resetAt: resetAt, error: errText, quotaUpdate: headerQuota)
+                    _ = try? await fetchUsage(forAccountId: accountId)
+                }
+                return WarmUpResult(accountId: accountId, email: account.displayEmail, model: model, success: false, statusCode: status, error: String(errText.prefix(160)))
+            } catch {
+                return WarmUpResult(accountId: accountId, email: account.displayEmail, model: model, success: false, statusCode: 0, error: error.localizedDescription)
+            }
+        }
+        return WarmUpResult(accountId: accountId, email: account.displayEmail, model: model, success: false, statusCode: 401, error: "Unauthorized")
+    }
+
+    // MARK: - Portable Export & Universal Import (compatible with `~/.codex/auth.json` and Open AGManager)
+
+    /// Exports a single Codex account in `~/.codex/auth.json`-compatible JSON format (OAuth tokens only — never passwords/2FA).
+    public static func exportSingleAccountJSON(_ account: CodexAccount) throws -> Data {
+        var tokens: [String: Any] = [
+            "access_token": account.auth.accessToken,
+            "refresh_token": account.auth.refreshToken
+        ]
+        if let acctId = account.auth.accountId, !acctId.isEmpty {
+            tokens["account_id"] = acctId
+        }
+        var root: [String: Any] = [
+            "openag_codex_export": 1,
+            "auth_mode": "chatgpt",
+            "tokens": tokens
+        ]
+        if let email = account.auth.email, !email.isEmpty {
+            root["email"] = email
+        }
+        if let plan = account.quota?.planType, !plan.isEmpty {
+            root["plan_type"] = plan
+        }
+        if account.auth.expiresAt > 0 {
+            root["expires_at"] = account.auth.expiresAt
+        }
+        return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    /// Exports all saved Codex accounts into a portable JSON bundle (`0600`, OAuth tokens only — never vault passwords/2FA).
+    public func exportAllAccountsJSON() throws -> Data {
+        let accounts = loadAccounts()
+        let items: [[String: Any]] = accounts.map { acc in
+            var tokens: [String: Any] = [
+                "access_token": acc.auth.accessToken,
+                "refresh_token": acc.auth.refreshToken
+            ]
+            if let acctId = acc.auth.accountId, !acctId.isEmpty {
+                tokens["account_id"] = acctId
+            }
+            var item: [String: Any] = [
+                "auth_mode": "chatgpt",
+                "tokens": tokens
+            ]
+            if let email = acc.auth.email, !email.isEmpty {
+                item["email"] = email
+            }
+            if let plan = acc.quota?.planType, !plan.isEmpty {
+                item["plan_type"] = plan
+            }
+            if acc.auth.expiresAt > 0 {
+                item["expires_at"] = acc.auth.expiresAt
+            }
+            return item
+        }
+        let root: [String: Any] = [
+            "openag_codex_export": 1,
+            "exported_at": ISO8601DateFormatter().string(from: Date()),
+            "accounts": items
+        ]
+        return try JSONSerialization.data(withJSONObject: root, options: [.prettyPrinted, .sortedKeys])
+    }
+
+    /// Parses portable Codex account JSON in any supported format:
+    /// 1) Open AGManager single/batch export (`openag_codex_export`),
+    /// 2) `~/.codex/auth.json` (`{"tokens": {"access_token": ..., "refresh_token": ...}}`),
+    /// 3) `codex_accounts.json` (`{"accounts": [{"auth": ...}]}`),
+    /// 4) Legacy `codex_auth.json` (`{"accessToken": ..., "refreshToken": ...}`),
+    /// 5) CCP `auth.json` (`{"access": ..., "refresh": ...}`).
+    public static func parseImportedAccountsJSON(_ data: Data) -> [CodexAuthData] {
+        // 1. Try direct CodexAccountsDatabase decode
+        if let db = try? JSONDecoder().decode(CodexAccountsDatabase.self, from: data), !db.accounts.isEmpty {
+            return db.accounts.map(\.auth).filter { !$0.accessToken.isEmpty }
+        }
+        // 2. Try single CodexAuthData decode
+        if let single = try? JSONDecoder().decode(CodexAuthData.self, from: data), !single.accessToken.isEmpty {
+            return [single]
+        }
+        // 3. Try single ~/.codex/auth.json or single export dict
+        if let cli = parseCodexCLIAuthData(data) {
+            var enriched = cli
+            if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
+                if enriched.email == nil, let em = obj["email"] as? String, !em.isEmpty { enriched.email = em }
+                if enriched.expiresAt <= 0, let exp = (obj["expires_at"] as? NSNumber)?.int64Value { enriched.expiresAt = exp }
+            }
+            return [enriched]
+        }
+        // 4. Try single CCP auth.json
+        if let ccp = parseCCPAuthData(data) {
+            return [ccp]
+        }
+        // 5. Try batch object `{"accounts": [...]}` or top-level JSON array
+        guard let raw = try? JSONSerialization.jsonObject(with: data) else { return [] }
+        let entries: [[String: Any]]
+        if let arr = raw as? [[String: Any]] {
+            entries = arr
+        } else if let obj = raw as? [String: Any], let arr = obj["accounts"] as? [[String: Any]] {
+            entries = arr
+        } else {
+            return []
+        }
+
+        var results: [CodexAuthData] = []
+        for entry in entries {
+            guard let itemData = try? JSONSerialization.data(withJSONObject: entry) else { continue }
+            if let authObj = entry["auth"] as? [String: Any],
+               let authData = try? JSONSerialization.data(withJSONObject: authObj),
+               let decoded = try? JSONDecoder().decode(CodexAuthData.self, from: authData),
+               !decoded.accessToken.isEmpty {
+                results.append(decoded)
+            } else if var cli = parseCodexCLIAuthData(itemData) {
+                if cli.email == nil, let em = entry["email"] as? String, !em.isEmpty { cli.email = em }
+                if cli.expiresAt <= 0, let exp = (entry["expires_at"] as? NSNumber)?.int64Value { cli.expiresAt = exp }
+                results.append(cli)
+            } else if let ccp = parseCCPAuthData(itemData) {
+                results.append(ccp)
+            } else if let direct = try? JSONDecoder().decode(CodexAuthData.self, from: itemData), !direct.accessToken.isEmpty {
+                results.append(direct)
+            }
+        }
+        return results
+    }
+
+    @discardableResult
+    public func importAccounts(from data: Data) throws -> [CodexAccount] {
+        let parsed = Self.parseImportedAccountsJSON(data)
+        guard !parsed.isEmpty else {
+            throw CodexError.refreshFailed("No valid Codex account tokens found in JSON")
+        }
+        var imported: [CodexAccount] = []
+        for auth in parsed {
+            let acc = try upsertAccount(auth: auth, quota: nil, makeActive: loadAccounts().isEmpty)
+            imported.append(acc)
+        }
+        return imported
+    }
+
     // MARK: - Persistence Internals (called under `lock`)
+
+    private var backupAccountsFileURL: URL {
+        accountsFileURL.deletingPathExtension().appendingPathExtension("backup.json")
+    }
 
     private func loadOrMigrateDatabaseLocked() -> CodexAccountsDatabase {
         if let data = try? Data(contentsOf: accountsFileURL),
            var db = try? JSONDecoder().decode(CodexAccountsDatabase.self, from: data) {
+            if db.activeAccountId == nil || !db.accounts.contains(where: { $0.id == db.activeAccountId }) {
+                db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id ?? db.accounts.first?.id
+            }
+            return db
+        }
+        // Fallback to rolling backup if primary file was ever truncated/corrupted
+        if let data = try? Data(contentsOf: backupAccountsFileURL),
+           var db = try? JSONDecoder().decode(CodexAccountsDatabase.self, from: data),
+           !db.accounts.isEmpty {
             if db.activeAccountId == nil || !db.accounts.contains(where: { $0.id == db.activeAccountId }) {
                 db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id ?? db.accounts.first?.id
             }
@@ -1280,6 +1576,10 @@ public final class CodexAuthStore: @unchecked Sendable {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(db)
+        // Preserve rolling backup before overwriting when we have valid accounts
+        if !db.accounts.isEmpty, let existing = try? Data(contentsOf: accountsFileURL), !existing.isEmpty {
+            try? SystemOps.atomicReplace(path: backupAccountsFileURL.path, data: existing, mode: 0o600)
+        }
         try SystemOps.atomicReplace(path: accountsFileURL.path, data: data, mode: 0o600)
     }
 

@@ -2694,6 +2694,71 @@ struct OpenAGCoreTests {
             supportedModels: ["gpt-6.3-astra", "gpt-6-luna"]
         )
         #expect(CodexAuthStore.rankAccounts([freeAcc, plusExhausted], activeAccountId: "acct-plus", modelHint: "gpt-6.3-astra", now: now).map(\.id) == ["acct-plus"])
+
+        // 7. Active reset countdown helpers (non-zero & warmed-up accounts vs untouched idle windows)
+        let untouched = CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 0, primaryResetAt: now + 18_000, secondaryUsedPercent: 0, secondaryResetAt: now + 604_800, lastUpdated: now)
+        #expect(untouched.activePrimaryResetAt(now: now + 600) == nil)
+        #expect(untouched.activeSecondaryResetAt(now: now + 600) == nil)
+
+        let warmedZeroPct = CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 0, primaryResetAt: now + 15_500, secondaryUsedPercent: 34, secondaryResetAt: now + 420_000, lastUpdated: now)
+        #expect(warmedZeroPct.activePrimaryResetAt(now: now + 60) == now + 15_500)
+        #expect(warmedZeroPct.activeSecondaryResetAt(now: now + 60) == now + 420_000)
+
+        let partial = CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 78, primaryResetAt: now + 2100, secondaryUsedPercent: 77, secondaryResetAt: now + 490_000, lastUpdated: now)
+        #expect(partial.activePrimaryResetAt(now: now + 60) == now + 2100)
+        #expect(partial.activeSecondaryResetAt(now: now + 60) == now + 490_000)
+
+        // 8. Warm-up model selection (latest Sol for Plus/Pro, Luna for Free)
+        let paidWithSol = CodexAccount(auth: auth1, quota: CodexQuotaSnapshot(planType: "plus"), supportedModels: ["gpt-6.3-astra", "gpt-6.2-sol", "gpt-6.1-sol", "gpt-6-luna"])
+        #expect(CodexAuthStore.warmUpModel(for: paidWithSol) == "gpt-6.2-sol")
+        #expect(CodexAuthStore.warmUpModel(for: freeAcc) == "gpt-6-luna")
+
+        // 9. Portable export & universal import round-trip (~/.codex/auth.json compatible + batch)
+        let singleExport = try CodexAuthStore.exportSingleAccountJSON(paidWithSol)
+        let parsedCLI = try #require(CodexAuthStore.parseCodexCLIAuthData(singleExport))
+        #expect(parsedCLI.accessToken == "tok-1")
+        #expect(parsedCLI.refreshToken == "rt-1")
+        #expect(parsedCLI.accountId == "acct-1")
+        let batchExport = try store.exportAllAccountsJSON()
+        let importDir = tmp.appendingPathComponent("other-device", isDirectory: true)
+        try FileManager.default.createDirectory(at: importDir, withIntermediateDirectories: true)
+        let otherStore = CodexAuthStore(fileURL: importDir.appendingPathComponent("codex_auth.json"), homeDirectory: importDir)
+        let importedAccounts = try otherStore.importAccounts(from: batchExport)
+        #expect(importedAccounts.count == 2)
+        #expect(otherStore.loadAccounts().count == 2)
+
+        // 10. Offline RFC 6238 TOTP 2FA generator (official RFC 6238 SHA-1 test vector: "12345678901234567890" -> GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)
+        let rfcSecret = "GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ"
+        let rfcTotp = try #require(TOTPGenerator.generate(secretBase32: rfcSecret, now: Date(timeIntervalSince1970: 59), period: 30, digits: 6))
+        #expect(rfcTotp.code == "287082")
+        #expect(rfcTotp.secondsRemaining == 1)
+
+        // 11. Local vault vendor line parsing, 0600 storage & isolated browser profile detection
+        let sampleVendor = """
+        Header note ignored
+        alice@example.com | Pass123! | \(rfcSecret)
+        bob@example.com | Secret!9 | \(rfcSecret) | http://127.0.0.1:9999/code?id=bob@example.com (http://127.0.0.1:9999/code?id=bob@example.com)
+        """
+        let parsedCreds = CodexVaultStore.parseVendorLines(sampleVendor)
+        #expect(parsedCreds.count == 2)
+        #expect(parsedCreds[0].email == "alice@example.com")
+        #expect(parsedCreds[0].password == "Pass123!")
+        #expect(parsedCreds[1].emailCodeURL == "http://127.0.0.1:9999/code?id=bob@example.com")
+
+        let vaultURL = tmp.appendingPathComponent("codex_vault.json")
+        let vaultStore = CodexVaultStore(fileURL: vaultURL)
+        let savedCount = try vaultStore.upsertMany(parsedCreds)
+        #expect(savedCount == 2)
+        #expect(vaultStore.credential(forEmail: "BOB@EXAMPLE.COM")?.password == "Secret!9")
+        let vaultPerms = ((try FileManager.default.attributesOfItem(atPath: vaultURL.path)[.posixPermissions]) as? NSNumber)?.intValue ?? 0
+        #expect((vaultPerms & 0o777) == 0o600)
+
+        let profilesRoot = tmp.appendingPathComponent("codex-profiles", isDirectory: true)
+        #expect(CodexBrowserProfileManager.hasSavedSession(for: "acct-1", rootURL: profilesRoot) == false)
+        let cookiesDir = CodexBrowserProfileManager.profileDirectory(for: "acct-1", rootURL: profilesRoot).appendingPathComponent("Default/Network", isDirectory: true)
+        try FileManager.default.createDirectory(at: cookiesDir, withIntermediateDirectories: true)
+        try Data("SQLite".utf8).write(to: cookiesDir.appendingPathComponent("Cookies"))
+        #expect(CodexBrowserProfileManager.hasSavedSession(for: "acct-1", rootURL: profilesRoot) == true)
     }
 }
 

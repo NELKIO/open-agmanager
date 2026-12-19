@@ -1,4 +1,6 @@
 import SwiftUI
+import AppKit
+import UniformTypeIdentifiers
 import OpenAGCore
 
 struct ProxyTabView: View {
@@ -9,6 +11,11 @@ struct ProxyTabView: View {
     @State private var showAddProvider = false
     @State private var showAddRoute = false
     @State private var codexAccountToDelete: CodexAccount? = nil
+    @State private var showImportCodexSheet = false
+    @State private var importCodexJSONText = ""
+    @State private var showBulkVaultSheet = false
+    @State private var bulkVaultText = ""
+    @State private var vaultAccount: CodexAccount? = nil
 
     // Add / Edit Provider fields
     @State private var editingProviderId: String? = nil
@@ -87,6 +94,23 @@ struct ProxyTabView: View {
         }
         .sheet(isPresented: $showAddRoute) {
             addRouteSheet
+        }
+        .sheet(isPresented: $showImportCodexSheet) {
+            importCodexSheet
+        }
+        .sheet(isPresented: $showBulkVaultSheet) {
+            bulkVaultSheet
+        }
+        .sheet(item: $vaultAccount) { acc in
+            CodexVaultSheetView(
+                account: acc,
+                existing: engine.vaultCredential(for: acc),
+                hasBrowserSession: engine.hasSavedBrowserProfile(for: acc),
+                onSave: { cred in engine.saveCodexVaultCredential(cred) },
+                onDelete: { email in engine.deleteCodexVaultCredential(email: email) },
+                onOpenBrowser: { engine.openCodexBrowserProfile(for: acc.id) },
+                onReauthInBrowser: { engine.signInCodexAccount(openBrowser: false, isolatedProfileAccountId: acc.id) }
+            )
         }
         .alert(
             "Remove ChatGPT account?",
@@ -549,15 +573,61 @@ struct ProxyTabView: View {
                 .frame(width: 132)
                 .disabled(!engine.config.codexEnabled)
 
-                Button {
-                    engine.signInCodexAccount(openBrowser: true)
+                Menu {
+                    Button {
+                        engine.signInCodexAccount(openBrowser: true)
+                    } label: {
+                        Label("Sign in with Browser (OAuth)", systemImage: "safari")
+                    }
+                    Button {
+                        importCodexJSONText = ""
+                        showImportCodexSheet = true
+                    } label: {
+                        Label("Import Account JSON / Clipboard…", systemImage: "square.and.arrow.down")
+                    }
+                    Button {
+                        bulkVaultText = ""
+                        showBulkVaultSheet = true
+                    } label: {
+                        Label("Save Login + 2FA to Local Vault…", systemImage: "key.fill")
+                    }
+                    if !engine.codexAccounts.isEmpty {
+                        Divider()
+                        Button {
+                            engine.copyAllCodexAccountsExportJSON()
+                        } label: {
+                            Label("Copy All Accounts JSON", systemImage: "doc.on.doc")
+                        }
+                        Button {
+                            presentCodexExportSavePanel(account: nil)
+                        } label: {
+                            Label("Export All Accounts to File…", systemImage: "square.and.arrow.up")
+                        }
+                    }
                 } label: {
                     Label("Add", systemImage: "person.badge.plus")
                 }
+                .menuStyle(.borderedButton)
+                .controlSize(.small)
+                .fixedSize()
+                .disabled(engine.isSigningInCodex)
+                .help("Add, import, or export ChatGPT Codex accounts")
+
+                Button {
+                    Task { await engine.warmUpAllCodexAccounts() }
+                } label: {
+                    if engine.isWarmingUpAllCodex {
+                        ProgressView()
+                            .controlSize(.small)
+                            .scaleEffect(0.65)
+                    } else {
+                        Image(systemName: "flame.fill")
+                    }
+                }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
-                .disabled(engine.isSigningInCodex)
-                .help("Sign in another ChatGPT Plus/Pro account via browser OAuth (never overwrites ~/.codex/auth.json)")
+                .disabled(engine.codexAccounts.isEmpty || engine.isWarmingUpAllCodex)
+                .help("Warm up ready ChatGPT accounts using latest Sol (low) / Luna (low) to start 5h timers")
 
                 Button {
                     engine.reloadCodexAuth()
@@ -634,13 +704,18 @@ struct ProxyTabView: View {
 
     private func codexAccountRow(_ acc: CodexAccount, nowSec: Int64) -> some View {
         let isActive = (acc.id == engine.activeCodexAccountId)
+        let isWarming = engine.warmingUpCodexIds.contains(acc.id)
         let healthy = acc.isHealthyForUse(now: nowSec)
         let exhausted = acc.isInCooldown(now: nowSec) || acc.isQuotaExhausted(now: nowSec)
+        let hasProfile = engine.hasSavedBrowserProfile(for: acc)
+        let hasVault = engine.vaultCredential(for: acc) != nil
         let dotColor: Color = acc.disabled ? .secondary.opacity(0.45) : (exhausted ? .orange : (isActive ? .green : .teal.opacity(0.75)))
         let plan = acc.normalizedPlan
         let planColor: Color = plan == "PRO" ? .purple : (plan == "PLUS" ? .green : .secondary)
         let p5 = acc.quota?.primaryRemainingPercent(now: nowSec)
         let p7 = acc.quota?.secondaryRemainingPercent(now: nowSec)
+        let p5ResetStr: String? = acc.quota?.activePrimaryResetAt(now: nowSec).map { formatCodexReset($0, now: nowSec) }
+        let p7ResetStr: String? = acc.quota?.activeSecondaryResetAt(now: nowSec).map { formatCodexReset($0, now: nowSec) }
         let resetText: String = {
             guard exhausted else { return "" }
             if let r = acc.nextResetAt(now: nowSec) {
@@ -655,7 +730,7 @@ struct ProxyTabView: View {
             ? Color.green.opacity(0.22)
             : Color.primary.opacity(0.06)
 
-        return HStack(spacing: 8) {
+        return HStack(spacing: 7) {
             Circle()
                 .fill(dotColor)
                 .frame(width: 6.5, height: 6.5)
@@ -691,10 +766,42 @@ struct ProxyTabView: View {
                     .background(Color.orange.opacity(0.14), in: Capsule())
             }
 
-            Spacer()
+            if hasProfile {
+                Image(systemName: "globe")
+                    .font(.system(size: 9.5))
+                    .foregroundStyle(.green.opacity(0.85))
+                    .help("Dedicated Chrome session profile saved locally")
+            }
+            if hasVault {
+                Button {
+                    vaultAccount = acc
+                } label: {
+                    Image(systemName: "key.fill")
+                        .font(.system(size: 9))
+                        .foregroundStyle(.secondary)
+                }
+                .buttonStyle(.plain)
+                .help("Open saved credentials & offline 2FA code")
+            }
 
-            codexAccountQuotaBadges(p5: p5, p7: p7, exhausted: exhausted, resetText: resetText, healthy: healthy)
-            codexAccountMenu(acc, isActive: isActive)
+            Spacer(minLength: 4)
+
+            if isWarming {
+                ProgressView()
+                    .controlSize(.small)
+                    .scaleEffect(0.6)
+            }
+
+            codexAccountQuotaBadges(
+                p5: p5,
+                p5Reset: p5ResetStr,
+                p7: p7,
+                p7Reset: p7ResetStr,
+                exhausted: exhausted,
+                resetText: resetText,
+                healthy: healthy
+            )
+            codexAccountMenu(acc, isActive: isActive, isWarming: isWarming, hasProfile: hasProfile)
         }
         .padding(.horizontal, 9)
         .padding(.vertical, 5.5)
@@ -704,12 +811,20 @@ struct ProxyTabView: View {
     }
 
     @ViewBuilder
-    private func codexAccountQuotaBadges(p5: Int?, p7: Int?, exhausted: Bool, resetText: String, healthy: Bool) -> some View {
+    private func codexAccountQuotaBadges(
+        p5: Int?,
+        p5Reset: String?,
+        p7: Int?,
+        p7Reset: String?,
+        exhausted: Bool,
+        resetText: String,
+        healthy: Bool
+    ) -> some View {
         if exhausted {
             Text(resetText)
-                .font(.system(size: 10, weight: .semibold, design: .monospaced))
+                .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.orange)
-                .padding(.horizontal, 6)
+                .padding(.horizontal, 5.5)
                 .padding(.vertical, 1.5)
                 .background(Color.orange.opacity(0.13), in: Capsule())
         }
@@ -721,6 +836,11 @@ struct ProxyTabView: View {
                 Text("\(p5)%")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(codexQuotaColor(p5))
+                if let p5Reset, !exhausted {
+                    Text("· \(p5Reset)")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         if let p7 {
@@ -731,6 +851,11 @@ struct ProxyTabView: View {
                 Text("\(p7)%")
                     .font(.system(size: 10, weight: .semibold, design: .monospaced))
                     .foregroundStyle(codexQuotaColor(p7))
+                if let p7Reset {
+                    Text("· \(p7Reset)")
+                        .font(.system(size: 9, design: .monospaced))
+                        .foregroundStyle(.secondary)
+                }
             }
         }
         if p5 == nil && p7 == nil && !exhausted {
@@ -740,8 +865,9 @@ struct ProxyTabView: View {
         }
     }
 
-    private func codexAccountMenu(_ acc: CodexAccount, isActive: Bool) -> some View {
-        Menu {
+    private func codexAccountMenu(_ acc: CodexAccount, isActive: Bool, isWarming: Bool, hasProfile: Bool) -> some View {
+        let warmModel = CodexAuthStore.warmUpModel(for: acc)
+        return Menu {
             if !isActive && !acc.disabled {
                 Button {
                     engine.setActiveCodexAccount(id: acc.id)
@@ -750,16 +876,53 @@ struct ProxyTabView: View {
                 }
             }
             Button {
+                Task { await engine.warmUpCodexAccount(id: acc.id) }
+            } label: {
+                Label("Warm Up (\(warmModel) · low)", systemImage: "flame.fill")
+            }
+            .disabled(isWarming || acc.disabled)
+            Button {
                 Task { await engine.refreshCodexQuota(for: acc.id) }
             } label: {
                 Label("Refresh Quota", systemImage: "arrow.clockwise")
             }
+            Divider()
+            Button {
+                engine.copyCodexAccountExportJSON(id: acc.id)
+            } label: {
+                Label("Copy Account JSON (Other Device)", systemImage: "doc.on.doc")
+            }
+            Button {
+                presentCodexExportSavePanel(account: acc)
+            } label: {
+                Label("Export Account to File…", systemImage: "square.and.arrow.up")
+            }
+            Divider()
+            Button {
+                engine.openCodexBrowserProfile(for: acc.id)
+            } label: {
+                Label(
+                    hasProfile ? "Open Dedicated Browser ✓" : "Open Dedicated Browser (chatgpt.com)",
+                    systemImage: "globe"
+                )
+            }
+            Button {
+                engine.signInCodexAccount(openBrowser: false, isolatedProfileAccountId: acc.id)
+            } label: {
+                Label("Re-Sign In via Dedicated Browser", systemImage: "arrow.triangle.2.circlepath.circle")
+            }
+            .disabled(engine.isSigningInCodex)
+            Button {
+                vaultAccount = acc
+            } label: {
+                Label("Credentials & Offline 2FA…", systemImage: "key.fill")
+            }
+            Divider()
             Button {
                 engine.toggleCodexAccountDisabled(id: acc.id)
             } label: {
                 Label(acc.disabled ? "Resume in Pool" : "Pause in Pool", systemImage: acc.disabled ? "play.circle" : "pause.circle")
             }
-            Divider()
             Button(role: .destructive) {
                 codexAccountToDelete = acc
             } label: {
@@ -772,6 +935,105 @@ struct ProxyTabView: View {
         }
         .menuStyle(.borderlessButton)
         .fixedSize()
+    }
+
+    private func presentCodexExportSavePanel(account: CodexAccount?) {
+        let panel = NSSavePanel()
+        panel.allowedContentTypes = [.json]
+        panel.canCreateDirectories = true
+        if let account {
+            let safeName = account.displayEmail.replacingOccurrences(of: "@", with: "_at_").replacingOccurrences(of: "/", with: "_")
+            panel.nameFieldStringValue = "codex-\(safeName).json"
+            panel.title = "Export ChatGPT Codex Account"
+            panel.message = "Exports OAuth tokens (~/.codex/auth.json compatible, 0600). Vault passwords/2FA are never included."
+        } else {
+            panel.nameFieldStringValue = "openag-codex-accounts.json"
+            panel.title = "Export All ChatGPT Codex Accounts"
+            panel.message = "Exports OAuth tokens for all Codex accounts (0600). Vault passwords/2FA are never included."
+        }
+        guard panel.runModal() == .OK, let url = panel.url else { return }
+        if let account {
+            engine.exportCodexAccountJSON(id: account.id, to: url)
+        } else {
+            engine.exportAllCodexAccountsJSON(to: url)
+        }
+    }
+
+    private var importCodexSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            HStack {
+                Label("Import ChatGPT Codex Account", systemImage: "square.and.arrow.down")
+                    .font(.system(size: 14, weight: .semibold))
+                Spacer()
+                Button("Load File…") {
+                    let panel = NSOpenPanel()
+                    panel.allowedContentTypes = [.json]
+                    panel.allowsMultipleSelection = false
+                    if panel.runModal() == .OK, let url = panel.url,
+                       let text = try? String(contentsOf: url, encoding: .utf8) {
+                        importCodexJSONText = text
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+                Button("Paste Clipboard") {
+                    if let str = NSPasteboard.general.string(forType: .string) {
+                        importCodexJSONText = str
+                    }
+                }
+                .buttonStyle(.bordered)
+                .controlSize(.small)
+            }
+            Text("Paste exported Open AGManager Codex JSON or ~/.codex/auth.json from another device.")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            TextEditor(text: $importCodexJSONText)
+                .font(.system(size: 11, design: .monospaced))
+                .frame(minHeight: 160)
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.12)))
+            HStack {
+                Spacer()
+                Button("Cancel") { showImportCodexSheet = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Import") {
+                    if engine.importCodexAccountsFromJSONData(Data(importCodexJSONText.utf8)) {
+                        showImportCodexSheet = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(importCodexJSONText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 480)
+    }
+
+    private var bulkVaultSheet: some View {
+        VStack(alignment: .leading, spacing: 12) {
+            Label("Save Login & Offline 2FA (Local Only)", systemImage: "key.fill")
+                .font(.system(size: 14, weight: .semibold))
+            Text("Stored locally at ~/Library/Application Support/OpenAGManager/codex_vault.json (0600). Never synced or exported with token JSON. Paste one or more lines: email | password | 2FA_secret [| mail_code_url]")
+                .font(.system(size: 11))
+                .foregroundStyle(.secondary)
+            TextEditor(text: $bulkVaultText)
+                .font(.system(size: 11, design: .monospaced))
+                .frame(minHeight: 150)
+                .overlay(RoundedRectangle(cornerRadius: 6).strokeBorder(Color.primary.opacity(0.12)))
+            HStack {
+                Spacer()
+                Button("Cancel") { showBulkVaultSheet = false }
+                    .keyboardShortcut(.cancelAction)
+                Button("Save to Local Vault") {
+                    if engine.importCodexVaultLines(bulkVaultText) > 0 {
+                        showBulkVaultSheet = false
+                    }
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(bulkVaultText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 500)
     }
 
     private func codexQuotaColor(_ pct: Int) -> Color {
@@ -1108,5 +1370,251 @@ struct ProxyTabView: View {
             .filter { $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() != defLower }
             .joined(separator: ", ")
         provEnabled = prov.enabled
+    }
+}
+
+// MARK: - Local Credentials, Offline 2FA (TOTP) & Isolated Browser Profile Sheet
+
+private struct CodexVaultSheetView: View {
+    let account: CodexAccount
+    let existing: CodexLoginCredential?
+    let hasBrowserSession: Bool
+    let onSave: (CodexLoginCredential) -> Void
+    let onDelete: (String) -> Void
+    let onOpenBrowser: () -> Void
+    let onReauthInBrowser: () -> Void
+
+    @Environment(\.dismiss) private var dismiss
+    @State private var email: String
+    @State private var password: String
+    @State private var totpSecret: String
+    @State private var emailCodeURL: String
+    @State private var showPassword = false
+    @State private var copiedTag: String? = nil
+
+    init(
+        account: CodexAccount,
+        existing: CodexLoginCredential?,
+        hasBrowserSession: Bool,
+        onSave: @escaping (CodexLoginCredential) -> Void,
+        onDelete: @escaping (String) -> Void,
+        onOpenBrowser: @escaping () -> Void,
+        onReauthInBrowser: @escaping () -> Void
+    ) {
+        self.account = account
+        self.existing = existing
+        self.hasBrowserSession = hasBrowserSession
+        self.onSave = onSave
+        self.onDelete = onDelete
+        self.onOpenBrowser = onOpenBrowser
+        self.onReauthInBrowser = onReauthInBrowser
+        _email = State(initialValue: existing?.email ?? account.auth.email ?? account.displayEmail)
+        _password = State(initialValue: existing?.password ?? "")
+        _totpSecret = State(initialValue: existing?.totpSecret ?? "")
+        _emailCodeURL = State(initialValue: existing?.emailCodeURL ?? "")
+    }
+
+    var body: some View {
+        VStack(alignment: .leading, spacing: 14) {
+            HStack {
+                VStack(alignment: .leading, spacing: 2) {
+                    Label("Local Account Vault & Dedicated Browser", systemImage: "lock.shield.fill")
+                        .font(.system(size: 14, weight: .semibold))
+                    Text("Stored strictly locally (0600/0700 in Application Support) · never exported or pushed to git.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                Button("Done") { dismiss() }
+                    .keyboardShortcut(.cancelAction)
+            }
+
+            // Dedicated Isolated Chrome Profile section
+            HStack(spacing: 10) {
+                VStack(alignment: .leading, spacing: 2) {
+                    HStack(spacing: 6) {
+                        Image(systemName: "globe")
+                            .foregroundStyle(hasBrowserSession ? .green : .secondary)
+                        Text(hasBrowserSession ? "Isolated Chrome Session Saved" : "Dedicated Chrome Profile")
+                            .font(.system(size: 12, weight: .semibold))
+                    }
+                    Text("Sign in once in this isolated Chrome profile to preserve trusted-device cookies (oai-did) and web session without touching your main Chrome.")
+                        .font(.system(size: 10.5))
+                        .foregroundStyle(.secondary)
+                }
+                Spacer()
+                VStack(alignment: .trailing, spacing: 5) {
+                    Button {
+                        onOpenBrowser()
+                    } label: {
+                        Label("Open chatgpt.com", systemImage: "arrow.up.right.square")
+                    }
+                    .buttonStyle(.borderedProminent)
+                    .tint(.green)
+                    .controlSize(.small)
+
+                    Button {
+                        dismiss()
+                        onReauthInBrowser()
+                    } label: {
+                        Label("Re-Sign In OAuth", systemImage: "arrow.triangle.2.circlepath")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.green.opacity(0.07)))
+            .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.green.opacity(0.22), lineWidth: 1))
+
+            // Live Offline TOTP 2FA Generator
+            if !totpSecret.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                TimelineView(.periodic(from: .now, by: 1.0)) { context in
+                    if let totp = TOTPGenerator.generate(secretBase32: totpSecret, now: context.date) {
+                        HStack(spacing: 12) {
+                            VStack(alignment: .leading, spacing: 2) {
+                                Text("OFFLINE 2FA CODE (TOTP)")
+                                    .font(.system(size: 9.5, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(.secondary)
+                                HStack(spacing: 8) {
+                                    Text("\(totp.code.prefix(3)) \(totp.code.suffix(3))")
+                                        .font(.system(size: 22, weight: .bold, design: .monospaced))
+                                        .foregroundStyle(.primary)
+                                    Text("\(totp.secondsRemaining)s")
+                                        .font(.system(size: 11, weight: .semibold, design: .monospaced))
+                                        .foregroundStyle(totp.secondsRemaining <= 5 ? .orange : .secondary)
+                                        .padding(.horizontal, 6)
+                                        .padding(.vertical, 2)
+                                        .background(Color.primary.opacity(0.06), in: Capsule())
+                                }
+                            }
+                            Spacer()
+                            Button {
+                                copyValue(totp.code, tag: "2fa")
+                            } label: {
+                                Label(copiedTag == "2fa" ? "Copied" : "Copy 2FA", systemImage: copiedTag == "2fa" ? "checkmark" : "doc.on.doc")
+                            }
+                            .buttonStyle(.borderedProminent)
+                            .controlSize(.small)
+                        }
+                        .padding(10)
+                        .background(RoundedRectangle(cornerRadius: 8, style: .continuous).fill(Color.indigo.opacity(0.08)))
+                        .overlay(RoundedRectangle(cornerRadius: 8, style: .continuous).strokeBorder(Color.indigo.opacity(0.22), lineWidth: 1))
+                    }
+                }
+            }
+
+            // Editable Credential Fields with 1-click Copy
+            VStack(alignment: .leading, spacing: 8) {
+                HStack(spacing: 6) {
+                    Text("Email")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 78, alignment: .leading)
+                    TextField("email", text: $email)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                    Button(copiedTag == "email" ? "Copied" : "Copy") {
+                        copyValue(email, tag: "email")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Password")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 78, alignment: .leading)
+                    if showPassword {
+                        TextField("ChatGPT password", text: $password)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                    } else {
+                        SecureField("ChatGPT password", text: $password)
+                            .textFieldStyle(.roundedBorder)
+                            .font(.system(size: 11, design: .monospaced))
+                    }
+                    Button {
+                        showPassword.toggle()
+                    } label: {
+                        Image(systemName: showPassword ? "eye.slash" : "eye")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    Button(copiedTag == "pass" ? "Copied" : "Copy") {
+                        copyValue(password, tag: "pass")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(password.isEmpty)
+                }
+
+                HStack(spacing: 6) {
+                    Text("2FA Secret")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 78, alignment: .leading)
+                    TextField("Base32 TOTP secret", text: $totpSecret)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                    Button(copiedTag == "secret" ? "Copied" : "Copy") {
+                        copyValue(totpSecret, tag: "secret")
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                    .disabled(totpSecret.isEmpty)
+                }
+
+                HStack(spacing: 6) {
+                    Text("Mail Code")
+                        .font(.system(size: 11, weight: .medium))
+                        .frame(width: 78, alignment: .leading)
+                    TextField("Optional mail code URL", text: $emailCodeURL)
+                        .textFieldStyle(.roundedBorder)
+                        .font(.system(size: 11, design: .monospaced))
+                    if let url = URL(string: emailCodeURL.trimmingCharacters(in: .whitespacesAndNewlines)),
+                       !emailCodeURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                        Button("Open") {
+                            NSWorkspace.shared.open(url)
+                        }
+                        .buttonStyle(.bordered)
+                        .controlSize(.small)
+                    }
+                }
+            }
+
+            HStack {
+                if existing != nil {
+                    Button("Delete Vault Entry", role: .destructive) {
+                        onDelete(email)
+                        dismiss()
+                    }
+                    .buttonStyle(.bordered)
+                    .controlSize(.small)
+                }
+                Spacer()
+                Button("Save Locally") {
+                    let cred = CodexLoginCredential(
+                        email: email,
+                        password: password,
+                        totpSecret: totpSecret,
+                        emailCodeURL: emailCodeURL
+                    )
+                    onSave(cred)
+                    dismiss()
+                }
+                .buttonStyle(.borderedProminent)
+                .disabled(email.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty || password.isEmpty)
+            }
+        }
+        .padding(18)
+        .frame(width: 520)
+    }
+
+    private func copyValue(_ value: String, tag: String) {
+        NSPasteboard.general.clearContents()
+        NSPasteboard.general.setString(value, forType: .string)
+        copiedTag = tag
+        DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
+            if copiedTag == tag { copiedTag = nil }
+        }
     }
 }
