@@ -2759,6 +2759,18 @@ struct OpenAGCoreTests {
         try FileManager.default.createDirectory(at: cookiesDir, withIntermediateDirectories: true)
         try Data("SQLite".utf8).write(to: cookiesDir.appendingPathComponent("Cookies"))
         #expect(CodexBrowserProfileManager.hasSavedSession(for: "acct-1", rootURL: profilesRoot) == true)
+
+        // 12. Revoked (401 token_revoked) accounts are marked unhealthy and excluded in favor of healthy / rate-limited accounts
+        let revokedAcc = CodexAccount(
+            id: "acct-revoked",
+            auth: auth1,
+            quota: CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 40, secondaryUsedPercent: 5),
+            lastError: "{\"error\":{\"code\":\"token_revoked\",\"message\":\"Encountered invalidated oauth token\"},\"status\":401}"
+        )
+        #expect(revokedAcc.isAuthRevoked == true)
+        #expect(revokedAcc.isHealthyForUse(now: now) == false)
+        // Even when all other accounts are in 5h cooldown, rankAccounts must prefer the valid rate-limited Plus over a revoked 401 account!
+        #expect(CodexAuthStore.rankAccounts([revokedAcc, plusExhausted], activeAccountId: "acct-revoked", modelHint: "gpt-6.3-astra", now: now).map(\.id) == ["acct-plus"])
     }
 }
 

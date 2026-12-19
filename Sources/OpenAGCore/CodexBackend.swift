@@ -241,8 +241,19 @@ public struct CodexAccount: Codable, Identifiable, Equatable, Sendable {
         }
     }
 
+    public var isAuthRevoked: Bool {
+        guard let err = lastError?.lowercased(), !err.isEmpty else { return false }
+        return err.contains("token_revoked")
+            || err.contains("invalidated oauth")
+            || err.contains("invalid_grant")
+            || err.contains("refresh_token_reused")
+            || err.contains("account_deactivated")
+            || err.contains("http 401")
+            || err.contains("token refresh failed")
+    }
+
     public func isHealthyForUse(now: Int64 = Int64(Date().timeIntervalSince1970)) -> Bool {
-        !disabled && !auth.accessToken.isEmpty && !isInCooldown(now: now) && !isQuotaExhausted(now: now)
+        !disabled && !auth.accessToken.isEmpty && !isAuthRevoked && !isInCooldown(now: now) && !isQuotaExhausted(now: now)
     }
 
     /// Checks whether this ChatGPT account can serve `model` based on its discovered `/codex/models` catalog,
@@ -486,8 +497,9 @@ public final class CodexAuthStore: @unchecked Sendable {
             return sorted
         }
 
-        // All eligible accounts are exhausted/in cooldown: return the highest-tier / soonest-reset eligible account
+        // All eligible accounts are exhausted/in cooldown/revoked: prefer non-revoked accounts with soonest reset
         let fallback = modelEligible.sorted { a, b in
+            if a.isAuthRevoked != b.isAuthRevoked { return !a.isAuthRevoked }
             let ra = a.nextResetAt(now: now) ?? Int64.max
             let rb = b.nextResetAt(now: now) ?? Int64.max
             if ra != rb { return ra < rb }
@@ -659,6 +671,14 @@ public final class CodexAuthStore: @unchecked Sendable {
         var db = loadOrMigrateDatabaseLocked()
         guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
         db.accounts[idx].lastError = String(error.prefix(180))
+        // Immediately rotate sticky active pointer away from a revoked/broken account
+        if db.activeAccountId == accountId {
+            let now = Int64(Date().timeIntervalSince1970)
+            if let next = Self.rankAccounts(db.accounts, activeAccountId: nil, now: now)
+                .first(where: { $0.id != accountId && $0.isHealthyForUse(now: now) }) {
+                db.activeAccountId = next.id
+            }
+        }
         try? saveDatabaseLocked(db)
     }
 
@@ -1541,6 +1561,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                 if merged.accountId == nil { merged.accountId = existing.auth.accountId }
                 existing.auth = merged
                 existing.lastError = nil
+                existing.cooldownUntil = nil
             } else {
                 if existing.auth.refreshToken.isEmpty && !auth.refreshToken.isEmpty {
                     existing.auth.refreshToken = auth.refreshToken

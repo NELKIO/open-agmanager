@@ -717,10 +717,11 @@ struct ProxyTabView: View {
         let isActive = (acc.id == engine.activeCodexAccountId)
         let isWarming = engine.warmingUpCodexIds.contains(acc.id)
         let healthy = acc.isHealthyForUse(now: nowSec)
-        let exhausted = acc.isInCooldown(now: nowSec) || acc.isQuotaExhausted(now: nowSec)
+        let revoked = acc.isAuthRevoked
+        let exhausted = !revoked && (acc.isInCooldown(now: nowSec) || acc.isQuotaExhausted(now: nowSec))
         let hasProfile = engine.hasSavedBrowserProfile(for: acc)
         let hasVault = engine.vaultCredential(for: acc) != nil
-        let dotColor: Color = acc.disabled ? .secondary.opacity(0.45) : (exhausted ? .orange : (isActive ? .green : .teal.opacity(0.75)))
+        let dotColor: Color = acc.disabled ? .secondary.opacity(0.45) : (revoked ? .red : (exhausted ? .orange : (isActive ? .green : .teal.opacity(0.75))))
         let plan = acc.normalizedPlan
         let planColor: Color = plan == "PRO" ? .purple : (plan == "PLUS" ? .green : .secondary)
         let p5 = acc.quota?.primaryRemainingPercent(now: nowSec)
@@ -804,10 +805,12 @@ struct ProxyTabView: View {
             }
 
             codexAccountQuotaBadges(
+                accountId: acc.id,
                 p5: p5,
                 p5Reset: p5ResetStr,
                 p7: p7,
                 p7Reset: p7ResetStr,
+                revoked: revoked,
                 exhausted: exhausted,
                 resetText: resetText,
                 healthy: healthy
@@ -823,15 +826,31 @@ struct ProxyTabView: View {
 
     @ViewBuilder
     private func codexAccountQuotaBadges(
+        accountId: String,
         p5: Int?,
         p5Reset: String?,
         p7: Int?,
         p7Reset: String?,
+        revoked: Bool,
         exhausted: Bool,
         resetText: String,
         healthy: Bool
     ) -> some View {
-        if exhausted {
+        if revoked {
+            Button {
+                engine.signInCodexAccount(openBrowser: false, isolatedProfileAccountId: accountId)
+            } label: {
+                Text("401 · Re-sign in")
+                    .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
+                    .foregroundStyle(.red)
+                    .padding(.horizontal, 6)
+                    .padding(.vertical, 1.5)
+                    .background(Color.red.opacity(0.14), in: Capsule())
+            }
+            .buttonStyle(.plain)
+            .disabled(engine.isSigningInCodex)
+            .help("OAuth token was revoked — click to re-sign in via this account's dedicated Chrome profile")
+        } else if exhausted {
             Text(resetText)
                 .font(.system(size: 9.5, weight: .semibold, design: .monospaced))
                 .foregroundStyle(.orange)
