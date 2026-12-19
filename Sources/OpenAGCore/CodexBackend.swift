@@ -389,6 +389,9 @@ public final class CodexAuthStore: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 30
         cfg.timeoutIntervalForResource = 60
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
 
@@ -989,10 +992,17 @@ public final class CodexAuthStore: @unchecked Sendable {
     @discardableResult
     public func refreshAllQuotas() async -> [CodexAccount] {
         let accounts = loadAccounts()
+        let now = Int64(Date().timeIntervalSince1970)
         await withTaskGroup(of: Void.self) { group in
             for acc in accounts where !acc.disabled {
                 let accId = acc.id
+                let needsProactiveKeepAlive = !acc.auth.refreshToken.isEmpty
+                    && acc.auth.expiresAt > 0
+                    && acc.auth.expiresAt <= now + 3 * 86_400
                 group.addTask {
+                    if needsProactiveKeepAlive {
+                        _ = try? await self.ensureFreshAuth(forAccountId: accId, forceRefresh: true)
+                    }
                     _ = try? await self.fetchUsage(forAccountId: accId)
                     _ = try? await self.fetchSupportedModels(forAccountId: accId)
                 }

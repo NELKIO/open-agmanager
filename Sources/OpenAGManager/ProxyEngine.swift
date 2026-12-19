@@ -304,6 +304,32 @@ final class ProxyEngine: ObservableObject {
         codexAuth = db.accounts.first(where: { $0.id == db.activeAccountId })?.auth ?? db.accounts.first?.auth
     }
 
+    func refreshCodexPool() {
+        syncCodexAccountsFromStore()
+        let cached = codexStore.loadCachedModels()
+        if !cached.isEmpty && cached != codexModels {
+            codexModels = cached
+            server.updateCodexModels(cached)
+            lastCatalogModelIds = config.catalogModels(accounts: latestAccounts, codexModels: cached).map(\.id)
+            if autoLoadEnabled {
+                refreshClientStatuses()
+                resyncLinkedClients(preserveExistingModel: true)
+            }
+        }
+        guard !codexAccounts.isEmpty else {
+            reloadCodexAuth()
+            return
+        }
+        Task { @MainActor [weak self] in
+            await self?.refreshCodexQuotas(quiet: false)
+            await self?.refreshCodexModels(quiet: false)
+            if let self {
+                let ready = self.codexAccounts.filter { $0.isHealthyForUse() }.count
+                self.flashBanner("Refreshed Codex quotas (\(ready)/\(self.codexAccounts.count) ready)")
+            }
+        }
+    }
+
     func reloadCodexAuth() {
         _ = codexStore.importFromExternalSources()
         syncCodexAccountsFromStore()

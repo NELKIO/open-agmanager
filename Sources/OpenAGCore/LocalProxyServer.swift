@@ -335,6 +335,9 @@ public final class LocalProxyServer: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 600
         cfg.timeoutIntervalForResource = 3600
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
         return URLSession(configuration: cfg)
     }()
 
@@ -587,6 +590,9 @@ public final class LocalProxyServer: @unchecked Sendable {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 600
         cfg.timeoutIntervalForResource = 3600
+        cfg.httpShouldSetCookies = false
+        cfg.httpCookieStorage = nil
+        cfg.urlCache = nil
         let delegate = UpstreamStreamDelegate()
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         let task = session.dataTask(with: request)

@@ -556,9 +556,11 @@ struct ProxyTabView: View {
                          : "Direct ChatGPT Responses API · add a 2nd account for automatic failover")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
+                        .lineLimit(1)
+                        .truncationMode(.tail)
                 }
 
-                Spacer()
+                Spacer(minLength: 4)
 
                 Picker("Codex Model", selection: Binding(
                     get: { engine.config.defaultCodexModel },
@@ -570,7 +572,7 @@ struct ProxyTabView: View {
                 }
                 .labelsHidden()
                 .controlSize(.small)
-                .frame(width: 132)
+                .frame(width: 120)
                 .disabled(!engine.config.codexEnabled)
 
                 Menu {
@@ -578,6 +580,11 @@ struct ProxyTabView: View {
                         engine.signInCodexAccount(openBrowser: true)
                     } label: {
                         Label("Sign in with Browser (OAuth)", systemImage: "safari")
+                    }
+                    Button {
+                        engine.reloadCodexAuth()
+                    } label: {
+                        Label("Import from ~/.codex/auth.json", systemImage: "terminal")
                     }
                     Button {
                         importCodexJSONText = ""
@@ -605,11 +612,13 @@ struct ProxyTabView: View {
                         }
                     }
                 } label: {
-                    Label("Add", systemImage: "person.badge.plus")
+                    Label("Add", systemImage: "plus")
                 }
                 .menuStyle(.borderedButton)
                 .controlSize(.small)
-                .fixedSize()
+                .frame(minWidth: 74)
+                .fixedSize(horizontal: true, vertical: false)
+                .layoutPriority(2)
                 .disabled(engine.isSigningInCodex)
                 .help("Add, import, or export ChatGPT Codex accounts")
 
@@ -626,11 +635,12 @@ struct ProxyTabView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize()
                 .disabled(engine.codexAccounts.isEmpty || engine.isWarmingUpAllCodex)
                 .help("Warm up ready ChatGPT accounts using latest Sol (low) / Luna (low) to start 5h timers")
 
                 Button {
-                    engine.reloadCodexAuth()
+                    engine.refreshCodexPool()
                 } label: {
                     if engine.isRefreshingCodexQuotas {
                         ProgressView()
@@ -642,8 +652,9 @@ struct ProxyTabView: View {
                 }
                 .buttonStyle(.bordered)
                 .controlSize(.small)
+                .fixedSize()
                 .disabled(engine.isRefreshingCodexQuotas)
-                .help("Import ~/.codex/auth.json, refresh 5h/7d quotas & sync Codex models")
+                .help("Refresh 5h/7d quotas & sync Codex models")
 
                 if engine.config.codexEnabled && engine.config.defaultTargetId != ProxyConfig.codexTargetId {
                     Button("Set Default") {
