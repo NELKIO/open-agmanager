@@ -1680,18 +1680,24 @@ struct OpenAGCoreTests {
             ]
         ]
 
-        // 1. Codex Responses API strictly rejects role=system/developer inside `input`
+        // 1. Codex Responses API rejects `role: "system"` in `input`, but accepts `role: "developer"` in-place
+        //    AND caches `input` (whereas `instructions` is NOT prompt-cached).
         let codex = CodexTranslators.anthropicToCodexResponses(body, resolvedModel: "gpt-6.2-astra")
         let instructions = (codex["instructions"] as? String) ?? ""
-        #expect(instructions.contains("Base system prompt."))
-        #expect(instructions.contains("SessionStart hook context."))
-        #expect(instructions.contains("Developer guidance."))
+        #expect(instructions == CodexTranslators.defaultInstructions)
 
         let inputItems = (codex["input"] as? [[String: Any]]) ?? []
         let inputRoles = inputItems.compactMap { $0["role"] as? String }
-        #expect(inputRoles == ["user", "assistant", "user"])
+        #expect(inputRoles == ["developer", "user", "developer", "developer", "assistant", "user"])
         #expect(!inputRoles.contains("system"))
-        #expect(!inputRoles.contains("developer"))
+        let devTexts = inputItems
+            .filter { ($0["role"] as? String) == "developer" }
+            .flatMap { ($0["content"] as? [[String: Any]]) ?? [] }
+            .compactMap { $0["text"] as? String }
+            .joined(separator: "\n")
+        #expect(devTexts.contains("Base system prompt."))
+        #expect(devTexts.contains("SessionStart hook context."))
+        #expect(devTexts.contains("Developer guidance."))
 
         // Empty tool schema gets type: "object"
         let codexTools = (codex["tools"] as? [[String: Any]]) ?? []
@@ -2771,6 +2777,344 @@ struct OpenAGCoreTests {
         #expect(revokedAcc.isHealthyForUse(now: now) == false)
         // Even when all other accounts are in 5h cooldown, rankAccounts must prefer the valid rate-limited Plus over a revoked 401 account!
         #expect(CodexAuthStore.rankAccounts([revokedAcc, plusExhausted], activeAccountId: "acct-revoked", modelHint: "gpt-6.3-astra", now: now).map(\.id) == ["acct-plus"])
+    }
+
+    @Test("Codex prompt caching: deterministic sorted JSON, developer-role system prompt, stable cache keys, sticky turn-state, and cached_tokens SSE")
+    func codexPromptCachingAndTelemetry() async throws {
+        // 1. Deterministic sorted JSON across repeated calls with multi-key tool_use inputs & nested tool schemas
+        let multiTurnBody: [String: Any] = [
+            "model": "gpt-6.3-astra",
+            "system": [["type": "text", "text": "You are a strict systems engineer."]],
+            "tools": [[
+                "name": "read_file",
+                "description": "Reads lines from a file",
+                "input_schema": [
+                    "type": "object",
+                    "required": ["path"],
+                    "properties": [
+                        "zebra": ["type": "boolean"],
+                        "alpha": ["type": "string"],
+                        "path": ["type": "string"],
+                        "limit": ["type": "integer"]
+                    ]
+                ]
+            ]],
+            "messages": [
+                ["role": "user", "content": "Inspect main.swift"],
+                ["role": "assistant", "content": [[
+                    "type": "tool_use",
+                    "id": "call_1",
+                    "name": "read_file",
+                    "input": ["zebra": true, "path": "/src/main.swift", "limit": 100, "alpha": "ok"]
+                ]]],
+                ["role": "user", "content": [[
+                    "type": "tool_result",
+                    "tool_use_id": "call_1",
+                    "content": "print(1)"
+                ]]]
+            ]
+        ]
+
+        var serializedBodies: Set<Data> = []
+        for _ in 0..<15 {
+            let p = CodexTranslators.anthropicToCodexResponses(multiTurnBody, resolvedModel: "gpt-6.3-astra")
+            let fc = ((p["input"] as? [[String: Any]]) ?? []).first(where: { ($0["type"] as? String) == "function_call" })
+            #expect((fc?["arguments"] as? String) == "{\"alpha\":\"ok\",\"limit\":100,\"path\":\"/src/main.swift\",\"zebra\":true}")
+            let d = try JSONSerialization.data(withJSONObject: p, options: [.sortedKeys])
+            serializedBodies.insert(d)
+        }
+        #expect(serializedBodies.count == 1)
+
+        // 2. derivePromptCacheKey stays identical from Turn 1 -> Turn 2 -> Turn 3, differs across sessions/models, and honors headers
+        let turn1: [String: Any] = [
+            "system": "System rules A",
+            "messages": [["role": "user", "content": "Build a compiler"]]
+        ]
+        let turn2: [String: Any] = [
+            "system": "System rules A",
+            "messages": [
+                ["role": "user", "content": "Build a compiler"],
+                ["role": "assistant", "content": "Sure!"],
+                ["role": "user", "content": "Start with lexer"]
+            ]
+        ]
+        let otherConv: [String: Any] = [
+            "system": "System rules A",
+            "messages": [["role": "user", "content": "Write a poem"]]
+        ]
+        let k1 = CodexTranslators.derivePromptCacheKey(from: turn1, resolvedModel: "gpt-6.3-astra")
+        let k2 = CodexTranslators.derivePromptCacheKey(from: turn2, resolvedModel: "gpt-6.3-astra")
+        let kOther = CodexTranslators.derivePromptCacheKey(from: otherConv, resolvedModel: "gpt-6.3-astra")
+        let kDiffModel = CodexTranslators.derivePromptCacheKey(from: turn1, resolvedModel: "gpt-6.2-sol")
+        #expect(k1 == k2)
+        #expect(k1 != kOther)
+        #expect(k1 != kDiffModel)
+        #expect(k1.count == 36) // RFC-4122 UUID format
+
+        let kHdr1 = CodexTranslators.derivePromptCacheKey(from: turn1, headers: ["x-claude-code-session-id": "sess-42"], resolvedModel: "gpt-6.3-astra")
+        let kHdr2 = CodexTranslators.derivePromptCacheKey(from: otherConv, headers: ["X-Claude-Code-Session-Id": "sess-42"], resolvedModel: "gpt-6.3-astra")
+        #expect(kHdr1 == kHdr2)
+        #expect(kHdr1 != k1)
+
+        let kExplicit = CodexTranslators.derivePromptCacheKey(from: ["prompt_cache_key": "custom-key-99", "messages": []], resolvedModel: "gpt-6.3-astra")
+        #expect(kExplicit == "custom-key-99")
+
+        // 3. CodexToAnthropicSSEConverter, CodexToOpenAISSEConverter, and CodexResponseAggregator propagate cached_tokens
+        let completedEvent = Data("""
+        {"type":"response.completed","response":{"id":"resp_cached","usage":{"input_tokens":5000,"input_tokens_details":{"cached_tokens":4200},"output_tokens":120}}}
+        """.utf8)
+        let textEvent = Data("""
+        {"type":"response.output_text.delta","delta":"Cached answer"}
+        """.utf8)
+
+        let aConv = CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: "gpt-6.3-astra")
+        let aOut = aConv.processEvent(textEvent) + aConv.processEvent(completedEvent) + aConv.finish()
+        let deltaEvent = try #require(aOut.first(where: { $0.contains("event: message_delta") }))
+        let deltaJSONLine = try #require(deltaEvent.components(separatedBy: "\n").first(where: { $0.hasPrefix("data: ") }))
+        let deltaObj = try #require(try JSONSerialization.jsonObject(with: Data(deltaJSONLine.dropFirst(6).utf8)) as? [String: Any])
+        let deltaUsage = try #require(deltaObj["usage"] as? [String: Any])
+        #expect((deltaUsage["input_tokens"] as? Int) == 800) // 5000 - 4200 (no double-counting!)
+        #expect((deltaUsage["cache_read_input_tokens"] as? Int) == 4200)
+        #expect((deltaUsage["output_tokens"] as? Int) == 120)
+
+        let oConv = CodexTranslators.CodexToOpenAISSEConverter(requestedModel: "gpt-6.3-astra")
+        let oOut = oConv.processEvent(textEvent) + oConv.processEvent(completedEvent) + oConv.finish()
+        #expect(oOut.last == "data: [DONE]\n\n")
+        #expect(oOut.contains(where: { $0.contains("\"cached_tokens\":4200") }))
+
+        let agg = CodexTranslators.CodexResponseAggregator()
+        agg.processEvent(textEvent)
+        agg.processEvent(completedEvent)
+        let aggAObj = try #require(try JSONSerialization.jsonObject(with: agg.buildAnthropicJSON(requestedModel: "gpt-6.3-astra")) as? [String: Any])
+        let aggAUsage = try #require(aggAObj["usage"] as? [String: Any])
+        #expect((aggAUsage["input_tokens"] as? Int) == 800)
+        #expect((aggAUsage["cache_read_input_tokens"] as? Int) == 4200)
+        let aggOObj = try #require(try JSONSerialization.jsonObject(with: agg.buildOpenAIJSON(requestedModel: "gpt-6.3-astra")) as? [String: Any])
+        let aggOUsage = try #require(aggOObj["usage"] as? [String: Any])
+        #expect(((aggOUsage["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? Int) == 4200)
+
+        // 4. End-to-end LocalProxyServer test: sends identical session_id + prompt_cache_key and replays x-codex-turn-state on Turn 2
+        let mockUpstream = MockCodexCacheProbeServer()
+        let upPort = try mockUpstream.start()
+        defer { mockUpstream.stop() }
+
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-codex-cache-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        try FileManager.default.createDirectory(at: tmp, withIntermediateDirectories: true)
+
+        let codexStore = CodexAuthStore(
+            fileURL: tmp.appendingPathComponent("codex_accounts.json"),
+            homeDirectory: tmp
+        )
+        let auth = CodexAuthData(
+            accessToken: "tok-cache-test",
+            refreshToken: "rt-cache-test",
+            expiresAt: Int64(Date().timeIntervalSince1970) + 7200,
+            accountId: "acct-cache-1",
+            email: "cache@example.com"
+        )
+        _ = try codexStore.upsertAccount(
+            auth: auth,
+            quota: CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 10, secondaryUsedPercent: 5)
+        )
+
+        let cfg = ProxyConfig(port: 0, defaultTargetId: ProxyConfig.codexTargetId, antigravityEnabled: false, codexEnabled: true)
+
+        let server = LocalProxyServer(
+            config: cfg,
+            accounts: [],
+            codexStore: codexStore,
+            codexResponsesURL: URL(string: "http://127.0.0.1:\(upPort)/backend-api/codex/responses")!
+        )
+        let logs = LogRecorder()
+        server.onRequestLog = { logs.append($0) }
+        try server.start(port: 0)
+        let proxyPort = server.activePort
+        defer { server.stop() }
+
+        func sendTurn(_ messages: [[String: Any]]) async throws -> (Int, String) {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(proxyPort)/v1/messages")!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = [
+                "model": "gpt-6.3-astra",
+                "stream": true,
+                "max_tokens": 64,
+                "system": "Stable system prompt for cache test",
+                "messages": messages
+            ]
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (data, resp) = try await URLSession.shared.data(for: req)
+            return ((resp as? HTTPURLResponse)?.statusCode ?? 0, String(data: data, encoding: .utf8) ?? "")
+        }
+
+        let (s1, out1) = try await sendTurn([["role": "user", "content": "Hello turn 1"]])
+        #expect(s1 == 200)
+        #expect(out1.contains("Turn 1 ok"))
+
+        let (s2, out2) = try await sendTurn([
+            ["role": "user", "content": "Hello turn 1"],
+            ["role": "assistant", "content": "Turn 1 ok"],
+            ["role": "user", "content": "Hello turn 2"]
+        ])
+        #expect(s2 == 200)
+        #expect(out2.contains("cache_read_input_tokens"))
+        #expect(out2.contains("4096"))
+
+        let captured = mockUpstream.capturedRequests
+        #expect(captured.count == 2)
+        #expect(!captured[0].sessionId.isEmpty)
+        #expect(captured[0].sessionId == captured[1].sessionId)
+        #expect(captured[0].promptCacheKey == captured[0].sessionId)
+        #expect(captured[1].promptCacheKey == captured[0].sessionId)
+        #expect(captured[0].turnState.isEmpty)
+        #expect(captured[1].turnState == "sticky-turn-token-v1")
+        #expect(logs.last?.cacheReadTokens == 4096)
+    }
+}
+
+private final class MockCodexCacheProbeServer: @unchecked Sendable {
+    struct Captured: Sendable {
+        let sessionId: String
+        let turnState: String
+        let promptCacheKey: String
+    }
+
+    private let lock = NSLock()
+    private var listenFD: Int32 = -1
+    private var running = false
+    private var _captured: [Captured] = []
+
+    var capturedRequests: [Captured] {
+        lock.withLock { _captured }
+    }
+
+    func start() throws -> UInt16 {
+        let fd = socket(AF_INET, SOCK_STREAM, 0)
+        guard fd >= 0 else { throw POSIXError(.EIO) }
+        var reuse: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_REUSEADDR, &reuse, socklen_t(MemoryLayout<Int32>.size))
+        var addr = sockaddr_in()
+        addr.sin_len = UInt8(MemoryLayout<sockaddr_in>.size)
+        addr.sin_family = sa_family_t(AF_INET)
+        addr.sin_port = 0
+        addr.sin_addr = in_addr(s_addr: inet_addr("127.0.0.1"))
+        let bindRes = withUnsafePointer(to: &addr) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                bind(fd, sa, socklen_t(MemoryLayout<sockaddr_in>.size))
+            }
+        }
+        guard bindRes == 0, listen(fd, 16) == 0 else {
+            Darwin.close(fd)
+            throw POSIXError(.EADDRINUSE)
+        }
+        var bound = sockaddr_in()
+        var len = socklen_t(MemoryLayout<sockaddr_in>.size)
+        _ = withUnsafeMutablePointer(to: &bound) { ptr in
+            ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                getsockname(fd, sa, &len)
+            }
+        }
+        let port = UInt16(bigEndian: bound.sin_port)
+        lock.withLock {
+            listenFD = fd
+            running = true
+        }
+        DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+            self?.acceptLoop(listenFD: fd)
+        }
+        return port
+    }
+
+    func stop() {
+        let fd: Int32 = lock.withLock {
+            let cur = listenFD
+            listenFD = -1
+            running = false
+            return cur
+        }
+        if fd >= 0 {
+            Darwin.shutdown(fd, SHUT_RDWR)
+            Darwin.close(fd)
+        }
+    }
+
+    private func acceptLoop(listenFD: Int32) {
+        while lock.withLock({ running }) {
+            var cAddr = sockaddr_in()
+            var cLen = socklen_t(MemoryLayout<sockaddr_in>.size)
+            let cfd = withUnsafeMutablePointer(to: &cAddr) { ptr in
+                ptr.withMemoryRebound(to: sockaddr.self, capacity: 1) { sa in
+                    Darwin.accept(listenFD, sa, &cLen)
+                }
+            }
+            if cfd < 0 { break }
+            var noSig: Int32 = 1
+            setsockopt(cfd, SOL_SOCKET, SO_NOSIGPIPE, &noSig, socklen_t(MemoryLayout<Int32>.size))
+            DispatchQueue.global(qos: .userInitiated).async { [weak self] in
+                defer { Darwin.close(cfd) }
+                self?.handleClient(cfd)
+            }
+        }
+    }
+
+    private func handleClient(_ fd: Int32) {
+        var raw = Data()
+        var buf = [UInt8](repeating: 0, count: 16384)
+        var tv = timeval(tv_sec: 1, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &tv, socklen_t(MemoryLayout<timeval>.size))
+        let delim = Data([0x0D, 0x0A, 0x0D, 0x0A])
+        while raw.range(of: delim) == nil {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            raw.append(buf, count: n)
+        }
+        guard let r = raw.range(of: delim),
+              let hdr = String(data: raw[..<r.lowerBound], encoding: .utf8) else { return }
+        var cl = 0
+        var sessionId = ""
+        var turnState = ""
+        for line in hdr.components(separatedBy: "\r\n") {
+            let lower = line.lowercased()
+            if lower.hasPrefix("content-length:") {
+                cl = Int(line.dropFirst(15).trimmingCharacters(in: .whitespaces)) ?? 0
+            } else if lower.hasPrefix("session_id:") {
+                sessionId = String(line.dropFirst(11)).trimmingCharacters(in: .whitespaces)
+            } else if lower.hasPrefix("x-codex-turn-state:") {
+                turnState = String(line.dropFirst(19)).trimmingCharacters(in: .whitespaces)
+            }
+        }
+        while raw.count - r.upperBound < cl {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            raw.append(buf, count: n)
+        }
+        let bodyData = Data(raw[r.upperBound..<min(raw.count, r.upperBound + cl)])
+        let bodyObj = (try? JSONSerialization.jsonObject(with: bodyData) as? [String: Any]) ?? [:]
+        let pck = (bodyObj["prompt_cache_key"] as? String) ?? ""
+
+        let turnIndex: Int = lock.withLock {
+            _captured.append(Captured(sessionId: sessionId, turnState: turnState, promptCacheKey: pck))
+            return _captured.count
+        }
+        let sse: String
+        if turnIndex == 1 {
+            sse = """
+            data: {"type":"response.output_text.delta","delta":"Turn 1 ok"}
+
+            data: {"type":"response.completed","response":{"id":"resp_t1","usage":{"input_tokens":4200,"input_tokens_details":{"cached_tokens":0},"output_tokens":10}}}
+
+            """
+        } else {
+            sse = """
+            data: {"type":"response.output_text.delta","delta":"Turn 2 cached"}
+
+            data: {"type":"response.completed","response":{"id":"resp_t2","usage":{"input_tokens":4500,"input_tokens_details":{"cached_tokens":4096},"output_tokens":12}}}
+
+            """
+        }
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-turn-state: sticky-turn-token-v1\r\nx-codex-plan-type: plus\r\nContent-Length: \(sse.utf8.count)\r\nConnection: close\r\n\r\n\(sse)"
+        _ = resp.withCString { Darwin.send(fd, $0, strlen($0), 0) }
     }
 }
 

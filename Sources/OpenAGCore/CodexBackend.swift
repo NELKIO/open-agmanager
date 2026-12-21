@@ -1804,34 +1804,158 @@ public enum CodexTranslators {
         }
     }
 
-    public static func anthropicToCodexResponses(_ body: [String: Any], resolvedModel: String) -> [String: Any] {
-        var systemParts: [String] = []
-        if let sysStr = body["system"] as? String {
-            let trimmed = sysStr.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !trimmed.isEmpty { systemParts.append(trimmed) }
-        } else if let sysBlocks = body["system"] as? [[String: Any]] {
-            let joined = sysBlocks.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
-            if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                systemParts.append(joined)
+    public static let defaultInstructions = "You are a helpful coding assistant."
+
+    /// Formats the first 16 bytes of a SHA-256 digest as a deterministic RFC-4122 UUID v5 string.
+    private static func deterministicUUID(from seed: String) -> String {
+        let digest = Array(SHA256.hash(data: Data(seed.utf8)))
+        var bytes = Array(digest.prefix(16))
+        bytes[6] = (bytes[6] & 0x0F) | 0x50 // version 5
+        bytes[8] = (bytes[8] & 0x3F) | 0x80 // RFC 4122 variant
+        let hex = bytes.map { String(format: "%02x", $0) }.joined()
+        let p1 = hex.prefix(8)
+        let p2 = hex.dropFirst(8).prefix(4)
+        let p3 = hex.dropFirst(12).prefix(4)
+        let p4 = hex.dropFirst(16).prefix(4)
+        let p5 = hex.dropFirst(20).prefix(12)
+        return "\(p1)-\(p2)-\(p3)-\(p4)-\(p5)"
+    }
+
+    private static func extractTextSummary(from content: Any?, limit: Int) -> String {
+        guard limit > 0 else { return "" }
+        if let s = content as? String {
+            return String(s.prefix(limit))
+        }
+        if let blocks = content as? [[String: Any]] {
+            var out = ""
+            for b in blocks {
+                let piece: String
+                if let t = b["text"] as? String, !t.isEmpty {
+                    piece = t
+                } else if (b["type"] as? String) == "tool_use",
+                          let name = b["name"] as? String {
+                    let cid = (b["id"] as? String) ?? ""
+                    piece = "tool_use:\(name):\(cid)"
+                } else if (b["type"] as? String) == "tool_result",
+                          let tid = b["tool_use_id"] as? String {
+                    piece = "tool_result:\(tid)"
+                } else {
+                    continue
+                }
+                if !out.isEmpty { out.append("\n") }
+                out.append(piece)
+                if out.count >= limit {
+                    return String(out.prefix(limit))
+                }
+            }
+            return out
+        }
+        return ""
+    }
+
+    /// Derives a stable per-conversation `prompt_cache_key` (and `session_id` header) for the Codex
+    /// Responses API so consecutive turns of the same conversation route to the same KV-cache replica.
+    public static func derivePromptCacheKey(
+        from body: [String: Any],
+        headers: [String: String] = [:],
+        resolvedModel: String
+    ) -> String {
+        if let explicit = (body["prompt_cache_key"] as? String)?
+            .trimmingCharacters(in: .whitespacesAndNewlines),
+           !explicit.isEmpty {
+            return explicit
+        }
+
+        let lowerHeaders: [String: String] = Dictionary(
+            headers.map { ($0.key.lowercased(), $0.value) },
+            uniquingKeysWith: { _, latest in latest }
+        )
+        for headerName in ["x-claude-code-session-id", "x-codex-session-id", "x-session-id", "session_id"] {
+            if let val = lowerHeaders[headerName]?.trimmingCharacters(in: .whitespacesAndNewlines),
+               !val.isEmpty {
+                return deterministicUUID(from: "codex-hdr|\(resolvedModel)|\(val)")
             }
         }
 
+        if let meta = body["metadata"] as? [String: Any],
+           let uid = (meta["user_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
+           uid.contains("_session_") {
+            return deterministicUUID(from: "codex-meta|\(resolvedModel)|\(uid)")
+        }
+
+        // Universal content-derived conversation anchor: (model + leading system prompt + first non-system message).
+        // Remains 100% invariant from Turn 1 through Turn N as new messages append, while separating parallel sessions.
+        var systemAnchor = extractTextSummary(from: body["system"], limit: 2048)
+        var firstTurnAnchor = ""
+        if let rawMessages = body["messages"] as? [[String: Any]] {
+            for msg in rawMessages {
+                let role = ((msg["role"] as? String) ?? "user").lowercased()
+                if role == "system" || role == "developer" {
+                    if systemAnchor.isEmpty {
+                        systemAnchor = extractTextSummary(from: msg["content"], limit: 2048)
+                    }
+                    continue
+                }
+                firstTurnAnchor = "\(role):" + extractTextSummary(from: msg["content"], limit: 2048)
+                break
+            }
+        }
+        return deterministicUUID(from: "codex-conv|\(resolvedModel)\0\(systemAnchor)\0\(firstTurnAnchor)")
+    }
+
+    public static func anthropicToCodexResponses(
+        _ body: [String: Any],
+        resolvedModel: String,
+        promptCacheKey: String? = nil
+    ) -> [String: Any] {
         var inputItems: [[String: Any]] = []
+
+        // Emit client system prompt as a leading `role: "developer"` message inside `input` rather than
+        // stuffing it into `instructions`. On `chatgpt.com/backend-api/codex/responses`, `instructions` is
+        // NOT prompt-cached (0% cached_tokens), whereas `role: "developer"` in `input` is accepted (HTTP 200)
+        // and cached at 99%+ alongside tool definitions and conversation history.
+        if let sysStr = body["system"] as? String {
+            let trimmed = sysStr.trimmingCharacters(in: .whitespacesAndNewlines)
+            if !trimmed.isEmpty {
+                inputItems.append([
+                    "type": "message",
+                    "role": "developer",
+                    "content": [["type": "input_text", "text": trimmed]]
+                ])
+            }
+        } else if let sysBlocks = body["system"] as? [[String: Any]] {
+            let joined = sysBlocks.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
+            if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                inputItems.append([
+                    "type": "message",
+                    "role": "developer",
+                    "content": [["type": "input_text", "text": joined]]
+                ])
+            }
+        }
+
         let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
         for msg in rawMessages {
             let rawRole = ((msg["role"] as? String) ?? "user").lowercased()
-            // ChatGPT Codex Responses API strictly rejects `role: "system"` / `"developer"` in `input`
-            // (returns HTTP 400 `{"detail":"System messages are not allowed"}`). Lift any in-band
-            // system/developer messages (e.g. Claude Code SessionStart hook context) into `instructions`.
+            // ChatGPT Codex Responses API strictly rejects `role: "system"` in `input`
+            // (HTTP 400 `{"detail":"System messages are not allowed"}`), but accepts `role: "developer"`
+            // in-place (preserving prefix cache even when hooks inject mid-conversation reminders).
             if rawRole == "system" || rawRole == "developer" {
+                let devText: String
                 if let text = msg["content"] as? String {
-                    let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
-                    if !trimmed.isEmpty { systemParts.append(trimmed) }
+                    devText = text.trimmingCharacters(in: .whitespacesAndNewlines)
                 } else if let blocks = msg["content"] as? [[String: Any]] {
-                    let joined = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
-                    if !joined.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
-                        systemParts.append(joined)
-                    }
+                    devText = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n\n")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    devText = ""
+                }
+                if !devText.isEmpty {
+                    inputItems.append([
+                        "type": "message",
+                        "role": "developer",
+                        "content": [["type": "input_text", "text": devText]]
+                    ])
                 }
                 continue
             }
@@ -1873,10 +1997,10 @@ public enum CodexTranslators {
                     }
                 case "tool_use":
                     flushMessage()
-                    let id = (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))"
+                    let id = (b["id"] as? String) ?? "call_idx_\(inputItems.count)"
                     let name = (b["name"] as? String) ?? "tool"
                     let inputObj = (b["input"] as? [String: Any]) ?? [:]
-                    let argsData = (try? JSONSerialization.data(withJSONObject: inputObj)) ?? Data("{}".utf8)
+                    let argsData = (try? JSONSerialization.data(withJSONObject: inputObj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
                     let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                     inputItems.append([
                         "type": "function_call",
@@ -1922,14 +2046,12 @@ public enum CodexTranslators {
             inputItems.append(["type": "message", "role": "user", "content": [["type": "input_text", "text": " "]]])
         }
 
-        let instructions = systemParts.isEmpty
-            ? "You are a helpful coding assistant."
-            : systemParts.joined(separator: "\n\n")
-
+        let cacheKey = promptCacheKey ?? derivePromptCacheKey(from: body, resolvedModel: resolvedModel)
         var payload: [String: Any] = [
             "model": resolvedModel,
-            "instructions": instructions,
+            "instructions": defaultInstructions,
             "input": inputItems,
+            "prompt_cache_key": cacheKey,
             "store": false,
             "stream": true
         ]
@@ -1963,19 +2085,32 @@ public enum CodexTranslators {
         return payload
     }
 
-    public static func openAIToCodexResponses(_ body: [String: Any], resolvedModel: String) -> [String: Any] {
-        var systemParts: [String] = []
+    public static func openAIToCodexResponses(
+        _ body: [String: Any],
+        resolvedModel: String,
+        promptCacheKey: String? = nil
+    ) -> [String: Any] {
         var inputItems: [[String: Any]] = []
 
         let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
         for msg in rawMessages {
             let role = ((msg["role"] as? String) ?? "user").lowercased()
             if role == "system" || role == "developer" {
-                if let s = msg["content"] as? String, !s.isEmpty {
-                    systemParts.append(s)
+                let devText: String
+                if let s = msg["content"] as? String {
+                    devText = s.trimmingCharacters(in: .whitespacesAndNewlines)
                 } else if let arr = msg["content"] as? [[String: Any]] {
-                    let j = arr.compactMap { $0["text"] as? String }.joined(separator: "\n")
-                    if !j.isEmpty { systemParts.append(j) }
+                    devText = arr.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                        .trimmingCharacters(in: .whitespacesAndNewlines)
+                } else {
+                    devText = ""
+                }
+                if !devText.isEmpty {
+                    inputItems.append([
+                        "type": "message",
+                        "role": "developer",
+                        "content": [["type": "input_text", "text": devText]]
+                    ])
                 }
                 continue
             }
@@ -2020,11 +2155,21 @@ public enum CodexTranslators {
             if let tcs = msg["tool_calls"] as? [[String: Any]] {
                 for tc in tcs {
                     let fn = (tc["function"] as? [String: Any]) ?? [:]
+                    let argsStr: String
+                    if let rawStr = fn["arguments"] as? String {
+                        argsStr = rawStr
+                    } else if let argsDict = fn["arguments"] as? [String: Any],
+                              let d = try? JSONSerialization.data(withJSONObject: argsDict, options: [.sortedKeys, .withoutEscapingSlashes]),
+                              let s = String(data: d, encoding: .utf8) {
+                        argsStr = s
+                    } else {
+                        argsStr = "{}"
+                    }
                     inputItems.append([
                         "type": "function_call",
-                        "call_id": (tc["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))",
+                        "call_id": (tc["id"] as? String) ?? "call_idx_\(inputItems.count)",
                         "name": (fn["name"] as? String) ?? "tool",
-                        "arguments": (fn["arguments"] as? String) ?? "{}"
+                        "arguments": argsStr
                     ])
                 }
             }
@@ -2033,11 +2178,12 @@ public enum CodexTranslators {
             inputItems.append(["type": "message", "role": "user", "content": [["type": "input_text", "text": " "]]])
         }
 
-        let instructions = systemParts.isEmpty ? "You are a helpful coding assistant." : systemParts.joined(separator: "\n\n")
+        let cacheKey = promptCacheKey ?? derivePromptCacheKey(from: body, resolvedModel: resolvedModel)
         var payload: [String: Any] = [
             "model": resolvedModel,
-            "instructions": instructions,
+            "instructions": defaultInstructions,
             "input": inputItems,
+            "prompt_cache_key": cacheKey,
             "store": false,
             "stream": true
         ]
@@ -2082,6 +2228,7 @@ public enum CodexTranslators {
         private var hasToolUse = false
         private var inputTokens = 0
         private var outputTokens = 0
+        private var cachedInputTokens = 0
 
         public init(requestedModel: String, messageId: String = "msg_\(UUID().uuidString.prefix(16))") {
             self.requestedModel = requestedModel
@@ -2183,6 +2330,10 @@ public enum CodexTranslators {
                     if let usage = resp["usage"] as? [String: Any] {
                         inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
                         outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
+                        if let inDetails = usage["input_tokens_details"] as? [String: Any],
+                           let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
+                            cachedInputTokens = max(cachedInputTokens, ct)
+                        }
                     }
                 }
             case "response.failed", "error":
@@ -2200,6 +2351,10 @@ public enum CodexTranslators {
                    let usage = resp["usage"] as? [String: Any] {
                     inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
                     outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
+                    if let inDetails = usage["input_tokens_details"] as? [String: Any],
+                       let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
+                        cachedInputTokens = max(cachedInputTokens, ct)
+                    }
                 }
             default:
                 break
@@ -2214,7 +2369,12 @@ public enum CodexTranslators {
             closeCurrent(&events)
             let finalStopReason = stopReasonOverride ?? (hasToolUse ? "tool_use" : "end_turn")
             var usageDict: [String: Any] = ["output_tokens": outputTokens]
-            if inputTokens > 0 { usageDict["input_tokens"] = inputTokens }
+            if inputTokens > 0 {
+                usageDict["input_tokens"] = max(0, inputTokens - cachedInputTokens)
+            }
+            if cachedInputTokens > 0 {
+                usageDict["cache_read_input_tokens"] = cachedInputTokens
+            }
             events.append(sse("message_delta", [
                 "type": "message_delta",
                 "delta": ["stop_reason": finalStopReason, "stop_sequence": NSNull()],
@@ -2270,6 +2430,9 @@ public enum CodexTranslators {
         private var toolIndicesWithArgDelta: Set<Int> = []
         private var finishReasonOverride: String? = nil
         private var failedErrorMessage: String? = nil
+        private var inputTokens = 0
+        private var outputTokens = 0
+        private var cachedInputTokens = 0
 
         public init(requestedModel: String, completionId: String = "chatcmpl-\(UUID().uuidString.prefix(16))") {
             self.requestedModel = requestedModel
@@ -2340,10 +2503,30 @@ public enum CodexTranslators {
                 toolIndicesWithArgDelta.insert(resolvedIdx)
                 return [chunk(delta: ["tool_calls": [["index": resolvedIdx, "function": ["arguments": inlineArgs]]]], finishReason: nil)]
             case "response.incomplete":
+                if let resp = root["response"] as? [String: Any] {
+                    if let details = resp["incomplete_details"] as? [String: Any],
+                       (details["reason"] as? String) == "max_output_tokens" {
+                        finishReasonOverride = "length"
+                    }
+                    if let usage = resp["usage"] as? [String: Any] {
+                        inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
+                        outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
+                        if let inDetails = usage["input_tokens_details"] as? [String: Any],
+                           let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
+                            cachedInputTokens = max(cachedInputTokens, ct)
+                        }
+                    }
+                }
+                return []
+            case "response.completed":
                 if let resp = root["response"] as? [String: Any],
-                   let details = resp["incomplete_details"] as? [String: Any],
-                   (details["reason"] as? String) == "max_output_tokens" {
-                    finishReasonOverride = "length"
+                   let usage = resp["usage"] as? [String: Any] {
+                    inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
+                    outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
+                    if let inDetails = usage["input_tokens_details"] as? [String: Any],
+                       let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
+                        cachedInputTokens = max(cachedInputTokens, ct)
+                    }
                 }
                 return []
             case "response.failed", "error":
@@ -2362,7 +2545,29 @@ public enum CodexTranslators {
         public func finish() -> [String] {
             if failedErrorMessage != nil { return [] }
             let reason = finishReasonOverride ?? (hasToolUse ? "tool_calls" : "stop")
-            return [chunk(delta: [:], finishReason: reason), "data: [DONE]\n\n"]
+            var out = [chunk(delta: [:], finishReason: reason)]
+            if inputTokens > 0 || outputTokens > 0 {
+                var usageObj: [String: Any] = [
+                    "prompt_tokens": inputTokens,
+                    "completion_tokens": outputTokens,
+                    "total_tokens": inputTokens + outputTokens
+                ]
+                if cachedInputTokens > 0 {
+                    usageObj["prompt_tokens_details"] = ["cached_tokens": cachedInputTokens]
+                }
+                let usagePayload: [String: Any] = [
+                    "id": completionId,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": requestedModel,
+                    "choices": [],
+                    "usage": usageObj
+                ]
+                let d = (try? JSONSerialization.data(withJSONObject: usagePayload)) ?? Data("{}".utf8)
+                out.append("data: \(String(data: d, encoding: .utf8) ?? "{}")\n\n")
+            }
+            out.append("data: [DONE]\n\n")
+            return out
         }
 
         private func chunk(delta: [String: Any], finishReason: String?) -> String {
@@ -2388,6 +2593,7 @@ public enum CodexTranslators {
         private var toolCalls: [(id: String, name: String, arguments: String)] = []
         private var inputTokens = 0
         private var outputTokens = 0
+        private var cachedInputTokens = 0
 
         public init() {}
 
@@ -2411,11 +2617,15 @@ public enum CodexTranslators {
                     let args = (item["arguments"] as? String) ?? "{}"
                     toolCalls.append((cid, name, args))
                 }
-            case "response.completed":
+            case "response.completed", "response.incomplete":
                 if let resp = root["response"] as? [String: Any],
                    let usage = resp["usage"] as? [String: Any] {
                     inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
                     outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
+                    if let inDetails = usage["input_tokens_details"] as? [String: Any],
+                       let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
+                        cachedInputTokens = max(cachedInputTokens, ct)
+                    }
                 }
             default:
                 break
@@ -2433,6 +2643,13 @@ public enum CodexTranslators {
                 blocks.append(["type": "tool_use", "id": tc.id, "name": tc.name, "input": inputObj])
             }
             if blocks.isEmpty { blocks.append(["type": "text", "text": ""]) }
+            var usageDict: [String: Any] = [
+                "input_tokens": max(0, inputTokens - cachedInputTokens),
+                "output_tokens": outputTokens
+            ]
+            if cachedInputTokens > 0 {
+                usageDict["cache_read_input_tokens"] = cachedInputTokens
+            }
             let obj: [String: Any] = [
                 "id": responseId ?? "msg_\(UUID().uuidString.prefix(16))",
                 "type": "message",
@@ -2441,7 +2658,7 @@ public enum CodexTranslators {
                 "content": blocks,
                 "stop_reason": toolCalls.isEmpty ? "end_turn" : "tool_use",
                 "stop_sequence": NSNull(),
-                "usage": ["input_tokens": inputTokens, "output_tokens": outputTokens]
+                "usage": usageDict
             ]
             return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
         }
@@ -2461,6 +2678,14 @@ public enum CodexTranslators {
                     ]
                 }
             }
+            var usageObj: [String: Any] = [
+                "prompt_tokens": inputTokens,
+                "completion_tokens": outputTokens,
+                "total_tokens": inputTokens + outputTokens
+            ]
+            if cachedInputTokens > 0 {
+                usageObj["prompt_tokens_details"] = ["cached_tokens": cachedInputTokens]
+            }
             let obj: [String: Any] = [
                 "id": responseId ?? "chatcmpl-\(UUID().uuidString.prefix(16))",
                 "object": "chat.completion",
@@ -2471,11 +2696,7 @@ public enum CodexTranslators {
                     "message": msg,
                     "finish_reason": toolCalls.isEmpty ? "stop" : "tool_calls"
                 ]],
-                "usage": [
-                    "prompt_tokens": inputTokens,
-                    "completion_tokens": outputTokens,
-                    "total_tokens": inputTokens + outputTokens
-                ]
+                "usage": usageObj
             ]
             return (try? JSONSerialization.data(withJSONObject: obj)) ?? Data("{}".utf8)
         }

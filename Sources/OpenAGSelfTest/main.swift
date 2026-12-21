@@ -613,8 +613,10 @@ struct SelfTestRunner {
                 ]
                 let codexPayload = CodexTranslators.anthropicToCodexResponses(aReq, resolvedModel: "gpt-6.2-sol")
                 try check((codexPayload["store"] as? Bool) == false && (codexPayload["stream"] as? Bool) == true, "Codex store/stream flags wrong")
-                try check((codexPayload["instructions"] as? String) == "Be brief", "instructions missing")
+                try check((codexPayload["instructions"] as? String) == CodexTranslators.defaultInstructions, "instructions missing")
                 let inputs = (codexPayload["input"] as? [[String: Any]]) ?? []
+                let firstDevText = ((inputs.first?["content"] as? [[String: Any]])?.first?["text"] as? String) ?? ""
+                try check((inputs.first?["role"] as? String) == "developer" && firstDevText == "Be brief", "developer system prompt missing")
                 try check(inputs.contains(where: { ($0["type"] as? String) == "function_call" }), "function_call missing")
                 try check(inputs.contains(where: { ($0["type"] as? String) == "function_call_output" }), "function_call_output missing")
 

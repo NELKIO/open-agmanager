@@ -313,6 +313,8 @@ public final class LocalProxyServer: @unchecked Sendable {
     private var boundPort: UInt16 = 0
     private var activeConnections: [UUID: AsyncClientConnection] = [:]
     private var inFlightAccountRefreshes: [String: Task<OAuthTokenData, Error>] = [:]
+    /// Per-(accountId, promptCacheKey) sticky routing token returned by Codex via `x-codex-turn-state`.
+    private var codexTurnStates: [String: (token: String, updatedAt: Date)] = [:]
     private let codexStore: CodexAuthStore
     private let codexResponsesURL: URL
 
@@ -1082,6 +1084,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             await handleCodexRequest(
                 client: client,
                 bodyObj: bodyObj,
+                originalHeaders: req.headers,
                 requestedModel: requestedModel.isEmpty ? resolvedModel : requestedModel,
                 resolvedModel: resolvedModel,
                 requestedEffort: requestedEffort,
@@ -1229,7 +1232,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     ? ProxyTranslators.anthropicToAntigravity(body: bodyObj, resolvedModel: resolvedModel, projectId: account.quota?.projectId)
                     : ProxyTranslators.openAIToAntigravity(body: bodyObj, resolvedModel: resolvedModel, projectId: account.quota?.projectId)
 
-                guard let payloadData = try? JSONSerialization.data(withJSONObject: envelope) else {
+                guard let payloadData = try? JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys, .withoutEscapingSlashes]) else {
                     await writeErrorJSON(to: client, status: 500, message: "Failed to encode upstream payload", isAnthropic: isAnthropic)
                     return
                 }
@@ -1405,9 +1408,41 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - Native Codex (ChatGPT Multi-Account Pool with Auto-Failover)
 
+    private func codexTurnState(accountId: String, cacheKey: String) -> String? {
+        let compositeKey = "\(accountId)::\(cacheKey)"
+        let cutoff = Date().addingTimeInterval(-1800) // 30-minute TTL matching Codex server cache
+        return lock.withLock {
+            guard let entry = codexTurnStates[compositeKey] else { return nil }
+            if entry.updatedAt < cutoff {
+                codexTurnStates.removeValue(forKey: compositeKey)
+                return nil
+            }
+            return entry.token
+        }
+    }
+
+    private func storeCodexTurnState(_ token: String, accountId: String, cacheKey: String) {
+        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        let compositeKey = "\(accountId)::\(cacheKey)"
+        let now = Date()
+        let cutoff = now.addingTimeInterval(-1800)
+        lock.withLock {
+            codexTurnStates[compositeKey] = (trimmed, now)
+            if codexTurnStates.count > 256 {
+                codexTurnStates = codexTurnStates.filter { $0.value.updatedAt >= cutoff }
+                if codexTurnStates.count > 256 {
+                    let sorted = codexTurnStates.sorted { $0.value.updatedAt > $1.value.updatedAt }
+                    codexTurnStates = Dictionary(uniqueKeysWithValues: sorted.prefix(192).map { ($0.key, $0.value) })
+                }
+            }
+        }
+    }
+
     private func handleCodexRequest(
         client: AsyncClientConnection,
         bodyObj: [String: Any],
+        originalHeaders: [String: String] = [:],
         requestedModel: String,
         resolvedModel: String,
         requestedEffort: String? = nil,
@@ -1431,11 +1466,16 @@ public final class LocalProxyServer: @unchecked Sendable {
             return
         }
 
+        let promptCacheKey = CodexTranslators.derivePromptCacheKey(
+            from: bodyObj,
+            headers: originalHeaders,
+            resolvedModel: resolvedModel
+        )
         let payloadObj = isAnthropic
-            ? CodexTranslators.anthropicToCodexResponses(bodyObj, resolvedModel: resolvedModel)
-            : CodexTranslators.openAIToCodexResponses(bodyObj, resolvedModel: resolvedModel)
+            ? CodexTranslators.anthropicToCodexResponses(bodyObj, resolvedModel: resolvedModel, promptCacheKey: promptCacheKey)
+            : CodexTranslators.openAIToCodexResponses(bodyObj, resolvedModel: resolvedModel, promptCacheKey: promptCacheKey)
 
-        guard let payloadData = try? JSONSerialization.data(withJSONObject: payloadObj) else {
+        guard let payloadData = try? JSONSerialization.data(withJSONObject: payloadObj, options: [.sortedKeys, .withoutEscapingSlashes]) else {
             await writeErrorJSON(to: client, status: 500, message: "Failed to encode Codex payload", isAnthropic: isAnthropic)
             return
         }
@@ -1472,6 +1512,10 @@ public final class LocalProxyServer: @unchecked Sendable {
                 req.setValue("text/event-stream", forHTTPHeaderField: "Accept")
                 req.setValue("codex_cli_rs/0.177.3 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
                 req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
+                req.setValue(promptCacheKey, forHTTPHeaderField: "session_id")
+                if let turnState = codexTurnState(accountId: candidate.id, cacheKey: promptCacheKey) {
+                    req.setValue(turnState, forHTTPHeaderField: "x-codex-turn-state")
+                }
                 if let acct = auth.accountId, !acct.isEmpty {
                     req.setValue(acct, forHTTPHeaderField: "chatgpt-account-id")
                 }
@@ -1596,6 +1640,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                         return
                     }
 
+                    if let turnState = respHeaders["x-codex-turn-state"], !turnState.isEmpty {
+                        storeCodexTurnState(turnState, accountId: candidate.id, cacheKey: promptCacheKey)
+                    }
                     codexStore.recordSuccess(accountId: candidate.id, quotaUpdate: headerQuota)
                     onCodexAccountsChanged?()
 
@@ -1752,7 +1799,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             )
         }
 
-        guard let payloadData = try? JSONSerialization.data(withJSONObject: forwardBody) else {
+        guard let payloadData = try? JSONSerialization.data(withJSONObject: forwardBody, options: [.sortedKeys, .withoutEscapingSlashes]) else {
             await writeErrorJSON(to: client, status: 500, message: "Failed to encode body", isAnthropic: isAnthropic)
             return
         }

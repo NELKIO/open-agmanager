@@ -628,7 +628,7 @@ public enum ProxyTranslators {
             } else if let t = part.text {
                 textChunks.append(t)
             } else if let fnName = part.functionName {
-                let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:])) ?? Data("{}".utf8)
+                let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:], options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
                 let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                 toolCalls.append([
                     "id": part.functionId ?? "call_\(UUID().uuidString.prefix(12))",
@@ -842,7 +842,7 @@ public enum ProxyTranslators {
                             "input": [String: Any]()
                         ]
                     ]))
-                    let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:])) ?? Data("{}".utf8)
+                    let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:], options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
                     let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                     events.append(formatSSE(event: "content_block_delta", json: [
                         "type": "content_block_delta",
@@ -945,7 +945,7 @@ public enum ProxyTranslators {
                     delta["content"] = t
                 } else if let fnName = part.functionName {
                     hasToolUse = true
-                    let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:])) ?? Data("{}".utf8)
+                    let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:], options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
                     let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                     delta["tool_calls"] = [[
                         "index": toolIndex,
@@ -1047,7 +1047,7 @@ public enum ProxyTranslators {
                         let id = (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))"
                         let name = (b["name"] as? String) ?? "tool"
                         let input = (b["input"] as? [String: Any]) ?? [:]
-                        let argsData = (try? JSONSerialization.data(withJSONObject: input)) ?? Data("{}".utf8)
+                        let argsData = (try? JSONSerialization.data(withJSONObject: input, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
                         let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                         toolCalls.append([
                             "id": id,
@@ -1324,7 +1324,7 @@ public enum ProxyTranslators {
                 thoughtParts.append(t)
             } else if bType == "tool_use" {
                 let inputObj = (b["input"] as? [String: Any]) ?? [:]
-                let argsData = (try? JSONSerialization.data(withJSONObject: inputObj)) ?? Data("{}".utf8)
+                let argsData = (try? JSONSerialization.data(withJSONObject: inputObj, options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
                 let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                 toolCalls.append([
                     "id": (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))",
