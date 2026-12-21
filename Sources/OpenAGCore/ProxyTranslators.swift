@@ -311,18 +311,31 @@ public enum ProxyTranslators {
             }
         }
 
-        // 3. Convert messages to Gemini contents (lift any in-band system/developer messages into systemInstruction)
+        // 3. Convert messages to Gemini contents:
+        //    - Leading system/developer messages (before any conversation turn) go into `systemInstruction`.
+        //    - Mid-conversation system/developer messages stay in-place as `role: "user"` so they NEVER
+        //      mutate `systemInstruction` at position 0 and invalidate Gemini's implicit prefix cache.
+        let isGeminiModel = resolvedModel.lowercased().contains("gemini")
         var contents: [[String: Any]] = []
         for msg in rawMessages {
             let roleRaw = ((msg["role"] as? String) ?? "user").lowercased()
             if roleRaw == "system" || roleRaw == "developer" {
-                if let text = msg["content"] as? String, !text.isEmpty {
-                    systemParts.append(["text": text])
+                var extracted: [String] = []
+                if let text = msg["content"] as? String, !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    extracted.append(text)
                 } else if let blocks = msg["content"] as? [[String: Any]] {
                     for b in blocks {
-                        if let t = b["text"] as? String, !t.isEmpty {
-                            systemParts.append(["text": t])
+                        if let t = b["text"] as? String, !t.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                            extracted.append(t)
                         }
+                    }
+                }
+                if !extracted.isEmpty {
+                    if contents.isEmpty {
+                        for t in extracted { systemParts.append(["text": t]) }
+                    } else {
+                        let inlineParts: [[String: Any]] = extracted.map { ["text": $0] }
+                        appendContent(&contents, role: "user", parts: inlineParts)
                     }
                 }
                 continue
@@ -349,9 +362,13 @@ public enum ProxyTranslators {
                         }
                     case "tool_use":
                         let name = (b["name"] as? String) ?? "tool"
-                        let id = (b["id"] as? String) ?? "call_\(UUID().uuidString.prefix(8))"
+                        let id = (b["id"] as? String) ?? "call_idx_\(contents.count)_\(parts.count)"
                         let input = (b["input"] as? [String: Any]) ?? [:]
-                        parts.append(["functionCall": ["id": id, "name": name, "args": input]])
+                        var fcPart: [String: Any] = ["functionCall": ["id": id, "name": name, "args": input]]
+                        if isGeminiModel {
+                            fcPart["thoughtSignature"] = lookupThoughtSignature(for: id) ?? geminiSkipThoughtSignatureSentinel
+                        }
+                        parts.append(fcPart)
                     case "tool_result":
                         let toolUseId = (b["tool_use_id"] as? String) ?? ""
                         let name = toolIdToName[toolUseId] ?? "tool"
@@ -370,15 +387,7 @@ public enum ProxyTranslators {
             }
 
             if !parts.isEmpty {
-                // Merge adjacent turns with the same role for Gemini strict alternation
-                if var last = contents.last, (last["role"] as? String) == role,
-                   var lastParts = last["parts"] as? [[String: Any]] {
-                    lastParts.append(contentsOf: parts)
-                    last["parts"] = lastParts
-                    contents[contents.count - 1] = last
-                } else {
-                    contents.append(["role": role, "parts": parts])
-                }
+                appendContent(&contents, role: role, parts: parts)
             }
         }
         if !systemParts.isEmpty {
@@ -453,13 +462,18 @@ public enum ProxyTranslators {
             }
         }
 
+        let isGeminiModel = resolvedModel.lowercased().contains("gemini")
         var contents: [[String: Any]] = []
         for msg in rawMessages {
             let roleRaw = ((msg["role"] as? String) ?? "user").lowercased()
             if roleRaw == "system" || roleRaw == "developer" {
                 let text = extractOpenAIContentText(msg["content"])
-                if !text.isEmpty {
-                    systemParts.append(["text": text])
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if contents.isEmpty {
+                        systemParts.append(["text": text])
+                    } else {
+                        appendContent(&contents, role: "user", parts: [["text": text]])
+                    }
                 }
                 continue
             }
@@ -500,12 +514,16 @@ public enum ProxyTranslators {
 
             if let tcs = msg["tool_calls"] as? [[String: Any]] {
                 for tc in tcs {
-                    let id = (tc["id"] as? String) ?? "call_\(UUID().uuidString.prefix(8))"
+                    let id = (tc["id"] as? String) ?? "call_idx_\(contents.count)_\(parts.count)"
                     let fn = (tc["function"] as? [String: Any]) ?? [:]
                     let name = (fn["name"] as? String) ?? "tool"
                     let argsStr = (fn["arguments"] as? String) ?? "{}"
                     let argsObj = (try? JSONSerialization.jsonObject(with: Data(argsStr.utf8)) as? [String: Any]) ?? [:]
-                    parts.append(["functionCall": ["id": id, "name": name, "args": argsObj]])
+                    var fcPart: [String: Any] = ["functionCall": ["id": id, "name": name, "args": argsObj]]
+                    if isGeminiModel {
+                        fcPart["thoughtSignature"] = lookupThoughtSignature(for: id) ?? geminiSkipThoughtSignatureSentinel
+                    }
+                    parts.append(fcPart)
                 }
             }
 
@@ -579,9 +597,13 @@ public enum ProxyTranslators {
                 contentBlocks.append(["type": "text", "text": text])
             } else if let fnName = part.functionName {
                 hasToolUse = true
+                let toolId = part.functionId ?? "toolu_\(UUID().uuidString.prefix(12))"
+                if let sig = part.thoughtSignature {
+                    storeThoughtSignature(sig, for: toolId)
+                }
                 contentBlocks.append([
                     "type": "tool_use",
-                    "id": part.functionId ?? "toolu_\(UUID().uuidString.prefix(12))",
+                    "id": toolId,
                     "name": fnName,
                     "input": part.functionArgs ?? [:]
                 ])
@@ -630,8 +652,12 @@ public enum ProxyTranslators {
             } else if let fnName = part.functionName {
                 let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:], options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
                 let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                let toolId = part.functionId ?? "call_\(UUID().uuidString.prefix(12))"
+                if let sig = part.thoughtSignature {
+                    storeThoughtSignature(sig, for: toolId)
+                }
                 toolCalls.append([
-                    "id": part.functionId ?? "call_\(UUID().uuidString.prefix(12))",
+                    "id": toolId,
                     "type": "function",
                     "function": [
                         "name": fnName,
@@ -832,6 +858,9 @@ public enum ProxyTranslators {
                     closeCurrentBlock(&events)
                     hasToolUse = true
                     let toolId = part.functionId ?? "toolu_\(UUID().uuidString.prefix(12))"
+                    if let sig = part.thoughtSignature {
+                        ProxyTranslators.storeThoughtSignature(sig, for: toolId)
+                    }
                     events.append(formatSSE(event: "content_block_start", json: [
                         "type": "content_block_start",
                         "index": blockIndex,
@@ -947,9 +976,13 @@ public enum ProxyTranslators {
                     hasToolUse = true
                     let argsData = (try? JSONSerialization.data(withJSONObject: part.functionArgs ?? [:], options: [.sortedKeys, .withoutEscapingSlashes])) ?? Data("{}".utf8)
                     let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
+                    let toolId = part.functionId ?? "call_\(UUID().uuidString.prefix(12))"
+                    if let sig = part.thoughtSignature {
+                        ProxyTranslators.storeThoughtSignature(sig, for: toolId)
+                    }
                     delta["tool_calls"] = [[
                         "index": toolIndex,
-                        "id": part.functionId ?? "call_\(UUID().uuidString.prefix(12))",
+                        "id": toolId,
                         "type": "function",
                         "function": ["name": fnName, "arguments": argsStr]
                     ]]
@@ -1697,6 +1730,56 @@ public enum ProxyTranslators {
         let functionId: String?
         let functionName: String?
         let functionArgs: [String: Any]?
+        let thoughtSignature: String?
+    }
+
+    public static let geminiSkipThoughtSignatureSentinel = "skip_thought_signature_validator"
+
+    private final class ThoughtSignatureStore: @unchecked Sendable {
+        private let lock = NSLock()
+        private var cache: [String: (sig: String, updatedAt: Date)] = [:]
+
+        func store(_ signature: String, for callId: String) {
+            let trimmedSig = signature.trimmingCharacters(in: .whitespacesAndNewlines)
+            let trimmedId = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedSig.isEmpty, !trimmedId.isEmpty else { return }
+            let now = Date()
+            let cutoff = now.addingTimeInterval(-3600)
+            lock.withLock {
+                cache[trimmedId] = (trimmedSig, now)
+                if cache.count > 512 {
+                    cache = cache.filter { $0.value.updatedAt >= cutoff }
+                    if cache.count > 512 {
+                        let sorted = cache.sorted { $0.value.updatedAt > $1.value.updatedAt }
+                        cache = Dictionary(uniqueKeysWithValues: sorted.prefix(384).map { ($0.key, $0.value) })
+                    }
+                }
+            }
+        }
+
+        func lookup(for callId: String) -> String? {
+            let trimmedId = callId.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !trimmedId.isEmpty else { return nil }
+            let cutoff = Date().addingTimeInterval(-3600)
+            return lock.withLock {
+                guard let entry = cache[trimmedId] else { return nil }
+                if entry.updatedAt < cutoff {
+                    cache.removeValue(forKey: trimmedId)
+                    return nil
+                }
+                return entry.sig
+            }
+        }
+    }
+
+    private static let thoughtSignatures = ThoughtSignatureStore()
+
+    public static func storeThoughtSignature(_ signature: String, for callId: String) {
+        thoughtSignatures.store(signature, for: callId)
+    }
+
+    public static func lookupThoughtSignature(for callId: String) -> String? {
+        thoughtSignatures.lookup(for: callId)
     }
 
     private struct ParsedAntigravityResponse {
@@ -1742,8 +1825,9 @@ public enum ProxyTranslators {
                let rawParts = content["parts"] as? [[String: Any]] {
                 for p in rawParts {
                     let isThought = (p["thought"] as? Bool) == true
+                    let thoughtSig = (p["thoughtSignature"] as? String) ?? (p["thought_signature"] as? String)
                     if let text = p["text"] as? String {
-                        parts.append(ParsedPart(isThought: isThought, text: text, functionId: nil, functionName: nil, functionArgs: nil))
+                        parts.append(ParsedPart(isThought: isThought, text: text, functionId: nil, functionName: nil, functionArgs: nil, thoughtSignature: thoughtSig))
                     } else if let fc = p["functionCall"] as? [String: Any],
                               let name = fc["name"] as? String {
                         parts.append(ParsedPart(
@@ -1751,7 +1835,8 @@ public enum ProxyTranslators {
                             text: nil,
                             functionId: fc["id"] as? String,
                             functionName: name,
-                            functionArgs: fc["args"] as? [String: Any]
+                            functionArgs: fc["args"] as? [String: Any],
+                            thoughtSignature: thoughtSig
                         ))
                     }
                 }

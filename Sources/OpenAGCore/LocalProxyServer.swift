@@ -315,6 +315,8 @@ public final class LocalProxyServer: @unchecked Sendable {
     private var inFlightAccountRefreshes: [String: Task<OAuthTokenData, Error>] = [:]
     /// Per-(accountId, promptCacheKey) sticky routing token returned by Codex via `x-codex-turn-state`.
     private var codexTurnStates: [String: (token: String, updatedAt: Date)] = [:]
+    /// Per-model-group sticky Antigravity account ID to keep Gemini/Claude implicit prefix cache hot across turns.
+    private var stickyAntigravityAccountByGroup: [String: String] = [:]
     private let codexStore: CodexAuthStore
     private let codexResponsesURL: URL
 
@@ -1173,7 +1175,21 @@ public final class LocalProxyServer: @unchecked Sendable {
         path: String,
         startTime: CFAbsoluteTime
     ) async {
-        let ranked = AccountRotation.rankedHealthyAccounts(accounts, modelHint: resolvedModel)
+        var ranked = AccountRotation.rankedHealthyAccounts(accounts, modelHint: resolvedModel)
+        let agGroupKey = resolvedModel.lowercased().contains("claude") || resolvedModel.lowercased().contains("gpt") ? "3p" : "gemini"
+        if let stickyId = lock.withLock({ stickyAntigravityAccountByGroup[agGroupKey] }),
+           let idx = ranked.firstIndex(where: { $0.id == stickyId }),
+           idx > 0 {
+            let stickyAcc = ranked[idx]
+            let topAcc = ranked[0]
+            let sameTierBand = (stickyAcc.isPaidNonTrial == topAcc.isPaidNonTrial)
+                && (stickyAcc.isTrialSubscription == topAcc.isTrialSubscription)
+            let hasQuota = stickyAcc.quota == nil || stickyAcc.effectiveQuotaPercentage(forModelHint: resolvedModel) >= 5
+            if sameTierBand && hasQuota {
+                ranked.remove(at: idx)
+                ranked.insert(stickyAcc, at: 0)
+            }
+        }
         guard !ranked.isEmpty else {
             let hasAnyHealthy = accounts.contains(where: \.isHealthyForUse)
             let allPaused = !accounts.isEmpty && accounts.allSatisfy(\.isDisabled)
@@ -1293,6 +1309,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 return
                             }
 
+                            lock.withLock { stickyAntigravityAccountByGroup[agGroupKey] = account.id }
                             guard await writeSSEHeaders(to: client) else { return }
                             sseHeadersSent = true
                             let anthropicConv = isAnthropic ? ProxyTranslators.AnthropicSSEConverter(requestedModel: requestedModel) : nil
@@ -1369,6 +1386,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 return
                             }
 
+                            lock.withLock { stickyAntigravityAccountByGroup[agGroupKey] = account.id }
                             var usage = UsageTracker()
                             usage.absorbJSON(data)
                             let translated = isAnthropic

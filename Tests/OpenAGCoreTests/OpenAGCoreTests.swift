@@ -1704,16 +1704,42 @@ struct OpenAGCoreTests {
         let toolParams = codexTools.first?["parameters"] as? [String: Any]
         #expect((toolParams?["type"] as? String) == "object")
 
-        // 2. Antigravity v1internal lifts in-band system into systemInstruction
+        // 2. Antigravity v1internal keeps leading system in systemInstruction and preserves mid-turn
+        //    system/developer messages in-place as `user` in `contents` so Gemini implicit prefix cache isn't busted.
         let ag = ProxyTranslators.anthropicToAntigravity(body: body, resolvedModel: "gemini-4-neon-high", projectId: "p1")
         let req = (ag["request"] as? [String: Any]) ?? [:]
         let sysParts = ((req["systemInstruction"] as? [String: Any])?["parts"] as? [[String: Any]]) ?? []
         let sysJoined = sysParts.compactMap { $0["text"] as? String }.joined(separator: "\n")
         #expect(sysJoined.contains("Base system prompt."))
-        #expect(sysJoined.contains("SessionStart hook context."))
-        #expect(sysJoined.contains("Developer guidance."))
+        #expect(!sysJoined.contains("SessionStart hook context."))
         let agContents = (req["contents"] as? [[String: Any]]) ?? []
         #expect(agContents.compactMap { $0["role"] as? String } == ["user", "model", "user"])
+        let firstUserJoined = ((agContents.first?["parts"] as? [[String: Any]]) ?? [])
+            .compactMap { $0["text"] as? String }.joined(separator: "\n")
+        #expect(firstUserJoined.contains("SessionStart hook context."))
+        #expect(firstUserJoined.contains("Developer guidance."))
+
+        // Gemini tool_use parts always carry either cached thoughtSignature or official skip sentinel
+        ProxyTranslators.storeThoughtSignature("sig_real_abc", for: "tu_cached")
+        let agToolsBody: [String: Any] = [
+            "messages": [
+                ["role": "user", "content": "read"],
+                ["role": "assistant", "content": [
+                    ["type": "tool_use", "id": "tu_cached", "name": "read_file", "input": ["path": "/a"]],
+                    ["type": "tool_use", "id": "tu_uncached", "name": "read_file", "input": ["path": "/b"]]
+                ]],
+                ["role": "user", "content": [
+                    ["type": "tool_result", "tool_use_id": "tu_cached", "content": "ok1"],
+                    ["type": "tool_result", "tool_use_id": "tu_uncached", "content": "ok2"]
+                ]]
+            ]
+        ]
+        let agToolReq = (ProxyTranslators.anthropicToAntigravity(body: agToolsBody, resolvedModel: "gemini-4-hydrogen-low", projectId: "p1")["request"] as? [String: Any]) ?? [:]
+        let agToolContents = (agToolReq["contents"] as? [[String: Any]]) ?? []
+        let modelParts = (agToolContents.first(where: { ($0["role"] as? String) == "model" })?["parts"] as? [[String: Any]]) ?? []
+        #expect(modelParts.count == 2)
+        #expect((modelParts[0]["thoughtSignature"] as? String) == "sig_real_abc")
+        #expect((modelParts[1]["thoughtSignature"] as? String) == ProxyTranslators.geminiSkipThoughtSignatureSentinel)
 
         // 3. OpenAI cross-translator merges all system messages into single leading role=system
         let oai = ProxyTranslators.anthropicRequestToOpenAI(body, model: "deepseek-v4-pro", stream: true)
