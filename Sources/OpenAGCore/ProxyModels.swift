@@ -1110,13 +1110,15 @@ public enum ClientConfigHelper {
             ]
         ]
         if reasoning {
+            // @ai-sdk/openai-compatible expects camelCase `reasoningEffort` in OpenCode variants;
+            // snake_case `reasoning_effort` is silently dropped for non-default variants like `xhigh`.
             var variants: [String: Any] = [
-                "low": ["reasoning_effort": "low"],
-                "medium": ["reasoning_effort": "medium"],
-                "high": ["reasoning_effort": "high"]
+                "low": ["reasoningEffort": "low"],
+                "medium": ["reasoningEffort": "medium"],
+                "high": ["reasoningEffort": "high"]
             ]
             if modelSupportsXHigh(lower) {
-                variants["xhigh"] = ["reasoning_effort": "xhigh"]
+                variants["xhigh"] = ["reasoningEffort": "xhigh"]
             }
             meta["variants"] = variants
         }

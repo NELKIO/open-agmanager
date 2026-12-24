@@ -3329,7 +3329,8 @@ struct OpenAGCoreTests {
         let ocHel = try #require((((((ocRoot["provider"] as? [String: Any])?["openag"] as? [String: Any])?["models"] as? [String: Any])?["gemini-helium"] as? [String: Any])))
         #expect(((ocHel["limit"] as? [String: Any])?["context"] as? Int) == 1_000_000)
         #expect((((ocHel["modalities"] as? [String: Any])?["input"] as? [String])?.contains("image")) == true)
-        #expect(((ocHel["variants"] as? [String: Any])?["xhigh"]) != nil)
+        #expect((((ocHel["variants"] as? [String: Any])?["xhigh"] as? [String: Any])?["reasoningEffort"] as? String) == "xhigh")
+        #expect((((ocHel["variants"] as? [String: Any])?["low"] as? [String: Any])?["reasoningEffort"] as? String) == "low")
     }
 }
 
