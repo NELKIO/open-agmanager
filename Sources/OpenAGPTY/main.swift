@@ -2,9 +2,6 @@ import Darwin
 import Foundation
 import OpenAGCore
 
-@_silgen_name("proc_listchildpids")
-private func c_proc_listchildpids(_ ppid: Int32, _ buffer: UnsafeMutableRawPointer?, _ buffersize: Int32) -> Int32
-
 // MARK: - Async-Signal-Safe Self-Pipes & Terminal Restore
 
 private nonisolated(unsafe) var gOrigTermios = termios()
@@ -21,6 +18,7 @@ private func restoreTerminal() {
 }
 
 private func installSignalHandlers() {
+    signal(SIGCHLD, SIG_DFL)
     signal(SIGWINCH) { _ in
         var b: UInt8 = 1
         if gWinchWriteFD >= 0 {
@@ -70,29 +68,6 @@ private func writeStdout(_ string: String, maxWaitMs: Int = 500) {
             writeAll(fd: STDOUT_FILENO, bytes: base, count: data.count, maxWaitMs: maxWaitMs)
         }
     }
-}
-
-/// Recursively lists all live descendant PIDs of `rootPID` using macOS `proc_listchildpids` (zero subprocesses).
-private func collectDescendantPIDs(rootPID: pid_t) -> [pid_t] {
-    var visited = Set<pid_t>([rootPID])
-    var result: [pid_t] = []
-    var queue: [pid_t] = [rootPID]
-    var buf = [Int32](repeating: 0, count: 128)
-
-    while !queue.isEmpty {
-        let cur = queue.removeFirst()
-        let rawCount = c_proc_listchildpids(cur, &buf, Int32(buf.count * MemoryLayout<Int32>.size))
-        guard rawCount > 0 else { continue }
-        let count = Int(rawCount)
-        for i in 0..<min(count, buf.count) {
-            let child = pid_t(buf[i])
-            if child > 1 && visited.insert(child).inserted {
-                result.append(child)
-                queue.append(child)
-            }
-        }
-    }
-    return result
 }
 
 private func isProcessAlive(_ pid: pid_t) -> Bool {
@@ -233,28 +208,15 @@ private func pickAndSwitchNextAccount(
     }
 
     // Refresh quotas in parallel for candidates (strictly read-only metadata, 6s budget)
-    let refreshedBox = LockedBox<[ManagedAccount]>(preliminary)
-    let sem = DispatchSemaphore(value: 0)
-    Task.detached(priority: .userInitiated) {
-        let updated: [ManagedAccount] = await withTaskGroup(of: ManagedAccount.self) { group in
-            for acc in preliminary {
-                group.addTask {
-                    await fetchFreshQuotaReadOnly(acc)
-                }
-            }
-            var list: [ManagedAccount] = []
-            for await item in group {
-                list.append(item)
-            }
-            return list
-        }
-        refreshedBox.set(updated)
-        sem.signal()
+    let refreshed = AGYPoolRefresh.collect(preliminary, timeout: 6, refresh: fetchFreshQuotaReadOnly)
+    let freshCandidates: [ManagedAccount]
+    if !refreshed.isEmpty, let merged = try? store.mergeExisting(refreshed) {
+        let candidateIds = Set(preliminary.map(\.id))
+        freshCandidates = merged.accounts.filter { candidateIds.contains($0.id) }
+    } else {
+        let byId = Dictionary(refreshed.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+        freshCandidates = preliminary.map { byId[$0.id] ?? $0 }
     }
-    _ = sem.wait(timeout: .now() + 6.0)
-
-    let freshCandidates = refreshedBox.get()
-    _ = try? store.mergeExisting(freshCandidates)
 
     let ranked = AccountRotation.rankedHealthyAccounts(freshCandidates, modelHint: failedModel)
     let chosen = AccountRotation.pickBestReplacement(from: ranked, modelHint: failedModel)
@@ -265,19 +227,13 @@ private func pickAndSwitchNextAccount(
 
     // Refresh target's access token if expired so agy starts cleanly
     if target.token.isExpiredOrExpiringSoon {
-        let tokenBox = LockedBox<OAuthTokenData?>(nil)
-        let tSem = DispatchSemaphore(value: 0)
-        let rt = target.token.refreshToken
-        Task.detached(priority: .userInitiated) {
-            if let freshTok = try? await GoogleAPIClient.refreshAccessToken(refreshToken: rt) {
-                tokenBox.set(freshTok)
-            }
-            tSem.signal()
+        let updated = AGYPoolRefresh.collect([target], timeout: 5) { account in
+            guard let token = try? await GoogleAPIClient.refreshAccessToken(refreshToken: account.token.refreshToken) else { return nil }
+            var copy = account
+            copy.token = token
+            return copy
         }
-        _ = tSem.wait(timeout: .now() + 5.0)
-        if let freshTok = tokenBox.get() {
-            target.token = freshTok
-        }
+        if let fresh = updated.first { target = fresh }
     }
 
     target.lastUsed = Int64(Date().timeIntervalSince1970)
@@ -333,22 +289,9 @@ private func verifyPTYTriggerAgainstLiveQuota(
     }
     guard let currentAcc else { return false }
 
-    let box = LockedBox<(ManagedAccount, Bool)>((currentAcc, false))
-    let sem = DispatchSemaphore(value: 0)
-    Task.detached(priority: .userInitiated) {
-        let (updated, didFetch) = await fetchFreshQuotaReadOnlyWithStatus(currentAcc)
-        box.set((updated, didFetch))
-        sem.signal()
-    }
-    let waited = sem.wait(timeout: .now() + 5.0)
-    guard waited == .success else { return false }
-    let (fresh, didFetch) = box.get()
-    if didFetch {
-        _ = try? store.mergeExisting([fresh])
-    } else {
-        // Live check failed (offline / transient error) — do not guess on PTY-only text
-        return false
-    }
+    // Do not guess on PTY-only text if the live check failed or timed out.
+    guard let fresh = AGYPoolRefresh.collect([currentAcc], timeout: 5, refresh: fetchFreshQuotaReadOnly).first else { return false }
+    _ = try? store.mergeExisting([fresh])
 
     switch trigger {
     case .verificationRequired:
@@ -358,17 +301,11 @@ private func verifyPTYTriggerAgainstLiveQuota(
             return true
         }
         // Only corroborate if the active model family's real remaining quota is actually depleted (<= 5%).
-        // Subagent quota exhaustion on another family is already caught directly via `findRecentQuotaErrorInAnyDB`.
         return fresh.effectiveQuotaPercentage(forModelHint: failedModel) <= 5
     }
 }
 
-private func fetchFreshQuotaReadOnly(_ account: ManagedAccount) async -> ManagedAccount {
-    let (updated, _) = await fetchFreshQuotaReadOnlyWithStatus(account)
-    return updated
-}
-
-private func fetchFreshQuotaReadOnlyWithStatus(_ account: ManagedAccount) async -> (ManagedAccount, Bool) {
+private func fetchFreshQuotaReadOnly(_ account: ManagedAccount) async -> ManagedAccount? {
     var acc = account
     do {
         var token = acc.token
@@ -394,19 +331,11 @@ private func fetchFreshQuotaReadOnlyWithStatus(_ account: ManagedAccount) async 
         acc.lastError = (mergedQuota.isForbidden && !mergedQuota.needsVerification)
             ? (mergedQuota.forbiddenReason ?? "Forbidden (403)")
             : nil
-        return (acc, true)
+        return acc
     } catch {
-        // Keep existing cached quota on transient network errors during rotation check
-        return (acc, false)
+        // Keep existing cached quota on transient network errors during rotation check.
+        return nil
     }
-}
-
-private final class LockedBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: T
-    init(_ value: T) { self.value = value }
-    func get() -> T { lock.withLock { value } }
-    func set(_ next: T) { lock.withLock { value = next } }
 }
 
 // MARK: - PTY Child Spawner & Graceful Termination
@@ -467,25 +396,18 @@ private func spawnInPTY(executablePath: String, args: [String]) -> SpawnedChild?
 }
 
 /// Gracefully stops child `agy` so it flushes SQLite WAL and cleans up its TUI state & workers before resume.
-/// Also collects all descendant PIDs (including background tool processes in separate process groups) so
-/// zero orphan processes survive even if `SIGKILL` fallback is needed.
+/// Keep the session leader unreaped until the last group signal. Never reuse historical descendant PIDs.
 private func stopChildGracefully(_ child: SpawnedChild, flushStdout: Bool = true) {
-    var trackedDescendants = Set(collectDescendantPIDs(rootPID: child.pid))
 
     // Send SIGTERM to the child's process group (and pid) so agy runs its graceful shutdown + WAL checkpoint
     _ = kill(-child.pid, SIGTERM)
     _ = kill(child.pid, SIGTERM)
 
     let deadline = Date().timeIntervalSince1970 + 3.0
-    var status: Int32 = 0
-    var exited = false
+    var ownsChild = true
     var buf = [UInt8](repeating: 0, count: 4096)
 
     while Date().timeIntervalSince1970 < deadline {
-        // Capture any newly spawned children while waiting
-        for d in collectDescendantPIDs(rootPID: child.pid) {
-            trackedDescendants.insert(d)
-        }
         // Drain any remaining terminal cleanup bytes from child (strictly time-bounded so we never hang!)
         var pfd = pollfd(fd: child.masterFD, events: Int16(POLLIN), revents: 0)
         if poll(&pfd, 1, 50) > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
@@ -494,44 +416,16 @@ private func stopChildGracefully(_ child: SpawnedChild, flushStdout: Bool = true
                 writeAll(fd: STDOUT_FILENO, bytes: buf, count: n, maxWaitMs: 60)
             }
         }
-        let w = waitpid(child.pid, &status, WNOHANG)
-        if w == child.pid || (w < 0 && errno == ECHILD) {
-            exited = true
-            break
-        }
+        var info = siginfo_t()
+        let rc = waitid(P_PID, id_t(child.pid), &info, WNOHANG | WNOWAIT | WEXITED)
+        if rc < 0 && errno == ECHILD { ownsChild = false; break }
+        if rc == 0 && info.si_pid == child.pid { break }
     }
 
-    if !exited {
-        for d in collectDescendantPIDs(rootPID: child.pid) {
-            trackedDescendants.insert(d)
-        }
+    if ownsChild {
         _ = kill(-child.pid, SIGKILL)
         _ = kill(child.pid, SIGKILL)
-        _ = waitpid(child.pid, &status, 0)
-    }
-
-    // Ensure no background / grandchild process (e.g. separate PGID tool worker) survived
-    let survivors = trackedDescendants.filter { isProcessAlive($0) }
-    if !survivors.isEmpty {
-        for pid in survivors {
-            let pgid = getpgid(pid)
-            if pgid == pid && pgid > 1 {
-                _ = kill(-pgid, SIGTERM)
-            }
-            _ = kill(pid, SIGTERM)
-        }
-        let graceEnd = Date().timeIntervalSince1970 + 0.4
-        while Date().timeIntervalSince1970 < graceEnd {
-            if survivors.allSatisfy({ !isProcessAlive($0) }) { break }
-            usleep(40_000)
-        }
-        for pid in survivors where isProcessAlive(pid) {
-            let pgid = getpgid(pid)
-            if pgid == pid && pgid > 1 {
-                _ = kill(-pgid, SIGKILL)
-            }
-            _ = kill(pid, SIGKILL)
-        }
+        while waitpid(child.pid, nil, 0) < 0 && errno == EINTR {}
     }
 
     close(child.masterFD)
@@ -551,7 +445,7 @@ private func handleWrapperManagementFlag(_ arg: String) -> Int32? {
         let installed = CLIShellWrapperInstaller.isShellIntegrationInstalled()
         let accounts = AccountStore().load().accounts
         let healthy = accounts.filter(\.isHealthyForUse).count
-        let active = CLICredentialStore.readLocalFileCredentials().flatMap { snap in
+        let active = CLICredentialStore.readCurrentCLICredentials().flatMap { snap in
             accounts.first(where: { $0.token.refreshToken == snap.refreshToken })?.email
         } ?? "unknown"
         print("Open AGManager Auto-Rotate PTY Wrapper")
@@ -645,11 +539,19 @@ private func runMain() -> Int32 {
     var activeSessionMode: String? = CLIWrapperArgBuilder.extractMode(from: userArgs)
     var trackedConversationId = CLIWrapperArgBuilder.extractExplicitConversationId(from: userArgs)
     var currentArgs = userArgs
-    var sessionRefreshToken = CLICredentialStore.readCurrentCLICredentials(homeDirectory: effectiveHomeURL)?.refreshToken
-    var sessionAccountEmail: String? = sessionRefreshToken.flatMap { rt in
-        makeAccountStore().load().accounts.first(where: { $0.token.refreshToken == rt })?.email
+    var sessionRefreshToken: String?
+    var sessionAccountEmail: String?
+    var lastCredFingerprint = ""
+    let usesGlobalCredentials = effectiveHomeURL.standardizedFileURL.path == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+
+    func withCredentialSnapshot<T>(_ body: (CLICredentialSnapshot?) -> T) throws -> T {
+        guard usesGlobalCredentials else {
+            return body(CLICredentialStore.readLocalFileCredentials(homeDirectory: effectiveHomeURL))
+        }
+        return try CLICredentialStore.withKeychainLock {
+            body(CLICredentialStore.readCurrentCLICredentialsLocked(homeDirectory: effectiveHomeURL))
+        }
     }
-    var lastCredFingerprint = credentialFileFingerprint()
 
     cleanupOrphanTempLogs()
 
@@ -666,17 +568,6 @@ private func runMain() -> Int32 {
         }
     }
 
-    func argsContainInteractivePrompt(_ args: [String]) -> Bool {
-        for a in args {
-            if a == "--" { break }
-            if a == "-i" || a == "--prompt-interactive"
-                || a.hasPrefix("-i=") || a.hasPrefix("--prompt-interactive=") {
-                return true
-            }
-        }
-        return false
-    }
-
     // Exhausted account cooldown tracking, seen PTY Error IDs, & anti-loop rate limiter
     var exhaustedExpiry: [String: TimeInterval] = [:]
     var seenPTYErrorIds: Set<String> = []
@@ -688,7 +579,7 @@ private func runMain() -> Int32 {
 
     while true {
         spawnGeneration += 1
-        let spawnStart = Date().timeIntervalSince1970
+        var spawnStart = Date().timeIntervalSince1970
         let baselineMtimes = CLIConversationMonitor.snapshotMtimes(in: convDir)
         var lastGenFingerprint = ""
         var lastHandledGenIdx = -1
@@ -715,13 +606,12 @@ private func runMain() -> Int32 {
                 )
                 activeTempLogPath = tmpURL.path
                 if CLIWrapperArgBuilder.extractLogFilePath(from: spawnArgs) == nil {
-                    spawnArgs.append("--log-file")
-                    spawnArgs.append(tmpURL.path)
+                    spawnArgs.insert(contentsOf: ["--log-file", tmpURL.path], at: 0)
                 }
                 logTailer = CLILogFileTailer(url: tmpURL, startAtEnd: false)
             }
         }
-        let hasInteractivePromptInSpawn = argsContainInteractivePrompt(currentArgs)
+        let hasInteractivePromptInSpawn = CLIWrapperArgBuilder.hasPromptFlag(currentArgs)
 
         // If resuming an existing conversation, record its current highest gen_metadata idx
         // so old historical errors from prior turns never re-trigger rotation, and capture
@@ -738,7 +628,33 @@ private func runMain() -> Int32 {
             lastGenFingerprint = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
         }
 
-        guard let child = spawnInPTY(executablePath: realAgyPath, args: spawnArgs) else {
+        let launched: SpawnedChild?
+        do {
+            launched = try withCredentialSnapshot { snapshot -> SpawnedChild? in
+                sessionRefreshToken = snapshot?.refreshToken
+                sessionAccountEmail = sessionRefreshToken.flatMap { rt in
+                    makeAccountStore().load().accounts.first(where: { $0.token.refreshToken == rt })?.email
+                } ?? snapshot?.email
+                lastCredFingerprint = credentialFileFingerprint()
+                // Keep pool staging out of agy's startup read, not just the wrapper's own snapshot.
+                // A separate cursor leaves conversation and turn events for the main monitor.
+                let authLog = logTailer.map { CLILogFileTailer(url: $0.url, startAtEnd: true) }
+                spawnStart = Date().timeIntervalSince1970
+                guard let child = spawnInPTY(executablePath: realAgyPath, args: spawnArgs) else { return nil }
+                if usesGlobalCredentials {
+                    let deadline = DispatchTime.now() + (authLog == nil ? 0.35 : 1.0)
+                    var pfd = pollfd(fd: termPipe.readFD, events: Int16(POLLIN), revents: 0)
+                    while DispatchTime.now() < deadline && authLog?.poll()?.authenticatedEmail == nil {
+                        if poll(&pfd, 1, 20) != 0 { break }
+                    }
+                }
+                return child
+            }
+        } catch {
+            fputs("agy-pty: failed to lock CLI credentials\n", stderr)
+            return 1
+        }
+        guard let child = launched else {
             restoreTerminal()
             fputs("agy-pty: failed to launch \(realAgyPath) in PTY\n", stderr)
             return 1
@@ -752,8 +668,6 @@ private func runMain() -> Int32 {
         var userHasTypedInSession = false
         var userHasTypedEnter = false
         var hasActiveTurn = hasInteractivePromptInSpawn
-        var turnStartedAt: TimeInterval = hasInteractivePromptInSpawn ? spawnStart : 0
-        var logIdentifiedConversation = false
         var logReportedModel = false
         var pendingPTYTrigger: (match: CLIQuotaErrorClassifier.PTYQuotaMatch, detectedAt: TimeInterval)? = nil
         var lastMonitorCheck = spawnStart
@@ -850,7 +764,6 @@ private func runMain() -> Int32 {
                         userHasTypedEnter = true
                         if logTailer == nil {
                             hasActiveTurn = true
-                            turnStartedAt = Date().timeIntervalSince1970
                         }
                     }
                     writeAll(fd: child.masterFD, bytes: ioBuf, count: n, maxWaitMs: 500)
@@ -949,7 +862,6 @@ private func runMain() -> Int32 {
                 if let signals = logTailer?.poll() {
                     if let conv = signals.conversationId {
                         let switched = (conv != trackedConversationId)
-                        logIdentifiedConversation = true
                         adoptConversationId(conv, fromLog: true, sentUserMessageInChunk: signals.didSendUserMessage)
                         if switched && !signals.didSendUserMessage && !signals.resumedActiveCascade {
                             hasActiveTurn = false
@@ -965,16 +877,14 @@ private func runMain() -> Int32 {
                     }
                     if signals.didSendUserMessage || signals.resumedActiveCascade {
                         hasActiveTurn = true
-                        turnStartedAt = now
                     }
                     if let authEmail = signals.authenticatedEmail {
-                        sessionAccountEmail = authEmail
-                        if sessionRefreshToken == nil,
-                           let matched = makeAccountStore().load().accounts.first(where: {
-                               $0.email.caseInsensitiveCompare(authEmail) == .orderedSame
-                           }) {
-                            sessionRefreshToken = matched.token.refreshToken
+                        if sessionAccountEmail?.caseInsensitiveCompare(authEmail) != .orderedSame || sessionRefreshToken == nil {
+                            sessionRefreshToken = makeAccountStore().load().accounts.first(where: {
+                                $0.email.caseInsensitiveCompare(authEmail) == .orderedSame
+                            })?.token.refreshToken
                         }
+                        sessionAccountEmail = authEmail
                     }
                     if let m = signals.model, (activeSessionModel == nil || userHasTypedInSession) {
                         logReportedModel = true
@@ -986,9 +896,8 @@ private func runMain() -> Int32 {
                     }
                 }
 
-                // Fallback conversation directory scan ONLY when per-process log has not yet identified
-                // this process's root conversation (prevents subagent DBs or sibling terminals from hijacking).
-                if !logIdentifiedConversation,
+                // Never guess while waiting for a per-process log or replace an explicit resume target.
+                if logTailer == nil, trackedConversationId == nil, hasActiveTurn,
                    let detected = CLIConversationMonitor.detectActiveConversationId(
                        in: convDir,
                        baselineMtimes: baselineMtimes,
@@ -1001,9 +910,10 @@ private func runMain() -> Int32 {
                 // 5b. Check for manual account switch from Open AGManager Tray / GUI
                 let credFP = credentialFileFingerprint()
                 if !credFP.isEmpty && credFP != lastCredFingerprint {
-                    lastCredFingerprint = credFP
-                    if let snap = CLICredentialStore.readLocalFileCredentials(homeDirectory: effectiveHomeURL),
-                       !snap.refreshToken.isEmpty {
+                    if let snap = try? withCredentialSnapshot({ snapshot in
+                        if snapshot != nil { lastCredFingerprint = credentialFileFingerprint() }
+                        return snapshot
+                    }), !snap.refreshToken.isEmpty {
                         let matchedAccount = makeAccountStore().load().accounts
                             .first(where: { $0.token.refreshToken == snap.refreshToken })
                         let switchedEmail = matchedAccount?.email
@@ -1039,8 +949,9 @@ private func runMain() -> Int32 {
                     let dbURL = convDir.appendingPathComponent("\(convId).db")
                     let fp = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
                     if fp != lastGenFingerprint {
-                        lastGenFingerprint = fp
                         if let row = CLIConversationMonitor.latestGenRow(in: dbURL) {
+                            // A busy/empty SQLite read isn't an observation; retry even if the WAL stops changing.
+                            lastGenFingerprint = fp
                             if row.rowIdx < lastHandledGenIdx {
                                 // Conversation was rewound to an earlier step — re-baseline without false-triggering
                                 lastHandledGenIdx = row.rowIdx
@@ -1062,8 +973,7 @@ private func runMain() -> Int32 {
                 }
 
                 // 5d. Secondary PTY output detector (after 0.85s debounce so agy finishes writing WAL & log).
-                // Requires active turn + no recent resize/redraw + corroboration via subagent SQLite DB
-                // or live current-account quota check so redrawn history can NEVER swap a healthy account!
+                // A different DB may belong to a sibling terminal or agy-pool. Verify against this account.
                 if triggerFound == nil, let pending = pendingPTYTrigger, now - pending.detectedAt >= 0.85 {
                     pendingPTYTrigger = nil
                     ptyOutputTail = ""
@@ -1071,14 +981,7 @@ private func runMain() -> Int32 {
                         if let eid = pending.match.errorId {
                             seenPTYErrorIds.insert(eid)
                         }
-                        if let subErr = CLIConversationMonitor.findRecentQuotaErrorInAnyDB(
-                            in: convDir,
-                            baselineMtimes: baselineMtimes,
-                            modifiedAfter: max(spawnStart, turnStartedAt),
-                            excludingConversationId: trackedConversationId
-                        ) {
-                            triggerFound = (subErr.trigger, subErr.model ?? activeSessionModel, true)
-                        } else if logTailer == nil && sessionRefreshToken == nil && sessionAccountEmail == nil {
+                        if logTailer == nil && isCustomAgyOverride && sessionRefreshToken == nil && sessionAccountEmail == nil {
                             // Isolated mock/test mode without account store
                             triggerFound = (pending.match.trigger, activeSessionModel, false)
                         } else if verifyPTYTriggerAgainstLiveQuota(
@@ -1132,8 +1035,6 @@ private func runMain() -> Int32 {
                             rotationTimestamps.append(now)
                             sessionRefreshToken = outcome.nextAccount.token.refreshToken
                             sessionAccountEmail = outcome.nextAccount.email
-                            lastCredFingerprint = credentialFileFingerprint()
-
                             stopChildGracefully(child)
                             let prevStr = outcome.previousEmail ?? "current account"
                             let pctStr = outcome.nextAccount.quota != nil ? " (\(outcome.quotaPercent)%)" : ""

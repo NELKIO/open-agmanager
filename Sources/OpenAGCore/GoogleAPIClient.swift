@@ -93,7 +93,8 @@ public enum GoogleAPIClient {
         // 2. Local persisted cache (~/Library/Application Support/OpenAGManager/oauth_client.json)
         if let data = try? Data(contentsOf: oauthClientCacheURL),
            let creds = try? JSONDecoder().decode(GoogleOAuthClientCredentials.self, from: data),
-           !creds.clientID.isEmpty, !creds.clientSecret.isEmpty {
+           creds.clientID.range(of: #"^[a-zA-Z0-9_-]+\.apps\.googleusercontent\.com\z"#, options: .regularExpression) != nil,
+           creds.clientSecret.range(of: #"^[a-zA-Z0-9_-]+\z"#, options: .regularExpression) != nil {
             cacheCredentials(creds, persist: false)
             return creds
         }
@@ -145,7 +146,8 @@ public enum GoogleAPIClient {
             if let slice = String(data: data[off..<end], encoding: .ascii),
                let suffixRange = slice.range(of: idSuffix) {
                 let candidate = String(slice[..<suffixRange.upperBound])
-                if candidate.count >= 40 && candidate.count <= 90 {
+                if candidate.count >= 40 && candidate.count <= 90,
+                   candidate.dropLast(idSuffix.count).allSatisfy({ $0.isLetter || $0.isNumber || $0 == "-" || $0 == "_" }) {
                     foundID = candidate
                     break
                 }
@@ -306,17 +308,15 @@ public enum GoogleAPIClient {
         let projectCtx = await fetchProjectContext(accessToken: accessToken)
 
         // 2. fetchAvailableModels
-        var payloadDict: [String: Any] = [:]
-        if let pid = projectCtx.projectId, !pid.isEmpty {
-            payloadDict["project"] = pid
-        }
+        var effectiveProjectId: String?
 
         var models: [ModelQuota] = []
         var lastError: Error?
         var succeeded = false
-        var modelsValidation: ValidationInfo? = nil
 
         for endpoint in fetchModelsEndpoints {
+            var payloadDict: [String: Any] = [:]
+            if let pid = projectCtx.projectId, !pid.isEmpty { payloadDict["project"] = pid }
             var attempt = 0
             while attempt < 2 {
                 attempt += 1
@@ -324,7 +324,6 @@ public enum GoogleAPIClient {
                     let (status, data) = try await postJSON(url: endpoint, body: payloadDict, accessToken: accessToken, userAgent: cliUserAgent)
                     if status == 403 {
                         if let v = parseValidationError(data) {
-                            modelsValidation = v
                             return AccountQuota(
                                 models: [],
                                 quotaGroups: [],
@@ -364,6 +363,7 @@ public enum GoogleAPIClient {
                         throw GoogleAPIError.unauthorized("Access token rejected by quota API")
                     }
                     if (200..<300).contains(status) {
+                        effectiveProjectId = payloadDict["project"] as? String
                         models = parseFetchAvailableModels(data)
                         succeeded = true
                         break
@@ -387,9 +387,8 @@ public enum GoogleAPIClient {
         }
 
         // 3. retrieveUserQuotaSummary (Hub UA — returns Gemini 4 / Claude groups AND detects VALIDATION_REQUIRED!)
-        let effectiveProjectId = payloadDict["project"] as? String
-        let summaryResult = await fetchQuotaSummary(accessToken: accessToken, projectId: effectiveProjectId)
-        let validation = summaryResult.validation ?? modelsValidation ?? projectCtx.validation
+        let summaryResult = await fetchQuotaSummary(accessToken: accessToken, projectId: projectCtx.projectId)
+        let validation = summaryResult.validation ?? projectCtx.validation
 
         return AccountQuota(
             models: models,
@@ -423,10 +422,9 @@ public enum GoogleAPIClient {
     }
 
     private static func fetchQuotaSummary(accessToken: String, projectId: String?) async -> (groups: [QuotaGroup], validation: ValidationInfo?) {
-        var body: [String: Any] = [:]
-        if let projectId, !projectId.isEmpty { body["project"] = projectId }
-
         for endpoint in quotaSummaryEndpoints {
+            var body: [String: Any] = [:]
+            if let projectId, !projectId.isEmpty { body["project"] = projectId }
             for _ in 0..<2 {
                 guard let (status, data) = try? await postJSON(url: endpoint, body: body, accessToken: accessToken, userAgent: hubUserAgent) else {
                     break
@@ -489,7 +487,14 @@ public enum GoogleAPIClient {
         guard !refreshToken.isEmpty else {
             throw GoogleAPIError.invalidResponse("refresh_token missing")
         }
-        let expiresIn = (obj["expires_in"] as? NSNumber)?.intValue ?? 3600
+        var expiresIn = 3600
+        if let raw = obj["expires_in"] {
+            guard let seconds = raw as? NSNumber, CFGetTypeID(seconds) != CFBooleanGetTypeID(),
+                  let value = Int(exactly: seconds.doubleValue), (1...Int(Int32.max)).contains(value) else {
+                throw GoogleAPIError.invalidResponse("Invalid expires_in")
+            }
+            expiresIn = value
+        }
         let expiryTs = Int64(Date().timeIntervalSince1970) + Int64(expiresIn)
         let tokenType = (obj["token_type"] as? String) ?? "Bearer"
         let idToken = obj["id_token"] as? String

@@ -127,14 +127,18 @@ final class AccountsEngine: ObservableObject {
 
         // 4. Live sync when `agy-pty` auto-rotates accounts in a terminal window
         let center = CFNotificationCenterGetDarwinNotifyCenter()
+        // Never dereference a potentially deallocated observer pointer in a Darwin callback.
+        defaultCenterTokens.append(NotificationCenter.default.addObserver(
+            forName: Notification.Name("OpenAGManager.cliAccountRotated"), object: nil, queue: .main
+        ) { [weak self] _ in
+            MainActor.assumeIsolated { self?.handleExternalCLIAccountRotation() }
+        })
         CFNotificationCenterAddObserver(
             center,
             Unmanaged.passUnretained(self).toOpaque(),
-            { _, observer, _, _, _ in
-                guard let observer else { return }
-                let engine = Unmanaged<AccountsEngine>.fromOpaque(observer).takeUnretainedValue()
-                Task { @MainActor [weak engine] in
-                    engine?.handleExternalCLIAccountRotation()
+            { _, _, _, _, _ in
+                DispatchQueue.main.async {
+                    NotificationCenter.default.post(name: Notification.Name("OpenAGManager.cliAccountRotated"), object: nil)
                 }
             },
             CLIShellWrapperInstaller.darwinAccountChangedNotification as CFString,
@@ -145,7 +149,7 @@ final class AccountsEngine: ObservableObject {
     }
 
     private func handleExternalCLIAccountRotation() {
-        let db = store.load()
+        guard let db = readAccounts() else { return }
         setSortedAccounts(db.accounts)
         refreshActiveCLIDetection()
     }
@@ -224,11 +228,17 @@ final class AccountsEngine: ObservableObject {
         return account.token.refreshToken == rt
     }
 
+    private func readAccounts() -> AccountsDatabase? {
+        do { return try store.loadChecked() }
+        catch { logSink(.error, "Cannot read accounts.json: \(error.localizedDescription)"); return nil }
+    }
+
     func loadInitial() {
-        var db = store.load()
+        guard var db = readAccounts() else { return }
         if db.accounts.isEmpty && FileManager.default.fileExists(atPath: AccountStore.defaultAntigravityToolsDir.path) {
             if let res = try? store.importFromAntigravityTools(), res.imported > 0 {
-                db = store.load()
+                guard let imported = readAccounts() else { return }
+                db = imported
                 logSink(.success, "Imported \(res.imported) account(s) from Antigravity Tools")
             }
         }
@@ -336,7 +346,7 @@ final class AccountsEngine: ObservableObject {
     }
 
     func warmUpAllAccounts() async {
-        guard !isWarmingUpAll, !accounts.isEmpty else { return }
+        guard !isWarmingUpAll, warmingUpIds.isEmpty, !accounts.isEmpty else { return }
         let eligible = accounts.filter { acc in
             !acc.isDisabled && !(acc.quota?.needsVerification ?? false) && !(acc.quota?.isForbidden ?? false)
         }
@@ -430,7 +440,9 @@ final class AccountsEngine: ObservableObject {
             return out
         }
 
-        let savedDB = (try? store.mergeExisting(refreshedAccounts)) ?? store.load()
+        let savedDB: AccountsDatabase
+        do { savedDB = try store.mergeExisting(refreshedAccounts) }
+        catch { logSink(.error, "Warm-up save failed: \(error.localizedDescription)"); return }
         lastRefreshCompletedAt = Date()
         setSortedAccounts(savedDB.accounts)
         logSink(.success, "Warmed up \(okOutcomes.count)/\(eligible.count) account(s) — 5h quota windows active")
@@ -441,7 +453,8 @@ final class AccountsEngine: ObservableObject {
         isRefreshingAll = true
         defer { isRefreshingAll = false }
 
-        let snapshot = accounts
+        let snapshot = accounts.filter { !refreshingIds.contains($0.id) }
+        guard !snapshot.isEmpty else { return }
         for acc in snapshot {
             refreshingIds.insert(acc.id)
         }
@@ -467,7 +480,9 @@ final class AccountsEngine: ObservableObject {
         for acc in results {
             refreshingIds.remove(acc.id)
         }
-        let savedDB = (try? store.mergeExisting(results)) ?? store.load()
+        let savedDB: AccountsDatabase
+        do { savedDB = try store.mergeExisting(results) }
+        catch { logSink(.error, "Refresh save failed: \(error.localizedDescription)"); return }
         lastRefreshCompletedAt = Date()
         setSortedAccounts(savedDB.accounts)
         refreshActiveCLIDetection()
@@ -530,15 +545,22 @@ final class AccountsEngine: ObservableObject {
                 try CLICredentialStore.switchActiveCLIAccount(accToWrite)
             }.value
 
-            let db = try store.updateToken(
+            // Keychain switch already committed; persistence failure is a separate outcome.
+            activeCLIDetectionGeneration += 1
+            activeCLIRefreshToken = account.token.refreshToken
+            let db: AccountsDatabase
+            do {
+                db = try store.updateToken(
                 accountId: account.id,
                 email: account.email,
                 token: account.token,
                 lastUsed: account.lastUsed
-            )
+                )
+            } catch {
+                logSink(.error, "CLI switched, but accounts.json update failed: \(error.localizedDescription)")
+                return
+            }
             setSortedAccounts(db.accounts)
-            activeCLIDetectionGeneration += 1
-            self.activeCLIRefreshToken = account.token.refreshToken
             logSink(.success, "Switched agy CLI active account to \(account.email) (Keychain + ~/.gemini synced)")
             Task { [weak self] in
                 await self?.refreshActiveCLIAccountIfStale(minInterval: 45)
@@ -628,7 +650,7 @@ final class AccountsEngine: ObservableObject {
         let hasCreds = await Task.detached(priority: .userInitiated) {
             GoogleAPIClient.resolveClientCredentials() != nil
         }.value
-        guard activeOAuthSessionId == sessionId else { return }
+        guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
         guard hasCreds else {
             logSink(.error, "OAuth sign-in failed: Google OAuth credentials not found (install agy CLI or set OPENAG_OAUTH_CLIENT_ID / OPENAG_OAUTH_CLIENT_SECRET)")
             return
@@ -657,17 +679,22 @@ final class AccountsEngine: ObservableObject {
             }
 
             let code = try await server.waitForCode(timeoutSeconds: openBrowser ? 180 : 300)
+            guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
             logSink(.step, "Authorization code received, exchanging token…")
             let token = try await GoogleAPIClient.exchangeCode(code, redirectURI: server.redirectURI)
+            guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
             let info = try await GoogleAPIClient.fetchUserInfo(accessToken: token.accessToken)
+            guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
             var acc = ManagedAccount(email: info.email, name: info.name, token: token)
             acc = await Self.fetchFreshAccountState(acc)
+            guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
             let db = try store.upsert(acc)
             setSortedAccounts(db.accounts)
             logSink(.success, "Added account \(acc.email) [\(acc.tierBadgeText ?? "—")]")
         } catch OAuthLoopbackError.cancelled {
             // Already logged by cancelOAuthSignIn()
         } catch {
+            guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
             logSink(.error, "OAuth sign-in failed: \(error.localizedDescription)")
         }
     }
@@ -710,7 +737,7 @@ final class AccountsEngine: ObservableObject {
         logSink(.step, "Importing accounts from ~/.antigravity_tools/accounts…")
         do {
             let res = try store.importFromAntigravityTools()
-            setSortedAccounts(store.load().accounts)
+            setSortedAccounts(try store.loadChecked().accounts)
             refreshActiveCLIDetection()
             logSink(.success, "Antigravity Tools import: \(res.imported) added, \(res.updated) updated (total \(res.total))")
         } catch {
@@ -733,8 +760,7 @@ final class AccountsEngine: ObservableObject {
         do {
             let data = try AccountStore.exportAccountsJSON(accounts)
             guard let text = String(data: data, encoding: .utf8) else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            NSPasteboard.general.copyConcealed(text)
             logSink(.success, "Copied \(accounts.count) agy account(s) as JSON to clipboard")
         } catch {
             logSink(.error, "Copy export failed: \(error.localizedDescription)")
@@ -766,7 +792,7 @@ final class AccountsEngine: ObservableObject {
                         touchedEmails.insert(e)
                     }
                 }
-                setSortedAccounts(store.load().accounts)
+                setSortedAccounts(try store.loadChecked().accounts)
             } catch {
                 logSink(.error, "Batch import save failed: \(error.localizedDescription)")
                 return
@@ -779,7 +805,9 @@ final class AccountsEngine: ObservableObject {
                 let token = try await GoogleAPIClient.refreshAccessToken(refreshToken: item.refreshToken)
                 let info = try await GoogleAPIClient.fetchUserInfo(accessToken: token.accessToken)
                 let acc = ManagedAccount(email: info.email, name: info.name, token: token)
-                let existed = accounts.contains { $0.email.lowercased() == info.email.lowercased() }
+                let key = info.email.lowercased()
+                guard !touchedEmails.contains(key) else { continue }
+                let existed = accounts.contains { $0.email.lowercased() == key }
                 let db = try store.upsert(acc)
                 setSortedAccounts(db.accounts)
                 touchedEmails.insert(info.email.lowercased())

@@ -260,17 +260,22 @@ public final class UsageStatsStore: Sendable {
     public func load() -> UsageStatsDatabase {
         Self.ioLock.lock()
         defer { Self.ioLock.unlock() }
-        guard let data = try? Data(contentsOf: fileURL),
-              let db = try? JSONDecoder().decode(UsageStatsDatabase.self, from: data) else {
-            return UsageStatsDatabase()
-        }
-        return db
+        return (try? readLocked()) ?? UsageStatsDatabase()
+    }
+
+    private func readLocked() throws -> UsageStatsDatabase {
+        let data: Data
+        do { data = try Data(contentsOf: fileURL) }
+        catch CocoaError.fileReadNoSuchFile { return UsageStatsDatabase() }
+        return try JSONDecoder().decode(UsageStatsDatabase.self, from: data)
     }
 
     @discardableResult
     public func save(_ db: UsageStatsDatabase, now: Date = Date()) throws -> UsageStatsDatabase {
         Self.ioLock.lock()
         defer { Self.ioLock.unlock() }
+        try Task.checkCancellation()
+        _ = try readLocked() // Never replace an unreadable history with a fresh in-memory snapshot.
         let pruned = Self.prune(db, now: now)
         try writeLocked(pruned)
         return pruned
@@ -280,13 +285,7 @@ public final class UsageStatsStore: Sendable {
     public func append(_ event: UsageEvent, now: Date = Date()) throws -> UsageStatsDatabase {
         Self.ioLock.lock()
         defer { Self.ioLock.unlock() }
-        var db: UsageStatsDatabase
-        if let data = try? Data(contentsOf: fileURL),
-           let decoded = try? JSONDecoder().decode(UsageStatsDatabase.self, from: data) {
-            db = decoded
-        } else {
-            db = UsageStatsDatabase()
-        }
+        var db = try readLocked()
         db.events.append(event)
         let pruned = Self.prune(db, now: now)
         try writeLocked(pruned)

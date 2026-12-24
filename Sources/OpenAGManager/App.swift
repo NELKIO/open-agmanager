@@ -278,7 +278,9 @@ struct OpenAGManagerApp: App {
             print("IMPORT_ERROR: \(error.localizedDescription)")
         }
         let activeSnap = CLICredentialStore.readCurrentCLICredentials()
-        var db = store.load()
+        var db: AccountsDatabase
+        do { db = try store.loadChecked() }
+        catch { print("LOAD_ERROR: \(error.localizedDescription)"); return }
         print("CLI_KEYCHAIN_PRESENT: \(activeSnap != nil)")
 
         for i in db.accounts.indices {
@@ -305,6 +307,7 @@ struct OpenAGManagerApp: App {
                 print("ACCOUNT: \(acc.email) active=\(isActive) ERROR=\(error.localizedDescription)")
             }
         }
-        try? store.save(db)
+        do { try store.mergeExisting(db.accounts) }
+        catch { print("SAVE_ERROR: \(error.localizedDescription)") }
     }
 }

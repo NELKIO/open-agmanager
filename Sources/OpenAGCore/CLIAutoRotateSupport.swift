@@ -18,7 +18,7 @@ public enum CLIWrapperArgBuilder {
     public static let valuedFlags: Set<String> = [
         "--add-dir", "--agent", "--conversation", "-r", "--resume", "--effort",
         "-i", "--prompt-interactive", "--input-format", "--json-schema",
-        "--log-file", "--mode", "--model", "--output-format",
+        "--log-file", "--mode", "--model", "-m", "--output-format",
         "--print-timeout", "--project", "--settings", "-p", "--print", "--prompt"
     ]
 
@@ -53,6 +53,16 @@ public enum CLIWrapperArgBuilder {
                 }
             }
             i += 1
+        }
+        return false
+    }
+
+    public static func hasPromptFlag(_ args: [String]) -> Bool {
+        var i = 0
+        while i < args.count, args[i] != "--" {
+            let flag = args[i].prefix { $0 != "=" }
+            if flag == "-p" || flag == "--print" || flag == "--prompt" || flag == "-i" || flag == "--prompt-interactive" { return true }
+            i += valuedFlags.contains(args[i]) ? 2 : 1
         }
         return false
     }
@@ -102,7 +112,7 @@ public enum CLIWrapperArgBuilder {
                 let v = String(a.dropFirst("--mode=".count)).trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
                 if !v.isEmpty { mode = v }
             }
-            i += 1
+            i += valuedFlags.contains(a) ? 2 : 1
         }
         return mode
     }
@@ -112,6 +122,7 @@ public enum CLIWrapperArgBuilder {
         var i = 0
         while i < args.count {
             let a = args[i]
+            if a == "--" { break }
             if a == "-r" || a == "--resume" || a == "--conversation" {
                 if i + 1 < args.count {
                     let val = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
@@ -126,7 +137,7 @@ public enum CLIWrapperArgBuilder {
                     if !val.isEmpty { return val }
                 }
             }
-            i += 1
+            i += valuedFlags.contains(a) ? 2 : 1
         }
         return nil
     }
@@ -138,15 +149,16 @@ public enum CLIWrapperArgBuilder {
         var i = 0
         while i < args.count {
             let a = args[i]
-            if a == "--model" {
+            if a == "--" { break }
+            if a == "--model" || a == "-m" {
                 if i + 1 < args.count {
                     let v = args[i + 1].trimmingCharacters(in: .whitespacesAndNewlines)
                     if !v.isEmpty && !v.hasPrefix("-") { model = v }
                 }
                 i += 2; continue
             }
-            if a.hasPrefix("--model=") {
-                let v = String(a.dropFirst("--model=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
+            if a.hasPrefix("--model=") || a.hasPrefix("-m=") {
+                let v = String(a.dropFirst(a.hasPrefix("-m=") ? 3 : "--model=".count)).trimmingCharacters(in: .whitespacesAndNewlines)
                 if !v.isEmpty { model = v }
                 i += 1; continue
             }
@@ -162,7 +174,7 @@ public enum CLIWrapperArgBuilder {
                 if !v.isEmpty { effort = v }
                 i += 1; continue
             }
-            i += 1
+            i += valuedFlags.contains(a) ? 2 : 1
         }
         if let m = model, effort == nil {
             let parsed = UsageEvent.parseModelAndEffort(m)
@@ -206,20 +218,9 @@ public enum CLIWrapperArgBuilder {
 
         var out: [String] = []
         var i = 0
-        var afterDoubleDash = false
         while i < originalArgs.count {
             let a = originalArgs[i]
-            if afterDoubleDash {
-                out.append(a)
-                i += 1
-                continue
-            }
-            if a == "--" {
-                afterDoubleDash = true
-                out.append(a)
-                i += 1
-                continue
-            }
+            if a == "--" { break }
             // Strip standalone continue / new-project flags only once resuming a known conversation
             if stripContinue && (a == "-c" || a == "--continue" || a == "--new-project") {
                 i += 1
@@ -243,11 +244,11 @@ public enum CLIWrapperArgBuilder {
                 i += 1
                 continue
             }
-            if stripModel && a == "--model" {
+            if stripModel && (a == "--model" || a == "-m") {
                 i += (i + 1 < originalArgs.count ? 2 : 1)
                 continue
             }
-            if stripModel && a.hasPrefix("--model=") {
+            if stripModel && (a.hasPrefix("--model=") || a.hasPrefix("-m=")) {
                 i += 1
                 continue
             }
@@ -269,6 +270,10 @@ public enum CLIWrapperArgBuilder {
             }
             out.append(a)
             i += 1
+            if valuedFlags.contains(a), i < originalArgs.count {
+                out.append(originalArgs[i])
+                i += 1
+            }
         }
 
         if let m = cleanModel, !m.isEmpty {
@@ -300,6 +305,7 @@ public enum CLIWrapperArgBuilder {
             out.append("--log-file")
             out.append(logPath)
         }
+        out.append(contentsOf: originalArgs[i...])
         return out
     }
 }
@@ -1202,12 +1208,12 @@ public enum CLIShellWrapperInstaller {
     }
 
     public static func shellSnippet(helperPath: String = defaultHelperPath) -> String {
-        let escaped = helperPath.replacingOccurrences(of: "\"", with: "\\\"")
+        let escaped = helperPath.replacingOccurrences(of: "'", with: "'\\''")
         return """
         \(markerStart)
         agy() {
-          if [ -x "\(escaped)" ] && [ "${OPENAG_RAW:-0}" != "1" ]; then
-            "\(escaped)" "$@"
+          if [ -x '\(escaped)' ] && [ "${OPENAG_RAW:-0}" != "1" ]; then
+            '\(escaped)' "$@"
           else
             command agy "$@"
           fi
@@ -1217,8 +1223,8 @@ public enum CLIShellWrapperInstaller {
     }
 
     public static func isShellIntegrationInstalled(rcFile: URL = defaultRCFile) -> Bool {
-        guard let text = try? String(contentsOf: rcFile, encoding: .utf8) else { return false }
-        return text.contains(markerStart) && text.contains(markerEnd)
+        guard let rc = try? readRCFile(rcFile) else { return false }
+        return (try? markerRange(in: rc.text)) != nil
     }
 
     public static func install(
@@ -1226,65 +1232,97 @@ public enum CLIShellWrapperInstaller {
         rcFile: URL = defaultRCFile,
         localBinDir: URL = defaultLocalBinDirectory
     ) throws {
-        let fm = FileManager.default
-        // 1. Create / update ~/.local/bin/agy-auto symlink for direct invocation
-        try fm.createDirectory(at: localBinDir, withIntermediateDirectories: true)
-        let linkURL = localBinDir.appendingPathComponent("agy-auto")
-        if fm.fileExists(atPath: linkURL.path) || (try? fm.attributesOfItem(atPath: linkURL.path)) != nil {
-            try? fm.removeItem(at: linkURL)
+        guard !helperPath.isEmpty, !helperPath.contains("\0"), !helperPath.contains(where: \.isNewline) else {
+            throw POSIXError(.EINVAL)
         }
-        try fm.createSymbolicLink(atPath: linkURL.path, withDestinationPath: helperPath)
+        let rc = try readRCFile(rcFile)
+        var updated = rc.text
+        let block = shellSnippet(helperPath: helperPath) + "\n"
+        if let range = try markerRange(in: updated) {
+            updated.replaceSubrange(range, with: block)
+        } else {
+            if !updated.isEmpty && !updated.hasSuffix("\n") { updated.append("\n") }
+            updated.append(block)
+        }
 
-        // 2. Idempotently write or replace our marker block in rcFile
-        let existing = (try? String(contentsOf: rcFile, encoding: .utf8)) ?? ""
-        let stripped = removeMarkerBlock(from: existing)
-        let block = shellSnippet(helperPath: helperPath)
-        let separator = stripped.isEmpty ? "" : (stripped.hasSuffix("\n\n") ? "" : (stripped.hasSuffix("\n") ? "\n" : "\n\n"))
-        let updated = stripped + separator + block + "\n"
-        try SystemOps.atomicReplace(path: rcFile.path, data: Data(updated.utf8), mode: 0o644)
+        let fm = FileManager.default
+        try fm.createDirectory(at: localBinDir, withIntermediateDirectories: true)
+        let link = localBinDir.appendingPathComponent("agy-auto").path
+        if let info = try linkInfo(link) {
+            guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK) else { throw POSIXError(.EEXIST) }
+            if try fm.destinationOfSymbolicLink(atPath: link) != helperPath {
+                let temp = localBinDir.appendingPathComponent(".agy-auto.\(UUID().uuidString)").path
+                try fm.createSymbolicLink(atPath: temp, withDestinationPath: helperPath)
+                guard rename(temp, link) == 0 else {
+                    let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    unlink(temp)
+                    throw error
+                }
+            }
+        } else {
+            try fm.createSymbolicLink(atPath: link, withDestinationPath: helperPath)
+        }
+        if updated != rc.text {
+            try SystemOps.atomicReplace(path: rcFile.path, data: Data(updated.utf8), mode: rc.mode)
+        }
     }
 
     public static func uninstall(
         rcFile: URL = defaultRCFile,
         localBinDir: URL = defaultLocalBinDirectory
     ) throws {
-        let fm = FileManager.default
-        let linkURL = localBinDir.appendingPathComponent("agy-auto")
-        if (try? fm.attributesOfItem(atPath: linkURL.path)) != nil {
-            try? fm.removeItem(at: linkURL)
+        let rc = try readRCFile(rcFile)
+        if let range = try markerRange(in: rc.text) {
+            var cleaned = rc.text
+            cleaned.removeSubrange(range)
+            try SystemOps.atomicReplace(path: rcFile.path, data: Data(cleaned.utf8), mode: rc.mode)
         }
-        guard let existing = try? String(contentsOf: rcFile, encoding: .utf8),
-              existing.contains(markerStart) else {
-            return
+        let link = localBinDir.appendingPathComponent("agy-auto").path
+        if let info = try linkInfo(link), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK), unlink(link) != 0 {
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        let cleaned = removeMarkerBlock(from: existing)
-        try SystemOps.atomicReplace(path: rcFile.path, data: Data(cleaned.utf8), mode: 0o644)
     }
 
-    private static func removeMarkerBlock(from text: String) -> String {
-        guard let startRange = text.range(of: markerStart),
-              let endRange = text.range(of: markerEnd, range: startRange.upperBound..<text.endIndex) else {
-            return text
-        }
-        var lower = startRange.lowerBound
-        while lower > text.startIndex {
-            let prev = text.index(before: lower)
-            if text[prev] == "\n" {
-                lower = prev
-            } else {
-                break
+    private static func linkInfo(_ path: String) throws -> stat? {
+        var info = stat()
+        if lstat(path, &info) == 0 { return info }
+        if errno == ENOENT { return nil }
+        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+    }
+
+    private static func readRCFile(_ url: URL) throws -> (text: String, mode: mode_t) {
+        // Only a genuinely absent file may be initialized. A broken symlink, a failed
+        // read or invalid UTF-8 must not turn a user's shell configuration into a blank one.
+        guard try linkInfo(url.path) != nil else { return ("", 0o600) }
+        var info = stat()
+        guard stat(url.path, &info) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
+        let text = try String(contentsOf: url, encoding: .utf8)
+        guard !text.contains("\0") else { throw POSIXError(.EINVAL) }
+        return (text, info.st_mode & 0o777)
+    }
+
+    // Only whole marker lines belong to us; never merge adjacent user commands or
+    // guess which text to delete when a block is incomplete or duplicated.
+    private static func markerRange(in text: String) throws -> Range<String.Index>? {
+        var start: String.Index?
+        var end: String.Index?
+        var cursor = text.startIndex
+        while cursor < text.endIndex {
+            let line = text.lineRange(for: cursor..<cursor)
+            let content = text[line].trimmingCharacters(in: .newlines)
+            if content == markerStart {
+                guard start == nil else { throw POSIXError(.EINVAL) }
+                start = cursor
+            } else if content == markerEnd {
+                guard start != nil, end == nil else { throw POSIXError(.EINVAL) }
+                end = line.upperBound
             }
+            cursor = line.upperBound
         }
-        var upper = endRange.upperBound
-        while upper < text.endIndex && text[upper] == "\n" {
-            upper = text.index(after: upper)
-        }
-        var result = text
-        result.removeSubrange(lower..<upper)
-        if !result.isEmpty && !result.hasSuffix("\n") {
-            result.append("\n")
-        }
-        return result
+        guard let start else { return nil }
+        guard let end else { throw POSIXError(.EINVAL) }
+        return start..<end
     }
 
     public static func postAccountChangedNotification() {

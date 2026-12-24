@@ -1,3 +1,4 @@
+import CryptoKit
 import Foundation
 import SwiftUI
 import OpenAGCore
@@ -220,6 +221,7 @@ final class PatcherEngine: ObservableObject {
 
         // 1. Validate & compute patched bytes in memory BEFORE modifying disk or creating backups
         let patchedData: Data
+        var originalIDE: Data?
         let hashBefore: String
         switch kind {
         case .agy:
@@ -278,6 +280,7 @@ final class PatcherEngine: ObservableObject {
         case .ide:
             do {
                 let content = try String(contentsOfFile: path, encoding: .utf8)
+                originalIDE = Data(content.utf8)
                 hashBefore = SystemOps.sha256Short(Data(content.utf8))
                 if content.contains(Gates.ideDone) {
                     out.successes.append("Already patched")
@@ -321,6 +324,7 @@ final class PatcherEngine: ObservableObject {
         let canWriteDirectly = access(parentDir, W_OK) == 0 && access(resolvedPath, W_OK) == 0
 
         if canWriteDirectly {
+            if (try? fm.destinationOfSymbolicLink(atPath: backupPath)) != nil { return .failure(POSIXError(.ELOOP)) }
             if !fm.fileExists(atPath: backupPath) {
                 do {
                     try fm.copyItem(atPath: resolvedPath, toPath: backupPath)
@@ -340,14 +344,15 @@ final class PatcherEngine: ObservableObject {
                     try SystemOps.atomicReplace(path: resolvedPath, data: patchedData)
                     SystemOps.clearIDECaches()
                     if let bundle = SystemOps.findAppBundle(containing: resolvedPath) {
-                        SystemOps.removeQuarantine(bundle)
                         let signRes = SystemOps.resignBundle(bundle)
                         if signRes.exitCode != 0 {
+                            if let originalIDE { try SystemOps.atomicReplace(path: resolvedPath, data: originalIDE) }
                             let errText = signRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                             return .failure(NSError(domain: "OpenAGManager", code: Int(signRes.exitCode), userInfo: [
                                 NSLocalizedDescriptionKey: "Bundle re-sign failed: \(errText.isEmpty ? "exit \(signRes.exitCode)" : errText)"
                             ]))
                         }
+                        SystemOps.removeQuarantine(bundle)
                         out.successes.append("Re-signed app bundle: \((bundle as NSString).lastPathComponent)")
                     }
                 }
@@ -373,24 +378,40 @@ final class PatcherEngine: ObservableObject {
             STAGED="$3"
             IS_BIN="$4"
             BUNDLE="$5"
+            umask 077
+            [ -f "$TARGET" ] && [ ! -L "$TARGET" ] || exit 1
+            [ -f "$STAGED" ] && [ ! -L "$STAGED" ] || exit 1
+            [ ! -L "$BACKUP" ] || exit 1
+            WORK=$(/usr/bin/mktemp -d "${TARGET}.agtmp.XXXXXXXX")
+            trap '/bin/rm -rf "$WORK"' EXIT
+            TMP="$WORK/new"
+            /bin/cp -pP "$TARGET" "$WORK/original"
+            [ ! -L "$WORK/original" ] || exit 1
             if [ ! -e "$BACKUP" ]; then
-                /bin/cp -p "$TARGET" "$BACKUP"
+                /bin/ln "$WORK/original" "$BACKUP"
             fi
-            TMP="${TARGET}.agtmp.$$"
-            /bin/cp -p "$TARGET" "$TMP"
+            /bin/cp -p "$WORK/original" "$TMP"
             /bin/cat "$STAGED" > "$TMP"
+            SUM=$(/usr/bin/shasum -a 256 < "$TMP")
+            [ "${SUM%% *}" = "$6" ] || exit 1
+            /bin/chmod ug-s "$TMP"
             if [ "$IS_BIN" = "1" ]; then
                 /usr/bin/codesign --force --sign - "$TMP"
             fi
-            /bin/mv -f "$TMP" "$TARGET"
+            [ ! -L "$TARGET" ] && [ -f "$TARGET" ] || exit 1
+            /bin/mv -fh "$TMP" "$TARGET"
             if [ -n "$BUNDLE" ]; then
+                if ! /usr/bin/codesign --force --deep --sign - "$BUNDLE"; then
+                    /bin/mv -fh "$WORK/original" "$TARGET"
+                    exit 1
+                fi
                 /usr/bin/xattr -dr com.apple.quarantine "$BUNDLE" 2>/dev/null || true
-                /usr/bin/codesign --force --deep --sign - "$BUNDLE"
             fi
             """
             let res = SystemOps.runPrivilegedScript(
                 script,
-                args: [resolvedPath, backupPath, stagingURL.path, isBinaryFlag, bundlePath],
+                args: [resolvedPath, backupPath, stagingURL.path, isBinaryFlag, bundlePath,
+                       SHA256.hash(data: patchedData).map { String(format: "%02x", $0) }.joined()],
                 timeout: 120
             )
             if res.exitCode != 0 {
@@ -457,15 +478,18 @@ final class PatcherEngine: ObservableObject {
 
             if canWriteDirectly {
                 do {
+                    if (try? FileManager.default.destinationOfSymbolicLink(atPath: backupPath)) != nil { throw POSIXError(.ELOOP) }
+                    let oldIDE = kind == .ide ? try Data(contentsOf: URL(fileURLWithPath: resolvedPath)) : nil
                     let bakData = try Data(contentsOf: URL(fileURLWithPath: backupPath))
                     try SystemOps.atomicReplace(path: resolvedPath, data: bakData)
                     if kind == .ide, let bundle = SystemOps.findAppBundle(containing: resolvedPath) {
                         SystemOps.clearIDECaches()
                         let signRes = SystemOps.resignBundle(bundle)
                         if signRes.exitCode != 0 {
+                            if let oldIDE { try SystemOps.atomicReplace(path: resolvedPath, data: oldIDE) }
                             let errText = signRes.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
                             return .failure(NSError(domain: "OpenAGManager", code: Int(signRes.exitCode), userInfo: [
-                                NSLocalizedDescriptionKey: "Restored file, but bundle re-sign failed: \(errText.isEmpty ? "exit \(signRes.exitCode)" : errText)"
+                                NSLocalizedDescriptionKey: "Restore rolled back; bundle re-sign failed: \(errText.isEmpty ? "exit \(signRes.exitCode)" : errText)"
                             ]))
                         }
                     }
@@ -480,11 +504,18 @@ final class PatcherEngine: ObservableObject {
                 TARGET="$1"
                 BACKUP="$2"
                 BUNDLE="$3"
-                TMP="${TARGET}.agtmp.$$"
-                /bin/cp -p "$BACKUP" "$TMP"
-                /bin/mv -f "$TMP" "$TARGET"
-                if [ -n "$BUNDLE" ]; then
-                    /usr/bin/codesign --force --deep --sign - "$BUNDLE"
+                umask 077
+                [ -f "$TARGET" ] && [ ! -L "$TARGET" ] || exit 1
+                [ -f "$BACKUP" ] && [ ! -L "$BACKUP" ] || exit 1
+                WORK=$(/usr/bin/mktemp -d "${TARGET}.agtmp.XXXXXXXX")
+                trap '/bin/rm -rf "$WORK"' EXIT
+                /bin/cp -pP "$TARGET" "$WORK/original"
+                /bin/cp -pP "$BACKUP" "$WORK/new"
+                [ ! -L "$WORK/new" ] && [ ! -L "$WORK/original" ] || exit 1
+                /bin/mv -fh "$WORK/new" "$TARGET"
+                if [ -n "$BUNDLE" ] && ! /usr/bin/codesign --force --deep --sign - "$BUNDLE"; then
+                    /bin/mv -fh "$WORK/original" "$TARGET"
+                    exit 1
                 fi
                 """
                 let res = SystemOps.runPrivilegedScript(script, args: [resolvedPath, backupPath, bundlePath], timeout: 120)

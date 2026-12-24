@@ -120,17 +120,20 @@ public enum CLICredentialStore {
         account: ManagedAccount,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
+        try syncLocalFiles(account: account, homeDirectory: homeDirectory, commit: { _ in })
+    }
+
+    private static func syncLocalFiles(
+        account: ManagedAccount,
+        homeDirectory: URL,
+        commit: (String) throws -> Void
+    ) throws {
         let geminiDir = homeDirectory.appendingPathComponent(".gemini")
         let cliDir = geminiDir.appendingPathComponent("antigravity-cli")
-        let fm = FileManager.default
-        try fm.createDirectory(at: cliDir, withIntermediateDirectories: true)
-
-        // 1. ~/.gemini/antigravity-cli/antigravity-oauth-token
         let payloadStr = try buildKeyringJSONPayload(token: account.token)
         let cliFile = cliDir.appendingPathComponent("antigravity-oauth-token").path
-        try SystemOps.atomicReplace(path: cliFile, data: Data(payloadStr.utf8), mode: 0o600)
 
-        // 2. ~/.gemini/oauth_creds.json
+        // ~/.gemini/oauth_creds.json
         let expiryMs: Int64 = account.token.expiryTimestamp > 10_000_000_000
             ? account.token.expiryTimestamp
             : account.token.expiryTimestamp * 1000
@@ -146,16 +149,55 @@ public enum CLICredentialStore {
         }
         let oauthData = try JSONSerialization.data(withJSONObject: oauthDict, options: [.prettyPrinted, .sortedKeys])
         let oauthFile = geminiDir.appendingPathComponent("oauth_creds.json").path
-        try SystemOps.atomicReplace(path: oauthFile, data: oauthData, mode: 0o600)
 
-        // 3. ~/.gemini/google_accounts.json
+        // ~/.gemini/google_accounts.json
         let accountsDict: [String: Any] = [
             "active": account.email,
             "old": []
         ]
         let accountsData = try JSONSerialization.data(withJSONObject: accountsDict, options: [.prettyPrinted, .sortedKeys])
         let accountsFile = geminiDir.appendingPathComponent("google_accounts.json").path
-        try SystemOps.atomicReplace(path: accountsFile, data: accountsData, mode: 0o600)
+
+        // Snapshot all destinations before touching any. Publish the PTY-watched file last.
+        let updates = [(accountsFile, accountsData), (oauthFile, oauthData), (cliFile, Data(payloadStr.utf8))]
+        let originals: [(Data, mode_t)?] = try updates.map { update in
+            let path = update.0
+            var info = stat()
+            if lstat(path, &info) != 0 {
+                if errno == ENOENT { return nil }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
+            return (try Data(contentsOf: URL(fileURLWithPath: path)), info.st_mode & 0o777)
+        }
+        var written = 0
+        do {
+            for (path, data) in updates {
+                try SystemOps.atomicReplace(path: path, data: data, mode: 0o600)
+                written += 1
+            }
+            try commit(payloadStr)
+        } catch {
+            var rollbackFailed = false
+            for index in (0..<written).reversed() {
+                let (path, replacement) = updates[index]
+                do {
+                    // Do not undo an intervening write by a running CLI.
+                    guard try Data(contentsOf: URL(fileURLWithPath: path)) == replacement else {
+                        throw POSIXError(.EBUSY)
+                    }
+                    if let (data, mode) = originals[index] {
+                        try SystemOps.atomicReplace(path: path, data: data, mode: mode)
+                    } else if unlink(path) != 0 {
+                        throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                    }
+                } catch { rollbackFailed = true }
+            }
+            if rollbackFailed {
+                throw CLICredentialError.securityFailed("Local credential rollback incomplete: \(error.localizedDescription)")
+            }
+            throw error
+        }
     }
 
     public static func readLocalFileCredentials(
@@ -178,67 +220,96 @@ public enum CLICredentialStore {
     // MARK: - macOS Keychain Operations (matches agy / go-keyring `/usr/bin/security` ACL — zero prompts, never passes secrets in argv)
 
     public static func buildSecurityUpdateCommand(encodedValue: String) -> String {
-        // Match `agy` CLI (`go-keyring`)'s exact command WITHOUT `-A`:
-        // passing `-A` calls `SecKeychainItemSetAccess` and triggers a mandatory macOS Keychain
-        // password dialog on every single switch. Because `agy` itself reads the item via
-        // `/usr/bin/security find-generic-password`, keeping the item under `/usr/bin/security`'s
-        // default Apple-signed ACL avoids all prompts for both switching and `agy` CLI reads.
+        // `security -i` parses commands, not opaque data. Only emit a single canonical
+        // go-keyring argument; keep the CLI's default ACL (no -A) and secrets off argv.
+        guard encodedValue.hasPrefix(goKeyringPrefix) else { return "" }
+        let payload = String(encodedValue.dropFirst(goKeyringPrefix.count))
+        guard let data = Data(base64Encoded: payload), !data.isEmpty,
+              data.base64EncodedString() == payload else { return "" }
         return "add-generic-password -U -s \(keychainService) -a \(keychainAccount) -w \(encodedValue)\n"
     }
 
     public static func readCurrentCLICredentials(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> CLICredentialSnapshot? {
-        // Check local ~/.gemini credential files first to avoid spawning any process on startup.
-        if let local = readLocalFileCredentials(homeDirectory: homeDirectory) {
-            return local
+        if homeDirectory.standardizedFileURL.path != FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path {
+            return readLocalFileCredentials(homeDirectory: homeDirectory)
         }
-        // Fallback: read via `/usr/bin/security` (same Apple-signed binary `agy` / `go-keyring` uses),
-        // passing only non-secret service/account identifiers so no ACL mismatch prompt is triggered.
-        let res = SystemOps.runProcess("/usr/bin/security", arguments: [
-            "find-generic-password",
-            "-s", keychainService,
-            "-a", keychainAccount,
-            "-w"
-        ], timeout: 4)
-        if res.exitCode == 0 {
-            let secret = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            if !secret.isEmpty,
-               let decoded = try? decodeGoKeyringValue(secret),
-               let snap = try? parseCredentialPayload(decoded) {
-                return snap
-            }
-        }
-        return nil
+        return try? withKeychainLock { readCurrentCLICredentialsLocked(homeDirectory: homeDirectory) }
     }
 
-    /// Reads the raw `go-keyring-base64:...` secret currently stored in macOS Keychain for `agy`.
-    public static func readRawKeychainSecret() -> String? {
+    /// Caller already holds `withKeychainLock` (e.g. pool recovery followed by account lookup).
+    public static func readCurrentCLICredentialsLocked(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> CLICredentialSnapshot? {
+        do {
+            guard let raw = try readKeychainValue() else {
+                return readLocalFileCredentials(homeDirectory: homeDirectory)
+            }
+            return try parseCredentialPayload(decodeGoKeyringValue(raw))
+        } catch { return nil }
+    }
+
+    // `/usr/bin/security` returns errSecItemNotFound (-25300) in the low byte of its exit status.
+    private static let itemNotFound: Int32 = 44
+
+    private static func readKeychainValue() throws -> String? {
         let res = SystemOps.runProcess("/usr/bin/security", arguments: [
-            "find-generic-password",
-            "-s", keychainService,
-            "-a", keychainAccount,
-            "-w"
+            "find-generic-password", "-s", keychainService, "-a", keychainAccount, "-w"
         ], timeout: 5)
-        guard res.exitCode == 0 else { return nil }
-        let secret = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-        return secret.isEmpty ? nil : secret
+        if res.exitCode == itemNotFound { return nil }
+        guard res.exitCode == 0, !res.stdout.isEmpty else {
+            throw CLICredentialError.securityFailed("Could not read CLI credential (exit \(res.exitCode))")
+        }
+        // Remove only the newline printed by `security`, never trim malformed input into a valid secret.
+        let raw = res.stdout.hasSuffix("\n") ? String(res.stdout.dropLast()) : res.stdout
+        guard !raw.isEmpty else { throw CLICredentialError.invalidPayload("Empty CLI credential") }
+        return raw
+    }
+
+    /// Best-effort read for display only. For mutations use `snapshotKeychainSecret` under the lock.
+    public static func readRawKeychainSecret() -> String? {
+        try? readKeychainValue()
+    }
+
+    /// Returns nil only for a missing item. Never stage over an unreadable or unrestorable value.
+    public static func snapshotKeychainSecret() throws -> String? {
+        guard let raw = try readKeychainValue() else { return nil }
+        _ = try validatedUpdateCommand(for: raw)
+        return raw
+    }
+
+    public static func restoreKeychainSecret(_ secret: String?) throws {
+        if let secret {
+            try writeKeychainOnly(encodedValue: secret)
+            return
+        }
+        let res = SystemOps.runProcess("/usr/bin/security", arguments: [
+            "delete-generic-password", "-s", keychainService, "-a", keychainAccount
+        ])
+        guard res.exitCode == 0 || res.exitCode == itemNotFound, try readKeychainValue() == nil else {
+            throw CLICredentialError.securityFailed("Could not restore the absence of the CLI credential")
+        }
+    }
+
+    private static func validatedUpdateCommand(for encodedValue: String) throws -> String {
+        let cmd = buildSecurityUpdateCommand(encodedValue: encodedValue)
+        guard !cmd.isEmpty, let decoded = try? decodeGoKeyringValue(encodedValue),
+              (try? parseCredentialPayload(decoded)) != nil else {
+            throw CLICredentialError.invalidPayload("Expected a go-keyring CLI credential")
+        }
+        return cmd
     }
 
     /// Updates ONLY the macOS Keychain item (`service="gemini"`, `account="antigravity"`) without touching
     /// `~/.gemini/antigravity-cli/antigravity-oauth-token` (so open `agy-pty` sessions are never disrupted).
     public static func writeKeychainOnly(encodedValue: String) throws {
-        let cmd = buildSecurityUpdateCommand(encodedValue: encodedValue)
-        var res = SystemOps.runProcess("/usr/bin/security", arguments: ["-i"], stdin: Data(cmd.utf8), timeout: 15)
-        if res.exitCode != 0 {
-            let recreateCmd =
-                "delete-generic-password -s \(keychainService) -a \(keychainAccount)\n"
-                + "add-generic-password -s \(keychainService) -a \(keychainAccount) -w \(encodedValue)\n"
-            res = SystemOps.runProcess("/usr/bin/security", arguments: ["-i"], stdin: Data(recreateCmd.utf8), timeout: 15)
-        }
-        if res.exitCode != 0 {
-            let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
-            throw CLICredentialError.securityFailed(errText.isEmpty ? "security -i exited with \(res.exitCode)" : errText)
+        let cmd = try validatedUpdateCommand(for: encodedValue)
+        let res = SystemOps.runProcess("/usr/bin/security", arguments: ["-i"], stdin: Data(cmd.utf8), timeout: 15)
+        // Interactive mode can exit successfully after a command failed. Do not retry by deleting
+        // the original item and never include interactive output (potentially the secret) in errors.
+        guard res.exitCode == 0, try readKeychainValue() == encodedValue else {
+            throw CLICredentialError.securityFailed("Could not verify CLI credential update (exit \(res.exitCode))")
         }
     }
 
@@ -255,20 +326,10 @@ public enum CLICredentialStore {
 
     /// Serializes macOS Keychain updates and transient `agy-pool` startup handshakes across all processes
     /// (`Open AGManager` GUI, `agy-pty`, and concurrent `agy-pool` invocations).
-    public static func withKeychainLock<T>(_ body: () throws -> T) rethrows -> T {
-        let dir = SystemOps.appSupportDirectory
-        try? FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
-        let fd = open(keychainLockFileURL.path, O_CREAT | O_RDWR, 0o600)
-        if fd >= 0 {
-            _ = flock(fd, LOCK_EX)
-        }
-        defer {
-            if fd >= 0 {
-                _ = flock(fd, LOCK_UN)
-                close(fd)
-            }
-        }
-        return try body()
+    public static func withKeychainLock<T>(_ body: () throws -> T) throws -> T {
+        // StoreLock appends .lock; retain the same lock inode as older clients.
+        let lock = try StoreLock(keychainLockFileURL.deletingPathExtension())
+        return try withExtendedLifetime(lock) { try body() }
     }
 
     public static func switchActiveCLIAccount(
@@ -276,8 +337,25 @@ public enum CLICredentialStore {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         try withKeychainLock {
-            try writeKeychainOnly(token: account.token)
-            try syncLocalFiles(account: account, homeDirectory: homeDirectory)
+            let original = try snapshotKeychainSecret()
+            try syncLocalFiles(account: account, homeDirectory: homeDirectory) { payload in
+                let staged = encodeGoKeyringValue(payload)
+                do {
+                    try writeKeychainOnly(encodedValue: staged)
+                } catch {
+                    do {
+                        let current = try readKeychainValue()
+                        if current != original {
+                            // A login outside our lock must not be deleted or overwritten on rollback.
+                            guard current == staged else { throw POSIXError(.EBUSY) }
+                            try restoreKeychainSecret(original)
+                        }
+                    } catch {
+                        throw CLICredentialError.securityFailed("CLI credential update and Keychain rollback failed")
+                    }
+                    throw error
+                }
+            }
         }
     }
 }

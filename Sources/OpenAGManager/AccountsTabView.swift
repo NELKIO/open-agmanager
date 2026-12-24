@@ -44,8 +44,7 @@ struct AccountsTabView: View {
                                 onUseOnlyThis: { engine.useOnlyAccount(id: account.id) },
                                 onEnableAll: { engine.enableAllAccounts() },
                                 onCopyRefreshToken: {
-                                    NSPasteboard.general.clearContents()
-                                    NSPasteboard.general.setString(account.token.refreshToken, forType: .string)
+                                    NSPasteboard.general.copyConcealed(account.token.refreshToken)
                                 },
                                 onOpenVerification: {
                                     Task { await engine.handleFreshVerification(for: account.id, openInBrowser: true) }

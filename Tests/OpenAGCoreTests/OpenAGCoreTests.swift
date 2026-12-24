@@ -364,6 +364,8 @@ struct OpenAGCoreTests {
         let (_, favResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(p1)/favicon.ico")!)
         #expect((favResp as? HTTPURLResponse)?.statusCode == 404)
 
+        let (_, wrongState) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(p1)/oauth-callback?error=denied&state=wrong")!)
+        #expect((wrongState as? HTTPURLResponse)?.statusCode == 400)
         let (_, okResp) = try await URLSession.shared.data(from: URL(string: "http://127.0.0.1:\(p1)/oauth-callback?code=after_fav_99&state=\(s1)")!)
         #expect((okResp as? HTTPURLResponse)?.statusCode == 200)
         let code = try await codeTask
@@ -378,7 +380,7 @@ struct OpenAGCoreTests {
         try await Task.sleep(nanoseconds: 50_000_000)
 
         let (errHTMLData, errResp) = try await URLSession.shared.data(
-            from: URL(string: "http://127.0.0.1:\(p2)/oauth-callback?error=%3Cscript%3Ealert(1)%3C/script%3E")!
+            from: URL(string: "http://127.0.0.1:\(p2)/oauth-callback?state=\(server2.state)&error=%3Cscript%3Ealert(1)%3C/script%3E")!
         )
         #expect((errResp as? HTTPURLResponse)?.statusCode == 400)
         let errHTML = String(data: errHTMLData, encoding: .utf8) ?? ""
@@ -664,7 +666,7 @@ struct OpenAGCoreTests {
         ], resolvedModel: "gpt-6.2-sol")
         let reasoning62 = codexHigh["reasoning"] as? [String: Any]
         #expect((reasoning62?["effort"] as? String) == "xhigh")
-        #expect((reasoning62?["summary"] as? String) == "auto")
+        #expect(reasoning62?["summary"] == nil)
 
         #expect(CodexTranslators.resolveReasoningEffort("max", model: "gpt-6.2-sol") == "max")
         #expect(CodexTranslators.resolveReasoningEffort("max", model: "gpt-5.4") == "xhigh")
@@ -2560,6 +2562,160 @@ struct OpenAGCoreTests {
         }
     }
 
+    @Test("Codex WAF responses never rotate accounts or mutate quota")
+    func codexWAF() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
+        for id in ["waf", "standby"] {
+            let auth = CodexAuthData(accessToken: UUID().uuidString, refreshToken: "", expiresAt: Int64(Date().timeIntervalSince1970) + 3600, accountId: id)
+            try store.upsertAccount(auth: auth, quota: CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 10))
+        }
+        #expect(CodexAuthStore.parseWhamUsageJSON(Data("{}".utf8)) == nil)
+        let before = store.loadAccounts()
+        let upstream = MockCodexFailoverUpstreamServer()
+        let port = try upstream.start()
+        defer { upstream.stop() }
+        let proxy = LocalProxyServer(config: ProxyConfig(port: 0, defaultTargetId: ProxyConfig.codexTargetId, antigravityEnabled: false, codexEnabled: true), codexStore: store, codexResponsesURL: URL(string: "http://127.0.0.1:\(port)/codex/responses")!)
+        try proxy.start(port: 0)
+        defer { proxy.stop() }
+        var req = URLRequest(url: URL(string: "http://127.0.0.1:\(proxy.activePort)/v1/messages")!)
+        req.httpMethod = "POST"
+        req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        req.httpBody = Data(#"{"model":"gpt-6.3-astra","messages":[{"role":"user","content":"test"}]}"#.utf8)
+        let (_, resp) = try await URLSession.shared.data(for: req)
+        #expect((resp as? HTTPURLResponse)?.statusCode == 403)
+        #expect(upstream.seenAccountIds == ["waf"])
+        #expect(store.loadAccounts() == before)
+        #expect(store.activeAccountId() == "waf")
+        for status in [402, 403, 429] {
+            #expect(!CodexAuthStore.isUsageLimit(status: status, body: Data(#"{"error":{"type":"rate_limit_error"}}"#.utf8), headers: ["retry-after": "15"]))
+            #expect(CodexAuthStore.isUsageLimit(status: status, body: Data(#"{"error":{"code":"usage_limit_reached"}}"#.utf8), headers: [:]))
+        }
+    }
+
+    @Test("Codex sticky state, revocation and independent windows survive out-of-order results")
+    func codexStateIsolation() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
+        let now: Int64 = 10_000
+        let healthy = CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 5, secondaryUsedPercent: 3, secondaryResetAt: now + 6000, lastUpdated: now)
+        for id in ["first", "second", "free"] {
+            let auth = CodexAuthData(accessToken: UUID().uuidString, refreshToken: "", accountId: id)
+            try store.upsertAccount(auth: auth, quota: id == "free" ? CodexQuotaSnapshot(planType: "free") : healthy)
+        }
+        store.recordSuccess(accountId: "free", now: now)
+        store.recordSuccess(accountId: "second", now: now)
+        #expect(store.activeAccountId() == "first")
+        store.recordRateLimit(accountId: "first", resetAt: now + 90, error: "limit", now: now)
+        store.recordSuccess(accountId: "first", quotaUpdate: healthy, now: now + 1)
+        let blocked = try #require(store.loadAccounts().first)
+        #expect(blocked.lastError == "limit")
+        #expect(blocked.isQuotaExhausted(now: now + 1))
+        #expect(!blocked.isQuotaExhausted(now: now + 91))
+        #expect(store.activeAccountId() == "second")
+        store.recordAuthError(accountId: "second", error: "token_revoked")
+        store.recordSuccess(accountId: "second", quotaUpdate: healthy, now: now + 2)
+        store.updateQuota(accountId: "second", quota: healthy, now: now + 3)
+        #expect(store.loadAccounts().first(where: { $0.id == "second" })?.isAuthRevoked == true)
+        let pool = dir.appendingPathComponent("codex_accounts.json")
+        let bad = Data("{".utf8)
+        try bad.write(to: pool)
+        #expect(throws: Error.self) { try store.removeAccount(id: "first") }
+        #expect(try Data(contentsOf: pool) == bad)
+    }
+
+    @Test("Codex reasoning summary is opt-in in both translators")
+    func codexSummaryOptions() {
+        for option in ["auto", "concise", "detailed", "none", ""] {
+            let body: [String: Any] = ["messages": [], "reasoning": ["summary": option]]
+            let model = "gpt-6.3-astra"
+            for payload in [CodexTranslators.anthropicToCodexResponses(body, resolvedModel: model), CodexTranslators.openAIToCodexResponses(body, resolvedModel: model)] {
+                let requested = (payload["reasoning"] as? [String: String])?["summary"]
+                #expect(requested == (["none", ""].contains(option) ? nil : option))
+            }
+        }
+    }
+
+    @Test("Account refresh cannot overwrite reimport; corrupt vault, stats, Pi or rc are not replaced")
+    func defensivePersistence() throws {
+        let fm = FileManager.default
+        let dir = fm.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? fm.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("accounts.json")
+        let store = AccountStore(fileURL: file)
+        let old = ManagedAccount(email: "fixture@example.invalid", token: OAuthTokenData(accessToken: UUID().uuidString, refreshToken: UUID().uuidString))
+        try store.upsert(old)
+        let replacement = UUID().uuidString
+        _ = try store.importNamedEntries([.init(email: old.email, name: nil, refreshToken: replacement)])
+        try store.mergeExisting([old])
+        let current = try store.updateToken(accountId: old.id, email: old.email, token: old.token)
+        #expect(current.accounts.first?.token.refreshToken == replacement)
+        #expect(current.accounts.first?.token.accessToken.isEmpty == true)
+        let vaultURL = dir.appendingPathComponent("vault.json")
+        let vault = CodexVaultStore(fileURL: vaultURL)
+        let bad = Data([0xff, 0x7b])
+        try bad.write(to: vaultURL)
+        #expect(throws: Error.self) { try vault.remove(email: old.email) }
+        #expect(throws: Error.self) { try vault.upsert(CodexLoginCredential(email: old.email, password: "")) }
+        #expect(try Data(contentsOf: vaultURL) == bad)
+        let stats = UsageStatsStore(fileURL: vaultURL)
+        #expect(throws: Error.self) { try stats.save(UsageStatsDatabase()) }
+        let rc = dir.appendingPathComponent(".zshrc")
+        try bad.write(to: rc)
+        let bin = dir.appendingPathComponent("bin")
+        #expect(throws: Error.self) { try CLIShellWrapperInstaller.install(rcFile: rc, localBinDir: bin) }
+        #expect(try Data(contentsOf: rc) == bad)
+        try SystemOps.atomicReplace(path: rc.path, data: Data("# test\n".utf8), mode: 0o600)
+        try CLIShellWrapperInstaller.install(helperPath: "/tmp/a'b", rcFile: rc, localBinDir: bin)
+        let mode = try fm.attributesOfItem(atPath: rc.path)[.posixPermissions] as? NSNumber
+        #expect(mode?.intValue == 0o600)
+        let models = dir.appendingPathComponent(".pi/agent/models.json")
+        try fm.createDirectory(at: models.deletingLastPathComponent(), withIntermediateDirectories: true)
+        try bad.write(to: models)
+        #expect(throws: Error.self) { try ClientConfigHelper.applyToPi(baseURL: "http://localhost", apiKey: "", defaultModel: "", models: [], homeDirectory: dir) }
+        #expect(try Data(contentsOf: models) == bad)
+        let gate = file.appendingPathExtension("lock")
+        try fm.removeItem(at: gate)
+        try fm.createSymbolicLink(at: gate, withDestinationURL: vaultURL)
+        #expect(throws: Error.self) { try store.delete(id: old.id) }
+    }
+
+    @Test("Pool keeps completed refreshes at timeout and preserves the option terminator")
+    func partialPoolResults() throws {
+        let accounts = ["fast", "slow"].map { id in
+            ManagedAccount(id: id, email: "\(id)@example.invalid", token: OAuthTokenData(accessToken: UUID().uuidString, refreshToken: UUID().uuidString), lastUsed: 42)
+        }
+        let result = AGYPoolRefresh.collect(accounts, timeout: 1) { account in
+            if account.id == "slow" { try? await Task.sleep(nanoseconds: 10_000_000_000) }
+            return account
+        }
+        #expect(result.map(\.id) == ["fast"])
+        #expect(result.first?.lastUsed == 42)
+        let args = AGYPoolSelector.prepareAgyArguments(from: ["--", "--quiet", "-m", "literal"])
+        #expect(args.agyArgs == ["--", "--quiet", "-m", "literal"])
+        #expect(!args.quietMeta)
+        #expect(args.modelHint == nil)
+        let picked = try AGYPoolSelector.selectAccount(selector: "auto", from: [accounts[0]]).get()
+        #expect(picked.id == "fast")
+    }
+
+    @Test("CLI option boundaries, Keychain framing, profile collision and boolean expiry")
+    func cliAndOAuthGuards() throws {
+        let args = ["--agent", "--mode=fake", "--add-dir", "--resume=bad", "--", "--model", "ignored", "-i"]
+        #expect(CLIWrapperArgBuilder.extractMode(from: args) == nil)
+        #expect(CLIWrapperArgBuilder.extractExplicitConversationId(from: args) == nil)
+        #expect(CLIWrapperArgBuilder.extractModelAndEffort(from: args).model == nil)
+        #expect(!CLIWrapperArgBuilder.hasPromptFlag(args))
+        let resumed = CLIWrapperArgBuilder.buildResumeArguments(originalArgs: args, conversationId: "ok", autoContinuePrompt: nil, overrideMode: "plan")
+        #expect(resumed == Array(args.prefix(4)) + ["--mode", "plan", "--resume", "ok"] + Array(args.dropFirst(4)))
+        #expect(CLICredentialStore.buildSecurityUpdateCommand(encodedValue: "go-keyring-base64:QQ==\nextra").isEmpty)
+        #expect(CodexBrowserProfileManager.sanitizedProfileFolderName(for: "a/b") != CodexBrowserProfileManager.sanitizedProfileFolderName(for: "a_b"))
+        let body = try JSONSerialization.data(withJSONObject: ["access_token": UUID().uuidString, "expires_in": true])
+        #expect(throws: Error.self) { try GoogleAPIClient.parseTokenResponse(body, fallbackRefreshToken: UUID().uuidString) }
+    }
+
     @Test("Codex multi-account pool: PKCE S256, wham/usage & header parsing, sticky ranking, and live HTTP 429 failover")
     func codexMultiAccountPoolFailoverAndPKCE() async throws {
         // 1. RFC 7636 PKCE S256 vector & authorize URL parameters
@@ -2757,6 +2913,7 @@ struct OpenAGCoreTests {
         let otherStore = CodexAuthStore(fileURL: importDir.appendingPathComponent("codex_auth.json"), homeDirectory: importDir)
         let importedAccounts = try otherStore.importAccounts(from: batchExport)
         #expect(importedAccounts.count == 2)
+        #expect(importedAccounts.allSatisfy { $0.normalizedPlan == "PLUS" })
         #expect(otherStore.loadAccounts().count == 2)
 
         // 10. Offline RFC 6238 TOTP 2FA generator (official RFC 6238 SHA-1 test vector: "12345678901234567890" -> GEZDGNBVGY3TQOJQGEZDGNBVGY3TQOJQ)
@@ -2988,7 +3145,7 @@ struct OpenAGCoreTests {
         #expect(out2.contains("4096"))
 
         let captured = mockUpstream.capturedRequests
-        #expect(captured.count == 2)
+        try #require(captured.count == 2)
         #expect(!captured[0].sessionId.isEmpty)
         #expect(captured[0].sessionId == captured[1].sessionId)
         #expect(captured[0].promptCacheKey == captured[0].sessionId)
@@ -3254,6 +3411,12 @@ private final class MockCodexFailoverUpstreamServer: @unchecked Sendable {
             }
             lock.withLock { _seenAccountIds.append(acctId) }
 
+            if acctId == "waf" {
+                let html = "<html>blocked</html>"
+                let resp = "HTTP/1.1 403 Forbidden\r\nContent-Type: text/html\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
+                _ = resp.withCString { Darwin.send(fd, $0, strlen($0), 0) }
+                return
+            }
             if acctId == "acct-1" {
                 let errBody = "{\"error\":{\"type\":\"usage_limit_reached\",\"message\":\"You have reached your usage limit\",\"resets_in_seconds\":3600}}"
                 let resp = "HTTP/1.1 429 Too Many Requests\r\nContent-Type: application/json\r\nx-codex-primary-used-percent: 100\r\nx-codex-primary-reset-after-seconds: 3600\r\nx-codex-plan-type: plus\r\nContent-Length: \(errBody.utf8.count)\r\nConnection: close\r\n\r\n\(errBody)"

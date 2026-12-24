@@ -262,6 +262,40 @@ public enum AGYPoolLeaseStore {
     }
 }
 
+/// Synchronous CLI callers need a bounded wait, not a task group that waits for the slowest account.
+public enum AGYPoolRefresh {
+    private final class Results: @unchecked Sendable {
+        private let lock = NSLock()
+        private var completed: [ManagedAccount] = []
+
+        func append(_ account: ManagedAccount) { lock.withLock { completed.append(account) } }
+        func snapshot() -> [ManagedAccount] { lock.withLock { completed } }
+    }
+
+    public static func collect(
+        _ accounts: [ManagedAccount],
+        timeout: TimeInterval,
+        refresh: @escaping @Sendable (ManagedAccount) async -> ManagedAccount?
+    ) -> [ManagedAccount] {
+        guard !accounts.isEmpty else { return [] }
+        let results = Results()
+        let done = DispatchSemaphore(value: 0)
+        let task = Task.detached(priority: .userInitiated) {
+            defer { done.signal() }
+            await withTaskGroup(of: Void.self) { group in
+                for account in accounts {
+                    group.addTask {
+                        guard !Task.isCancelled, let updated = await refresh(account), !Task.isCancelled else { return }
+                        results.append(updated)
+                    }
+                }
+            }
+        }
+        if done.wait(timeout: .now() + timeout) == .timedOut { task.cancel() }
+        return results.snapshot()
+    }
+}
+
 /// Account picker & model alias normalizer for `agy-pool`.
 public enum AGYPoolSelector {
     /// Resolves short aliases (`neon`, `neon-xhigh`, `hydro`, `carbon`, `opus`, `sonnet`) into real `agy --model` IDs.
@@ -359,21 +393,11 @@ public enum AGYPoolSelector {
         let passthroughValuedFlags = CLIWrapperArgBuilder.valuedFlags.subtracting(["--model", "--effort"])
 
         var i = 0
-        var afterDoubleDash = false
         while i < rawArgs.count {
             let a = rawArgs[i]
-            if afterDoubleDash {
-                passthrough.append(a)
-                i += 1
-                continue
-            }
             if a == "--" {
-                afterDoubleDash = true
-                if !passthrough.isEmpty {
-                    passthrough.append(a)
-                }
-                i += 1
-                continue
+                passthrough.append(contentsOf: rawArgs[i...])
+                break
             }
             if a == "--quiet" || a == "-q" {
                 quietMeta = true
@@ -476,8 +500,10 @@ public enum AGYPoolSelector {
             }
 
             let ranked = AccountRotation.rankedHealthyAccounts(pool, modelHint: modelHint)
-                .filter { $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0 }
-            let spread = ranked.sorted { a, b in
+            let available = ranked.filter { $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0 }
+            // A newly imported account may not have a quota snapshot yet. Never treat a known zero as unknown.
+            let candidates = available.isEmpty ? ranked.filter { $0.quota == nil } : available
+            let spread = candidates.sorted { a, b in
                 let ta = tierBand(a), tb = tierBand(b)
                 if ta != tb { return ta > tb }
                 let la = activeLeaseCounts[a.id, default: 0]

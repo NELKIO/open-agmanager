@@ -1601,7 +1601,8 @@ private struct CodexVaultSheetView: View {
                         .textFieldStyle(.roundedBorder)
                         .font(.system(size: 11, design: .monospaced))
                     if let url = URL(string: emailCodeURL.trimmingCharacters(in: .whitespacesAndNewlines)),
-                       !emailCodeURL.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                       ["https", "http"].contains(url.scheme?.lowercased() ?? ""),
+                       url.host?.isEmpty == false, url.user == nil, url.password == nil {
                         Button("Open") {
                             NSWorkspace.shared.open(url)
                         }
@@ -1612,9 +1613,9 @@ private struct CodexVaultSheetView: View {
             }
 
             HStack {
-                if existing != nil {
+                if let existing {
                     Button("Delete Vault Entry", role: .destructive) {
-                        onDelete(email)
+                        onDelete(existing.email)
                         dismiss()
                     }
                     .buttonStyle(.bordered)
@@ -1640,8 +1641,7 @@ private struct CodexVaultSheetView: View {
     }
 
     private func copyValue(_ value: String, tag: String) {
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(value, forType: .string)
+        NSPasteboard.general.copyConcealed(value)
         copiedTag = tag
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             if copiedTag == tag { copiedTag = nil }

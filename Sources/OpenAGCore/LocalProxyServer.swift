@@ -1554,7 +1554,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                             continue
                         }
                         let errStr = String(data: initialErrData, encoding: .utf8) ?? "Codex HTTP 401"
-                        codexStore.recordAuthError(accountId: candidate.id, error: errStr)
+                        codexStore.recordAuthError(accountId: candidate.id, error: "HTTP 401: " + errStr, expectedAccessToken: auth.accessToken)
                         onCodexAccountsChanged?()
                         lastStatus = 401
                         lastErrorMsg = errStr
@@ -1570,6 +1570,14 @@ public final class LocalProxyServer: @unchecked Sendable {
                     if status == 429 || status == 402 || status == 403 {
                         let errData = await Self.collectErrorBody(from: stream)
                         let errStr = String(data: errData, encoding: .utf8) ?? "Codex HTTP \(status)"
+                        guard CodexAuthStore.isUsageLimit(status: status, body: errData, headers: respHeaders) else {
+                            // WAF challenges and transient throttles are not evidence of account exhaustion.
+                            let message = errStr.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<")
+                                ? "Codex HTTP \(status) (upstream HTML response)" : String(errStr.prefix(400))
+                            await writeErrorJSON(to: client, status: status, message: message, isAnthropic: isAnthropic)
+                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: status, startTime: startTime, error: String(message.prefix(120)))
+                            return
+                        }
                         let resetAt = CodexAuthStore.parseRateLimitErrorResetAt(body: errData, headers: respHeaders)
                         codexStore.recordRateLimit(
                             accountId: candidate.id,

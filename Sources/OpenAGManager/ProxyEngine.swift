@@ -118,9 +118,7 @@ final class ProxyEngine: ObservableObject {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.shutdownForAppTermination()
-                }
+                MainActor.assumeIsolated { self?.shutdownForAppTermination() }
             }
         }
     }
@@ -388,9 +386,8 @@ final class ProxyEngine: ObservableObject {
             } catch {
                 flashBanner(error.localizedDescription, isError: true)
                 logSink(.error, error.localizedDescription)
-                if openBrowser {
-                    NSWorkspace.shared.open(pkce.authorizeURL)
-                }
+                cancelCodexSignIn()
+                return
             }
         } else if openBrowser {
             NSWorkspace.shared.open(pkce.authorizeURL)
@@ -399,19 +396,31 @@ final class ProxyEngine: ObservableObject {
         codexSignInTask = Task { @MainActor [weak self] in
             guard let self else { return }
             defer {
-                self.codexOAuthServer = nil
-                self.codexSignInURL = nil
-                self.isSigningInCodex = false
-                self.codexSignInTask = nil
+                oauthServer.stop()
+                if self.codexOAuthServer === oauthServer {
+                    self.codexOAuthServer = nil
+                    self.codexSignInURL = nil
+                    self.isSigningInCodex = false
+                    self.codexSignInTask = nil
+                }
             }
             do {
                 let code = try await oauthServer.waitForCode(timeoutSeconds: 240)
+                guard !Task.isCancelled, self.codexOAuthServer === oauthServer else { return }
                 self.logSink(.step, "Exchanging ChatGPT OAuth code…")
                 let auth = try await CodexAuthStore.exchangeOAuthCode(
                     code: code,
                     codeVerifier: pkce.codeVerifier,
                     redirectURI: pkce.redirectURI
                 )
+                guard !Task.isCancelled, self.codexOAuthServer === oauthServer else { return }
+                if let profileId = isolatedProfileAccountId {
+                    guard let expected = self.codexAccounts.first(where: { $0.id == profileId }),
+                          expected.matchesIdentity(of: auth) else {
+                        self.flashBanner("Signed-in account does not match the isolated profile", isError: true)
+                        return
+                    }
+                }
                 let saved = try self.codexStore.upsertAccount(
                     auth: auth,
                     quota: nil,
@@ -419,6 +428,7 @@ final class ProxyEngine: ObservableObject {
                 )
                 self.syncCodexAccountsFromStore()
                 _ = try? await self.codexStore.fetchUsage(forAccountId: saved.id)
+                guard !Task.isCancelled, self.codexOAuthServer === oauthServer else { return }
                 self.syncCodexAccountsFromStore()
                 let updatedAccount = self.codexAccounts.first(where: { $0.id == saved.id }) ?? saved
                 let label = updatedAccount.displayEmail
@@ -428,6 +438,7 @@ final class ProxyEngine: ObservableObject {
             } catch OAuthLoopbackError.cancelled {
                 self.logSink(.info, "ChatGPT OAuth sign-in cancelled")
             } catch {
+                guard !Task.isCancelled, self.codexOAuthServer === oauthServer else { return }
                 self.flashBanner("ChatGPT sign-in failed: \(error.localizedDescription)", isError: true)
                 self.logSink(.error, "ChatGPT OAuth failed: \(error.localizedDescription)")
             }
@@ -582,8 +593,7 @@ final class ProxyEngine: ObservableObject {
         do {
             let data = try CodexAuthStore.exportSingleAccountJSON(acc)
             guard let text = String(data: data, encoding: .utf8) else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            NSPasteboard.general.copyConcealed(text)
             flashBanner("Copied \(acc.displayEmail) JSON (paste into Open AGManager or ~/.codex/auth.json)")
             logSink(.info, "Copied portable Codex token JSON for \(acc.displayEmail)")
         } catch {
@@ -608,8 +618,7 @@ final class ProxyEngine: ObservableObject {
         do {
             let data = try codexStore.exportAllAccountsJSON()
             guard let text = String(data: data, encoding: .utf8) else { return }
-            NSPasteboard.general.clearContents()
-            NSPasteboard.general.setString(text, forType: .string)
+            NSPasteboard.general.copyConcealed(text)
             flashBanner("Copied \(codexAccounts.count) ChatGPT account(s) JSON to clipboard")
             logSink(.info, "Copied portable Codex batch JSON (\(codexAccounts.count) account(s))")
         } catch {

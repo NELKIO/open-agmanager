@@ -118,35 +118,25 @@ public final class CodexVaultStore: @unchecked Sendable {
     }
 
     public func loadAll() -> [CodexLoginCredential] {
-        lock.withLock { readLocked() }
+        (try? withVaultLock { try readLocked() }) ?? []
     }
 
     public func credential(forEmail email: String?) -> CodexLoginCredential? {
         guard let email = email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else {
             return nil
         }
-        return lock.withLock {
-            readLocked().first(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame })
-        }
+        return loadAll().first(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame })
     }
 
     public func upsert(_ cred: CodexLoginCredential) throws {
-        try lock.withLock {
-            var all = readLocked()
-            if let idx = all.firstIndex(where: { $0.email.caseInsensitiveCompare(cred.email) == .orderedSame }) {
-                all[idx] = cred
-            } else {
-                all.append(cred)
-            }
-            try writeLocked(all)
-        }
+        try upsertMany([cred])
     }
 
     @discardableResult
     public func upsertMany(_ creds: [CodexLoginCredential]) throws -> Int {
         guard !creds.isEmpty else { return 0 }
-        return try lock.withLock {
-            var all = readLocked()
+        return try withVaultLock {
+            var all = try readLocked()
             for cred in creds {
                 if let idx = all.firstIndex(where: { $0.email.caseInsensitiveCompare(cred.email) == .orderedSame }) {
                     all[idx] = cred
@@ -160,8 +150,8 @@ public final class CodexVaultStore: @unchecked Sendable {
     }
 
     public func remove(email: String) throws {
-        try lock.withLock {
-            var all = readLocked()
+        try withVaultLock {
+            var all = try readLocked()
             all.removeAll { $0.email.caseInsensitiveCompare(email) == .orderedSame }
             try writeLocked(all)
         }
@@ -196,12 +186,21 @@ public final class CodexVaultStore: @unchecked Sendable {
         return parsed
     }
 
-    private func readLocked() -> [CodexLoginCredential] {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([CodexLoginCredential].self, from: data) else {
-            return []
+    private func withVaultLock<T>(_ body: () throws -> T) throws -> T {
+        try lock.withLock {
+            let gate = try StoreLock(fileURL)
+            return try withExtendedLifetime(gate, body)
         }
-        return decoded
+    }
+
+    private func readLocked() throws -> [CodexLoginCredential] {
+        var info = stat()
+        guard lstat(fileURL.path, &info) == 0 else {
+            if errno == ENOENT { return [] }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
+        return try JSONDecoder().decode([CodexLoginCredential].self, from: Data(contentsOf: fileURL))
     }
 
     private func writeLocked(_ creds: [CodexLoginCredential]) throws {
@@ -253,10 +252,11 @@ public enum CodexBrowserProfileManager {
     }
 
     public static func sanitizedProfileFolderName(for accountId: String) -> String {
-        let allowed = CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "-_"))
-        let cleaned = accountId.unicodeScalars.map { allowed.contains($0) ? Character($0) : "_" }
-        let result = String(cleaned).trimmingCharacters(in: CharacterSet(charactersIn: "_"))
-        return result.isEmpty ? "account" : result
+        // Keep ordinary lowercase IDs in place. Avoid case-folding collisions on APFS.
+        if accountId.range(of: "^[a-z0-9][a-z0-9_-]{0,127}\\z", options: .regularExpression) != nil {
+            return accountId
+        }
+        return "id." + SHA256.hash(data: Data(accountId.utf8)).map { String(format: "%02x", $0) }.joined()
     }
 
     public static func profileDirectory(
@@ -298,8 +298,13 @@ public enum CodexBrowserProfileManager {
         }
         let fm = FileManager.default
         let profileDir = profileDirectory(for: accountId, rootURL: rootURL)
-        try fm.createDirectory(at: rootURL, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-        try fm.createDirectory(at: profileDir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+        for dir in [rootURL, profileDir] {
+            try fm.createDirectory(at: dir, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let fd = open(dir.path, O_RDONLY | O_CLOEXEC | O_DIRECTORY | O_NOFOLLOW)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(fd) }
+            guard fchmod(fd, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
 
         let proc = Process()
         proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")

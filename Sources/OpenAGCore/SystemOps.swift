@@ -354,20 +354,18 @@ public enum SystemOps {
             var written = 0
             while written < data.count {
                 let n = Darwin.write(fd, base.advanced(by: written), data.count - written)
-                if n < 0 {
-                    if errno == EINTR { continue }
-                    writeError = errno
+                if n <= 0 {
+                    if n < 0 && errno == EINTR { continue }
+                    writeError = n == 0 ? EIO : errno
                     break
                 }
                 written += n
             }
         }
 
-        fchmod(fd, targetMode)
-        if writeError == 0 {
-            fsync(fd)
-        }
-        close(fd)
+        if writeError == 0 && fchmod(fd, targetMode) != 0 { writeError = errno }
+        if writeError == 0 && fsync(fd) != 0 { writeError = errno }
+        if close(fd) != 0 && writeError == 0 { writeError = errno }
 
         if writeError != 0 {
             try? FileManager.default.removeItem(at: tmpURL)
@@ -421,8 +419,14 @@ public enum SystemOps {
         if !didCheckAppSupportMigration {
             didCheckAppSupportMigration = true
             let fm = FileManager.default
-            if !fm.fileExists(atPath: target.path), fm.fileExists(atPath: legacy.path) {
-                try? fm.createDirectory(at: target, withIntermediateDirectories: true)
+            let migrate = !fm.fileExists(atPath: target.path) && fm.fileExists(atPath: legacy.path)
+            try? fm.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
+            let fd = open(target.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            if fd >= 0 {
+                _ = fchmod(fd, 0o700)
+                close(fd)
+            }
+            if migrate && fd >= 0 {
                 if let items = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil) {
                     for src in items {
                         let dst = target.appendingPathComponent(src.lastPathComponent)

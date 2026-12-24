@@ -1,7 +1,7 @@
+import Darwin
 import Foundation
 
 public struct AccountStore: Sendable {
-    private static let ioLock = NSRecursiveLock()
     public let fileURL: URL
 
     public static var defaultFileURL: URL {
@@ -15,15 +15,13 @@ public struct AccountStore: Sendable {
     /// Loads the database, returning an empty database ONLY if the file does not exist.
     /// Throws on read or JSON decode errors so mutating operations never silently wipe `accounts.json`.
     private func loadOrThrowUnlocked() throws -> AccountsDatabase {
-        guard FileManager.default.fileExists(atPath: fileURL.path) else {
-            return AccountsDatabase()
+        var info = stat()
+        guard lstat(fileURL.path, &info) == 0 else {
+            if errno == ENOENT { return AccountsDatabase() }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
         let data = try Data(contentsOf: fileURL)
         return try JSONDecoder().decode(AccountsDatabase.self, from: data)
-    }
-
-    private func loadUnlocked() -> AccountsDatabase {
-        (try? loadOrThrowUnlocked()) ?? AccountsDatabase()
     }
 
     private func saveUnlocked(_ db: AccountsDatabase) throws {
@@ -33,15 +31,22 @@ public struct AccountStore: Sendable {
         try SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
     }
 
+    /// Best-effort read for compatibility. Use loadChecked() when an empty result drives a decision.
     public func load() -> AccountsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
-        return loadUnlocked()
+        (try? loadChecked()) ?? AccountsDatabase()
     }
 
+    public func loadChecked() throws -> AccountsDatabase {
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
+        return try loadOrThrowUnlocked()
+    }
+
+    /// Full replacement, not a read-modify-write operation. Use mergeExisting for refresh results.
     public func save(_ db: AccountsDatabase) throws {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
+        _ = try loadOrThrowUnlocked()
         try saveUnlocked(db)
     }
 
@@ -53,8 +58,8 @@ public struct AccountStore: Sendable {
     /// Atomically merges multiple account updates with a single disk read and a single fsync+rename write.
     @discardableResult
     public func upsertMany(_ accounts: [ManagedAccount]) throws -> AccountsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         for account in accounts {
             let key = account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
@@ -74,30 +79,39 @@ public struct AccountStore: Sendable {
         return db
     }
 
-    /// Atomically updates ONLY accounts that still exist on disk (never resurrects deleted accounts)
-    /// and preserves any newer OAuth access token refreshed concurrently by the proxy.
+    /// Background updates must still refer to the same account and credential on disk.
+    private static func matchingIndex(in db: AccountsDatabase, id: String, email: String, refreshToken: String) -> Int? {
+        let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return db.accounts.firstIndex {
+            $0.id == id && $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key &&
+            $0.token.refreshToken == refreshToken
+        }
+    }
+
+    private static func newerToken(_ incoming: OAuthTokenData, than stored: OAuthTokenData) -> OAuthTokenData {
+        guard !incoming.accessToken.isEmpty,
+              stored.accessToken.isEmpty || incoming.expiryTimestamp > stored.expiryTimestamp else { return stored }
+        return incoming
+    }
+
+    /// Atomically merges refresh results without resurrecting deleted accounts or replacing newer credentials.
     @discardableResult
     public func mergeExisting(_ accounts: [ManagedAccount]) throws -> AccountsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         var changed = false
         for account in accounts {
-            let key = account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            guard let idx = db.accounts.firstIndex(where: { $0.id == account.id || $0.email.lowercased() == key }) else {
-                continue
-            }
+            guard let idx = Self.matchingIndex(
+                in: db, id: account.id, email: account.email, refreshToken: account.token.refreshToken
+            ) else { continue }
             let existing = db.accounts[idx]
             var merged = account
             merged.id = existing.id
             merged.createdAt = existing.createdAt
             merged.disabled = existing.disabled
             merged.lastUsed = max(existing.lastUsed, account.lastUsed)
-            if existing.token.refreshToken == account.token.refreshToken &&
-               existing.token.expiryTimestamp > account.token.expiryTimestamp &&
-               !existing.token.accessToken.isEmpty {
-                merged.token = existing.token
-            }
+            merged.token = Self.newerToken(account.token, than: existing.token)
             db.accounts[idx] = merged
             changed = true
         }
@@ -115,14 +129,13 @@ public struct AccountStore: Sendable {
         token: OAuthTokenData,
         lastUsed: Int64? = nil
     ) throws -> AccountsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
-        let key = email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-        if let idx = db.accounts.firstIndex(where: { $0.id == accountId || $0.email.lowercased() == key }) {
-            db.accounts[idx].token = token
+        if let idx = Self.matchingIndex(in: db, id: accountId, email: email, refreshToken: token.refreshToken) {
+            db.accounts[idx].token = Self.newerToken(token, than: db.accounts[idx].token)
             if let lastUsed {
-                db.accounts[idx].lastUsed = lastUsed
+                db.accounts[idx].lastUsed = max(db.accounts[idx].lastUsed, lastUsed)
             }
             try saveUnlocked(db)
         }
@@ -131,8 +144,8 @@ public struct AccountStore: Sendable {
 
     @discardableResult
     public func delete(id: String) throws -> AccountsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         db.accounts.removeAll { $0.id == id }
         try saveUnlocked(db)
@@ -141,8 +154,8 @@ public struct AccountStore: Sendable {
 
     @discardableResult
     public func setDisabled(id: String, disabled: Bool) throws -> AccountsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         if let idx = db.accounts.firstIndex(where: { $0.id == id }) {
             db.accounts[idx].disabled = disabled ? true : nil
@@ -154,8 +167,8 @@ public struct AccountStore: Sendable {
     /// Enables only the specified account and disables all other accounts (useful for burning a single account).
     @discardableResult
     public func setExclusiveEnabled(id: String) throws -> AccountsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         guard db.accounts.contains(where: { $0.id == id }) else { return db }
         for i in db.accounts.indices {
@@ -168,8 +181,8 @@ public struct AccountStore: Sendable {
     /// Re-enables all accounts in the pool.
     @discardableResult
     public func enableAllAccounts() throws -> AccountsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         for i in db.accounts.indices {
             db.accounts[i].disabled = nil
@@ -286,7 +299,7 @@ public struct AccountStore: Sendable {
     ) throws -> (imported: Int, updated: Int, total: Int) {
         let fm = FileManager.default
         guard fm.fileExists(atPath: directory.path) else {
-            return (0, 0, load().accounts.count)
+            return (0, 0, try loadChecked().accounts.count)
         }
         let files = try fm.contentsOfDirectory(at: directory, includingPropertiesForKeys: nil)
             .filter { $0.pathExtension.lowercased() == "json" }
@@ -306,8 +319,8 @@ public struct AccountStore: Sendable {
             }
         }
 
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         var imported = 0
         var updated = 0
@@ -315,7 +328,8 @@ public struct AccountStore: Sendable {
         for (key, acc) in bestByEmail.sorted(by: { $0.key < $1.key }) {
             if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
                 var merged = db.accounts[idx]
-                merged.token = acc.token
+                guard merged.token.refreshToken == acc.token.refreshToken else { continue }
+                merged.token = Self.newerToken(acc.token, than: merged.token)
                 if merged.name == nil { merged.name = acc.name }
                 if merged.quota == nil { merged.quota = acc.quota }
                 db.accounts[idx] = merged
@@ -401,7 +415,7 @@ public struct AccountStore: Sendable {
     }
 
     public func exportToFile(_ url: URL) throws -> Int {
-        let accounts = load().accounts
+        let accounts = try loadChecked().accounts
         let data = try Self.exportAccountsJSON(accounts)
         try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600)
         return accounts.filter { !$0.token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty }.count
@@ -485,8 +499,8 @@ public struct AccountStore: Sendable {
     }
 
     public func importNamedEntries(_ entries: [ParsedImportEntry]) throws -> (imported: Int, updated: Int, total: Int) {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+        let lock = try StoreLock(fileURL)
+        defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         var imported = 0
         var updated = 0
@@ -497,9 +511,11 @@ public struct AccountStore: Sendable {
             let token = OAuthTokenData(accessToken: "", refreshToken: entry.refreshToken, expiresIn: 0, expiryTimestamp: 0)
             if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
                 var existing = db.accounts[idx]
-                existing.token.refreshToken = entry.refreshToken
-                existing.token.accessToken = ""
-                existing.token.expiryTimestamp = 0
+                if existing.token.refreshToken != entry.refreshToken {
+                    existing.token = token
+                    existing.quota = nil
+                    existing.lastError = nil
+                }
                 if existing.name == nil { existing.name = entry.name }
                 db.accounts[idx] = existing
                 updated += 1

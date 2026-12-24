@@ -783,12 +783,14 @@ struct SelfTestRunner {
         setbuf(stdout, nil)
         print("=== Live Quota & Tier Check ===")
         let store = AccountStore()
-        var db = store.load()
+        var db: AccountsDatabase
+        do { db = try store.loadChecked() }
+        catch { print("LOAD_ERROR: \(error)"); exit(1) }
         if db.accounts.isEmpty {
             do {
                 let res = try store.importFromAntigravityTools()
                 print("IMPORT: added=\(res.imported) updated=\(res.updated) total=\(res.total) -> \(store.fileURL.path)")
-                db = store.load()
+                db = try store.loadChecked()
             } catch {
                 print("IMPORT_ERROR: \(error)")
                 exit(1)
@@ -826,7 +828,7 @@ struct SelfTestRunner {
             }
         }
         do {
-            try store.save(db)
+            try store.mergeExisting(db.accounts)
             print("SAVED: \(db.accounts.count) accounts to \(store.fileURL.path)")
         } catch {
             print("SAVE_ERR: \(error)")

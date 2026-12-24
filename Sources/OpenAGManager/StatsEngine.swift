@@ -66,9 +66,7 @@ final class StatsEngine: ObservableObject {
                 object: nil,
                 queue: .main
             ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.flushNow()
-                }
+                MainActor.assumeIsolated { self?.flushNow() }
             }
             activeObserver = NotificationCenter.default.addObserver(
                 forName: NSApplication.didBecomeActiveNotification,
@@ -247,9 +245,12 @@ final class StatsEngine: ObservableObject {
         guard autoLoadEnabled, hasPendingSave else { return }
         saveTask?.cancel()
         saveTask = nil
-        hasPendingSave = false
-        let db = UsageStatsDatabase(version: 1, events: proxyEvents)
-        _ = try? store.save(db)
+        do {
+            try store.save(UsageStatsDatabase(version: 1, events: proxyEvents))
+            hasPendingSave = false
+        } catch {
+            logSink(.error, "Failed to flush usage_stats.json: \(error.localizedDescription)")
+        }
     }
 
     private func scheduleSave() {
@@ -260,22 +261,19 @@ final class StatsEngine: ObservableObject {
         saveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
             guard !Task.isCancelled else { return }
-            let result: Error? = await Task.detached(priority: .utility) {
-                do {
-                    _ = try storeRef.save(UsageStatsDatabase(version: 1, events: snapshotProxy))
-                    return nil
-                } catch {
-                    return error
-                }
-            }.value
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.hasPendingSave = false
-                if let err = result {
-                    self.logSink(.warning, "Failed to save usage_stats.json: \(err.localizedDescription)")
-                }
+            do {
+                // Structured child: cancellation reaches the writer before it acquires the store lock.
+                async let saved = Self.saveSnapshot(snapshotProxy, to: storeRef)
+                _ = try await saved
+                if !Task.isCancelled { self?.hasPendingSave = false }
+            } catch {
+                if !Task.isCancelled { self?.logSink(.warning, "Failed to save usage_stats.json: \(error.localizedDescription)") }
             }
         }
+    }
+
+    nonisolated private static func saveSnapshot(_ events: [UsageEvent], to store: UsageStatsStore) async throws -> UsageStatsDatabase {
+        try store.save(UsageStatsDatabase(version: 1, events: events))
     }
 
     private func flashBanner(_ text: String, isError: Bool = false) {

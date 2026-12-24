@@ -2,23 +2,16 @@ import Darwin
 import Foundation
 import OpenAGCore
 
-@_silgen_name("proc_listchildpids")
-private func c_proc_listchildpids(_ ppid: Int32, _ buffer: UnsafeMutableRawPointer?, _ buffersize: Int32) -> Int32
+// MARK: - Cancellation & Lock Helpers
 
-// MARK: - Signal Forwarding, Descendant Cleanup & Lock Helpers
-
-private nonisolated(unsafe) var gChildPID: pid_t = -1
 private nonisolated(unsafe) var gReceivedSignal: Int32 = 0
 
 private func installSignalForwarding() {
     let handler: @convention(c) (Int32) -> Void = { sig in
         gReceivedSignal = sig
-        let pid = gChildPID
-        if pid > 1 {
-            _ = kill(-pid, sig)
-            _ = kill(pid, sig)
-        }
     }
+    // Ensure child status is retained until this process reaps it, even when the caller ignored SIGCHLD.
+    signal(SIGCHLD, SIG_DFL)
     signal(SIGINT, handler)
     signal(SIGTERM, handler)
     signal(SIGHUP, handler)
@@ -31,36 +24,20 @@ private func isProcessAlive(_ pid: pid_t) -> Bool {
     return errno == EPERM
 }
 
-private func collectDescendantPIDs(rootPID: pid_t) -> [pid_t] {
-    var visited = Set<pid_t>([rootPID])
-    var result: [pid_t] = []
-    var queue: [pid_t] = [rootPID]
-    var buf = [Int32](repeating: 0, count: 128)
-    while !queue.isEmpty {
-        let cur = queue.removeFirst()
-        let rawCount = c_proc_listchildpids(cur, &buf, Int32(buf.count * MemoryLayout<Int32>.size))
-        guard rawCount > 0 else { continue }
-        for i in 0..<min(Int(rawCount), buf.count) {
-            let child = pid_t(buf[i])
-            if child > 1 && visited.insert(child).inserted {
-                result.append(child)
-                queue.append(child)
-            }
-        }
+/// The unreaped group leader pins the PGID. Never signal historical descendants or a reaped PID.
+private func cancelAndReap(_ pid: pid_t, signal: Int32) {
+    guard pid > 1 else { return }
+    _ = kill(-pid, signal)
+    let deadline = DispatchTime.now() + 2.5
+    while DispatchTime.now() < deadline {
+        var info = siginfo_t()
+        let rc = waitid(P_PID, id_t(pid), &info, WNOHANG | WNOWAIT | WEXITED)
+        if rc < 0 && errno == ECHILD { return }
+        if rc == 0 && info.si_pid == pid { break }
+        usleep(40_000)
     }
-    return result
-}
-
-private func forceKillTree(rootPID: pid_t, trackedDescendants: Set<pid_t>) {
-    var all = trackedDescendants
-    for d in collectDescendantPIDs(rootPID: rootPID) { all.insert(d) }
-    _ = kill(-rootPID, SIGKILL)
-    _ = kill(rootPID, SIGKILL)
-    for pid in all where isProcessAlive(pid) {
-        let pgid = getpgid(pid)
-        if pgid == pid && pgid > 1 { _ = kill(-pgid, SIGKILL) }
-        _ = kill(pid, SIGKILL)
-    }
+    _ = kill(-pid, SIGKILL)
+    while waitpid(pid, nil, 0) < 0 && errno == EINTR {}
 }
 
 private func cleanupOrphanPoolLogs() {
@@ -82,14 +59,6 @@ private func cleanupOrphanPoolLogs() {
     }
 }
 
-private final class LockedBox<T>: @unchecked Sendable {
-    private let lock = NSLock()
-    private var value: T
-    init(_ value: T) { self.value = value }
-    func get() -> T { lock.withLock { value } }
-    func set(_ next: T) { lock.withLock { value = next } }
-}
-
 private func makeAccountStore() -> AccountStore {
     if let custom = ProcessInfo.processInfo.environment["OPENAG_ACCOUNTS_PATH"]?.trimmingCharacters(in: .whitespacesAndNewlines),
        !custom.isEmpty {
@@ -98,25 +67,43 @@ private func makeAccountStore() -> AccountStore {
     return AccountStore()
 }
 
-private func keychainRecoveryURL() -> URL {
-    SystemOps.appSupportDirectory.appendingPathComponent(".agy-pool-orig-keychain")
+/// Non-secret crash indicator. Never assume a backup belongs to the current login.
+private let stagingMarker = SystemOps.appSupportDirectory.appendingPathComponent(".agy-pool-in-progress")
+
+/// Legacy backups have no staged identity. Replaying one could overwrite an unrelated, newer login.
+private func checkLegacyBackupLocked() throws {
+    let path = SystemOps.appSupportDirectory.appendingPathComponent(".agy-pool-orig-keychain").path
+    for path in [path, stagingMarker.path] {
+        var st = stat()
+        guard lstat(path, &st) < 0 && errno == ENOENT else {
+            throw CLICredentialError.securityFailed("interrupted launch; verify or reselect the active CLI login before removing \(path)")
+        }
+    }
 }
 
-private func withPoolFileLock<T>(_ body: () throws -> T) rethrows -> T {
-    try CLICredentialStore.withKeychainLock(body)
+private func tokenFileData(_ url: URL) throws -> Data? {
+    do { return try Data(contentsOf: url) }
+    catch CocoaError.fileReadNoSuchFile { return nil }
 }
 
-/// Self-heals macOS Keychain if a previous `agy-pool` process was killed with `SIGKILL` (`kill -9`)
-/// in the middle of its ~0.3s startup handshake. Must be called while holding `withPoolFileLock`.
-private func recoverStaleKeychainIfNeededLocked() {
-    let recURL = keychainRecoveryURL()
-    guard FileManager.default.fileExists(atPath: recURL.path),
-          let saved = try? String(contentsOf: recURL, encoding: .utf8).trimmingCharacters(in: .whitespacesAndNewlines),
-          !saved.isEmpty else {
+/// Undo only a write attributable to the selected account. A missing original must stay missing.
+private func restoreTokenFile(_ url: URL, original: Data?, selected: ManagedAccount, duringHandshake: Bool = false) throws {
+    let current = try tokenFileData(url)
+    guard current != original else { return }
+    if let current {
+        guard let text = String(data: current, encoding: .utf8),
+              let snapshot = try? CLICredentialStore.parseCredentialPayload(text) else {
+            throw CLICredentialError.invalidPayload("Cannot verify the CLI token file")
+        }
+        guard snapshot.refreshToken == selected.token.refreshToken else { return }
+    } else if !duringHandshake {
+        // A later logout must not resurrect the original file.
         return
     }
-    if (try? CLICredentialStore.writeKeychainOnly(encodedValue: saved)) != nil {
-        try? FileManager.default.removeItem(at: recURL)
+    if let original {
+        try SystemOps.atomicReplace(path: url.path, data: original, mode: 0o600)
+    } else {
+        try FileManager.default.removeItem(at: url)
     }
 }
 
@@ -142,7 +129,7 @@ private func resolveRealAgyPath() -> String? {
 
 // MARK: - Parallel Read-Only Quota Refresh
 
-private func fetchFreshQuota(_ account: ManagedAccount) async -> ManagedAccount {
+private func fetchFreshQuota(_ account: ManagedAccount) async -> ManagedAccount? {
     var acc = account
     do {
         var token = acc.token
@@ -169,7 +156,8 @@ private func fetchFreshQuota(_ account: ManagedAccount) async -> ManagedAccount 
             ? (merged.forbiddenReason ?? "Forbidden (403)")
             : nil
     } catch {
-        // Preserve existing cached quota on transient network failure
+        // Leave the cached entry alone on transient network failure.
+        return nil
     }
     return acc
 }
@@ -192,58 +180,17 @@ private func refreshAccountsIfNeeded(
     }
     guard !toRefresh.isEmpty else { return accounts }
 
-    let box = LockedBox<[ManagedAccount]>([])
-    let sem = DispatchSemaphore(value: 0)
-    Task.detached(priority: .userInitiated) {
-        let updated: [ManagedAccount] = await withTaskGroup(of: ManagedAccount.self) { group in
-            for acc in toRefresh {
-                group.addTask { await fetchFreshQuota(acc) }
-            }
-            var out: [ManagedAccount] = []
-            for await item in group { out.append(item) }
-            return out
-        }
-        box.set(updated)
-        sem.signal()
-    }
-    _ = sem.wait(timeout: .now() + 7.0)
-    let refreshed = box.get()
+    let refreshed = AGYPoolRefresh.collect(toRefresh, timeout: 7, refresh: fetchFreshQuota)
     guard !refreshed.isEmpty else { return accounts }
 
     if let merged = try? store.mergeExisting(refreshed) {
         return merged.accounts
     }
-    let byId = Dictionary(uniqueKeysWithValues: refreshed.map { ($0.id, $0) })
+    let byId = Dictionary(refreshed.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
     return accounts.map { byId[$0.id] ?? $0 }
 }
 
-private func ensureFreshToken(_ account: ManagedAccount, store: AccountStore) -> ManagedAccount {
-    var acc = account
-    let now = Int64(Date().timeIntervalSince1970)
-    let expirySec = acc.token.expiryTimestamp > 10_000_000_000 ? acc.token.expiryTimestamp / 1000 : acc.token.expiryTimestamp
-    // Proactively refresh if expiring within 30 minutes so spawned `agy` keeps a valid in-memory token
-    // and avoids rewriting ~/.gemini/antigravity-cli/antigravity-oauth-token mid-session.
-    guard acc.token.accessToken.isEmpty || expirySec <= now + 1800 else {
-        return acc
-    }
-    let box = LockedBox<OAuthTokenData?>(nil)
-    let sem = DispatchSemaphore(value: 0)
-    let rt = acc.token.refreshToken
-    Task.detached(priority: .userInitiated) {
-        if let fresh = try? await GoogleAPIClient.refreshAccessToken(refreshToken: rt) {
-            box.set(fresh)
-        }
-        sem.signal()
-    }
-    _ = sem.wait(timeout: .now() + 6.0)
-    if let fresh = box.get() {
-        acc.token = fresh
-        _ = try? store.updateToken(accountId: acc.id, email: acc.email, token: fresh, lastUsed: now)
-    }
-    return acc
-}
-
-// MARK: - Concurrent Isolated Multi-Account Spawn (POSIX flock + Self-Healing Keychain + Leases)
+// MARK: - Concurrent Isolated Multi-Account Spawn (POSIX flock + Keychain + Leases)
 
 private func runIsolatedAgy(
     realAgyPath: String,
@@ -263,12 +210,11 @@ private func runIsolatedAgy(
     let lowerSel = selector.lowercased()
     let isDynamicSelector = (lowerSel == "auto" || lowerSel == "pro" || lowerSel == "auto:pro" || lowerSel == "trial" || lowerSel == "auto:trial")
 
-    var preparedAccounts = accounts
+    let candidates: [ManagedAccount]
     if !isDynamicSelector {
         switch AGYPoolSelector.selectAccount(selector: selector, from: accounts, modelHint: modelHint) {
         case .success(let acc):
-            let fresh = ensureFreshToken(acc, store: store)
-            preparedAccounts = accounts.map { $0.id == fresh.id ? fresh : $0 }
+            candidates = [acc]
         case .failure(let err):
             fputs("agy-pool: \(err.localizedDescription)\n", stderr)
             return 1
@@ -280,7 +226,6 @@ private func runIsolatedAgy(
             fputs("agy-pool: \(err.localizedDescription)\n", stderr)
             return 1
         }
-        let now = Int64(Date().timeIntervalSince1970)
         let tierFiltered: [ManagedAccount]
         if lowerSel == "pro" || lowerSel == "auto:pro" {
             tierFiltered = accounts.filter(\.isPaidNonTrial)
@@ -289,38 +234,24 @@ private func runIsolatedAgy(
         } else {
             tierFiltered = accounts
         }
-        let candidatesToRefresh = tierFiltered.filter { acc in
-            guard acc.isHealthyForUse, acc.supportsModel(modelHint) else { return false }
-            let exp = acc.token.expiryTimestamp > 10_000_000_000 ? acc.token.expiryTimestamp / 1000 : acc.token.expiryTimestamp
-            return acc.token.accessToken.isEmpty || exp <= now + 1800
-        }
-        if !candidatesToRefresh.isEmpty {
-            let box = LockedBox<[ManagedAccount]>([])
-            let sem = DispatchSemaphore(value: 0)
-            Task.detached(priority: .userInitiated) {
-                let updated: [ManagedAccount] = await withTaskGroup(of: ManagedAccount.self) { group in
-                    for acc in candidatesToRefresh {
-                        group.addTask {
-                            var copy = acc
-                            if let fresh = try? await GoogleAPIClient.refreshAccessToken(refreshToken: acc.token.refreshToken) {
-                                copy.token = fresh
-                                _ = try? store.updateToken(accountId: copy.id, email: copy.email, token: fresh, lastUsed: now)
-                            }
-                            return copy
-                        }
-                    }
-                    var out: [ManagedAccount] = []
-                    for await item in group { out.append(item) }
-                    return out
-                }
-                box.set(updated)
-                sem.signal()
-            }
-            _ = sem.wait(timeout: .now() + 6.0)
-            let byId = Dictionary(uniqueKeysWithValues: box.get().map { ($0.id, $0) })
-            preparedAccounts = accounts.map { byId[$0.id] ?? $0 }
-        }
+        candidates = tierFiltered.filter { $0.isHealthyForUse && $0.supportsModel(modelHint) }
     }
+    let now = Int64(Date().timeIntervalSince1970)
+    let expiring = candidates.filter { acc in
+        let exp = acc.token.expiryTimestamp > 10_000_000_000 ? acc.token.expiryTimestamp / 1000 : acc.token.expiryTimestamp
+        return acc.token.accessToken.isEmpty || exp <= now + 1800
+    }
+    let refreshed = AGYPoolRefresh.collect(expiring, timeout: 6) { account in
+        guard let token = try? await GoogleAPIClient.refreshAccessToken(refreshToken: account.token.refreshToken) else { return nil }
+        var copy = account
+        copy.token = token
+        return copy
+    }
+    for account in refreshed {
+        _ = try? store.updateToken(accountId: account.id, email: account.email, token: account.token)
+    }
+    let byId = Dictionary(refreshed.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
+    let preparedAccounts = accounts.map { byId[$0.id] ?? $0 }
 
     if gReceivedSignal != 0 {
         return 128 + gReceivedSignal
@@ -334,7 +265,10 @@ private func runIsolatedAgy(
         launchArgs = agyArgs
     } else {
         let u = fm.temporaryDirectory.appendingPathComponent("openag-pool-\(getpid())-\(UUID().uuidString.prefix(8)).log")
-        fm.createFile(atPath: u.path, contents: nil, attributes: [.posixPermissions: 0o600])
+        guard fm.createFile(atPath: u.path, contents: nil, attributes: [.posixPermissions: 0o600]) else {
+            fputs("agy-pool: cannot create authentication log\n", stderr)
+            return 1
+        }
         tempLogURL = u
         launchArgs = ["--log-file", u.path] + agyArgs
     }
@@ -348,9 +282,10 @@ private func runIsolatedAgy(
     let logTailer = monitorLogURL.map { CLILogFileTailer(url: $0, startAtEnd: userProvidedLog != nil) }
     let myPID = getpid()
 
-    // 1. Inside exclusive cross-process lock: recover any stale Keychain, pick least-busy account,
-    // register live PID lease, stage target Keychain, spawn `agy`, wait for OAuth handshake, and restore Keychain!
-    var targetAccount: ManagedAccount? = nil
+    // Only the handshake holds the global credential lock. Keep rollback data in memory.
+    var targetAccount: ManagedAccount?
+    var originalFile: Data?
+    var originalRefreshToken: String?
     var spawnedPID: pid_t = -1
     var authenticatedEmail: String? = nil
     var conversationId: String? = nil
@@ -358,8 +293,8 @@ private func runIsolatedAgy(
     var childExitedEarly = false
     var setupError: (code: Int32, message: String)? = nil
 
-    withPoolFileLock {
-        recoverStaleKeychainIfNeededLocked()
+    func launchLocked() throws {
+        try checkLegacyBackupLocked()
 
         if gReceivedSignal != 0 {
             setupError = (128 + gReceivedSignal, "")
@@ -367,7 +302,7 @@ private func runIsolatedAgy(
         }
 
         let liveCounts = AGYPoolLeaseStore.activeCounts()
-        let selected: ManagedAccount
+        var selected: ManagedAccount
         switch AGYPoolSelector.selectAccount(selector: selector, from: preparedAccounts, modelHint: modelHint, activeLeaseCounts: liveCounts) {
         case .success(let acc):
             selected = acc
@@ -375,57 +310,95 @@ private func runIsolatedAgy(
             setupError = (1, "agy-pool: \(err.localizedDescription)")
             return
         }
-        targetAccount = selected
-
-        // Register lease immediately under lock so concurrent `agy-pool run auto|trial|pro` calls spread across accounts
-        AGYPoolLeaseStore.register(pid: myPID, accountId: selected.id)
-
-        let origKeychain = CLICredentialStore.readRawKeychainSecret()
-        let origTokenFileData = try? Data(contentsOf: tokenFileURL)
-
-        let recURL = keychainRecoveryURL()
-        if let origKC = origKeychain {
-            try? SystemOps.atomicReplace(path: recURL.path, data: Data(origKC.utf8), mode: 0o600)
+        let disk = try store.loadChecked()
+        guard let live = disk.accounts.first(where: { $0.id == selected.id }), live.isHealthyForUse,
+              live.email.caseInsensitiveCompare(selected.email) == .orderedSame,
+              live.token.refreshToken == selected.token.refreshToken else {
+            throw CLICredentialError.securityFailed("selected account changed during refresh; retry")
         }
-
-        func restoreGlobalCredentialsLocked() {
-            if let origKC = origKeychain {
-                if (try? CLICredentialStore.writeKeychainOnly(encodedValue: origKC)) != nil {
-                    try? fm.removeItem(at: recURL)
+        // A concurrent refresh may have won the disk merge while we were waiting for the lock.
+        if !live.token.accessToken.isEmpty && (selected.token.accessToken.isEmpty || live.token.expiryTimestamp >= selected.token.expiryTimestamp) {
+            selected.token = live.token
+        }
+        // nil means a verified missing item, never a read or validation failure.
+        let original = try CLICredentialStore.snapshotKeychainSecret()
+        originalRefreshToken = try original.map { raw in
+            try CLICredentialStore.parseCredentialPayload(CLICredentialStore.decodeGoKeyringValue(raw)).refreshToken
+        }
+        originalFile = try tokenFileData(tokenFileURL)
+        let staged = CLICredentialStore.encodeGoKeyringValue(try CLICredentialStore.buildKeyringJSONPayload(token: selected.token))
+        let markerFD = open(stagingMarker.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, 0o600)
+        guard markerFD >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        close(markerFD)
+        var rollbackFailed = false
+        targetAccount = selected
+        AGYPoolLeaseStore.register(pid: myPID, accountId: selected.id)
+        defer {
+            func stopFailedLaunch() {
+                if setupError != nil, spawnedPID > 1, !childExitedEarly {
+                    cancelAndReap(spawnedPID, signal: SIGTERM)
+                    childExitedEarly = true
                 }
-            } else {
-                try? fm.removeItem(at: recURL)
             }
-            if let origData = origTokenFileData,
-               let curData = try? Data(contentsOf: tokenFileURL),
-               curData != origData,
-               let curText = String(data: curData, encoding: .utf8),
-               let snap = try? CLICredentialStore.parseCredentialPayload(curText),
-               snap.refreshToken == selected.token.refreshToken {
-                try? SystemOps.atomicReplace(path: tokenFileURL.path, data: origData, mode: 0o600)
+            func restoreKeychain() throws {
+                let current = try CLICredentialStore.snapshotKeychainSecret()
+                guard current != original else { return }
+                if let current, current != staged {
+                    let payload = try CLICredentialStore.decodeGoKeyringValue(current)
+                    guard try CLICredentialStore.parseCredentialPayload(payload).refreshToken == selected.token.refreshToken else {
+                        throw CLICredentialError.securityFailed("CLI login changed during launch")
+                    }
+                }
+                try CLICredentialStore.restoreKeychainSecret(original)
             }
+            stopFailedLaunch()
+            do {
+                try restoreKeychain()
+            } catch {
+                // A failed read or write may be transient. Recheck ownership before one final rollback attempt.
+                do {
+                    try restoreKeychain()
+                } catch {
+                    rollbackFailed = true
+                    setupError = (1, "agy-pool: could not restore the original Keychain credential; verify the active CLI login")
+                    stopFailedLaunch()
+                }
+            }
+            do {
+                try restoreTokenFile(tokenFileURL, original: originalFile, selected: selected, duringHandshake: true)
+            } catch {
+                rollbackFailed = true
+                setupError = (1, "agy-pool: credential restoration failed; verify the active CLI login and token file")
+                stopFailedLaunch()
+            }
+            if !rollbackFailed && unlink(stagingMarker.path) != 0 {
+                fputs("agy-pool: failed to remove credential staging marker\n", stderr)
+            }
+            if setupError != nil { AGYPoolLeaseStore.unregister(pid: myPID) }
         }
 
         do {
-            try CLICredentialStore.writeKeychainOnly(token: selected.token)
+            try CLICredentialStore.writeKeychainOnly(encodedValue: staged)
         } catch {
-            restoreGlobalCredentialsLocked()
-            AGYPoolLeaseStore.unregister(pid: myPID)
-            setupError = (1, "agy-pool: failed to stage Keychain token: \(error.localizedDescription)")
+            setupError = (1, "agy-pool: failed to stage Keychain token")
             return
         }
-
         if gReceivedSignal != 0 {
-            restoreGlobalCredentialsLocked()
-            AGYPoolLeaseStore.unregister(pid: myPID)
             setupError = (128 + gReceivedSignal, "")
             return
         }
 
         var attr: posix_spawnattr_t?
-        posix_spawnattr_init(&attr)
-        posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP))
-        posix_spawnattr_setpgroup(&attr, 0)
+        guard posix_spawnattr_init(&attr) == 0 else {
+            setupError = (127, "agy-pool: failed to initialize spawn attributes")
+            return
+        }
+        defer { posix_spawnattr_destroy(&attr) }
+        guard posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP)) == 0,
+              posix_spawnattr_setpgroup(&attr, 0) == 0 else {
+            setupError = (127, "agy-pool: failed to configure an isolated process group")
+            return
+        }
 
         var cArgs: [UnsafeMutablePointer<CChar>?] = [strdup(realAgyPath)]
         for a in launchArgs { cArgs.append(strdup(a)) }
@@ -433,45 +406,45 @@ private func runIsolatedAgy(
 
         var pid: pid_t = -1
         let rc = posix_spawn(&pid, realAgyPath, nil, &attr, &cArgs, environ)
-        posix_spawnattr_destroy(&attr)
         for ptr in cArgs { if let ptr { free(ptr) } }
 
-        if rc != 0 || pid <= 0 {
-            restoreGlobalCredentialsLocked()
-            AGYPoolLeaseStore.unregister(pid: myPID)
+        if rc != 0 || pid <= 1 {
             setupError = (127, "agy-pool: failed to launch \(realAgyPath) (errno \(rc))")
             return
         }
 
         spawnedPID = pid
-        gChildPID = pid
-
-        // Wait up to 6.0s for `agy` to finish loading Keychain (`OAuth: authenticated successfully as ...`)
-        let handshakeDeadline = Date().timeIntervalSince1970 + 6.0
-        while Date().timeIntervalSince1970 < handshakeDeadline {
+        let handshakeDeadline = DispatchTime.now() + 6.0
+        while DispatchTime.now() < handshakeDeadline {
             if let sig = logTailer?.poll() {
                 if let e = sig.authenticatedEmail { authenticatedEmail = e }
                 if let c = sig.conversationId { conversationId = c }
             }
-            if authenticatedEmail != nil {
-                break
-            }
-            if gReceivedSignal != 0 {
-                _ = kill(-spawnedPID, gReceivedSignal)
-                _ = kill(spawnedPID, gReceivedSignal)
-                break
-            }
+            if authenticatedEmail != nil || gReceivedSignal != 0 { break }
             let w = waitpid(spawnedPID, &status, WNOHANG)
-            if w == spawnedPID {
+            if w == spawnedPID || (w < 0 && errno == ECHILD) {
                 childExitedEarly = true
+                if let final = logTailer?.poll() {
+                    authenticatedEmail = final.authenticatedEmail
+                    conversationId = final.conversationId ?? conversationId
+                }
                 break
             }
             usleep(20_000)
         }
-
-        restoreGlobalCredentialsLocked()
+        if gReceivedSignal != 0 {
+            setupError = (128 + gReceivedSignal, "")
+        } else if authenticatedEmail?.caseInsensitiveCompare(selected.email) != .orderedSame {
+            setupError = (1, "agy-pool: failed to confirm authentication as the selected account")
+        }
     }
 
+    do {
+        try CLICredentialStore.withKeychainLock(launchLocked)
+    } catch {
+        fputs("agy-pool: cannot safely prepare CLI credentials: \(error.localizedDescription)\n", stderr)
+        return 1
+    }
     if let err = setupError {
         if !err.message.isEmpty { fputs("\(err.message)\n", stderr) }
         return err.code
@@ -480,71 +453,39 @@ private func runIsolatedAgy(
         return 1
     }
 
-    defer {
-        withPoolFileLock {
-            AGYPoolLeaseStore.unregister(pid: myPID)
-            // Post-exit safety check under lock: if a long run refreshed its token into antigravity-oauth-token,
-            // restore the file to match the current global Keychain account.
-            if let currentKC = CLICredentialStore.readRawKeychainSecret(),
-               let decodedKC = try? CLICredentialStore.decodeGoKeyringValue(currentKC),
-               let kcSnap = try? CLICredentialStore.parseCredentialPayload(decodedKC),
-               kcSnap.refreshToken != chosenAccount.token.refreshToken,
-               let curFile = try? String(contentsOf: tokenFileURL, encoding: .utf8),
-               let fileSnap = try? CLICredentialStore.parseCredentialPayload(curFile),
-               fileSnap.refreshToken == chosenAccount.token.refreshToken {
-                try? SystemOps.atomicReplace(path: tokenFileURL.path, data: Data(decodedKC.utf8), mode: 0o600)
-            }
-        }
-    }
+    _ = try? store.updateToken(accountId: chosenAccount.id, email: chosenAccount.email,
+                               token: chosenAccount.token, lastUsed: Int64(Date().timeIntervalSince1970))
 
-    if let authEmail = authenticatedEmail,
-       authEmail.caseInsensitiveCompare(chosenAccount.email) != .orderedSame {
-        fputs("agy-pool: warning: expected \(chosenAccount.email) but agy authenticated as \(authEmail)\n", stderr)
-    }
-
-    // 2. Outside flock: wait for `agy` completely in parallel with any other `agy-pool run` sessions!
-    var trackedDescendants = Set<pid_t>()
-    var signalEscalationDeadline: TimeInterval? = nil
+    // Outside the lock, only this loop may signal or reap the process group leader.
     if !childExitedEarly {
         while true {
-            let w = waitpid(spawnedPID, &status, WNOHANG)
-            if w == spawnedPID || (w < 0 && errno == ECHILD) {
+            if gReceivedSignal != 0 {
+                cancelAndReap(spawnedPID, signal: gReceivedSignal)
                 break
             }
-            for d in collectDescendantPIDs(rootPID: spawnedPID) {
-                trackedDescendants.insert(d)
-            }
-            if conversationId == nil, let sig = logTailer?.poll(), let c = sig.conversationId {
-                conversationId = c
-            }
-            if gReceivedSignal != 0 {
-                if signalEscalationDeadline == nil {
-                    _ = kill(-spawnedPID, SIGTERM)
-                    _ = kill(spawnedPID, SIGTERM)
-                    signalEscalationDeadline = Date().timeIntervalSince1970 + 2.5
-                } else if Date().timeIntervalSince1970 >= signalEscalationDeadline! {
-                    forceKillTree(rootPID: spawnedPID, trackedDescendants: trackedDescendants)
-                    _ = waitpid(spawnedPID, &status, 0)
-                    break
-                }
-            }
+            let w = waitpid(spawnedPID, &status, WNOHANG)
+            if w == spawnedPID || (w < 0 && errno == ECHILD) { break }
+            if conversationId == nil, let c = logTailer?.poll()?.conversationId { conversationId = c }
             usleep(80_000)
         }
     }
 
-    // Clean up any surviving grandchildren if we were cancelled
-    if gReceivedSignal != 0 {
-        let survivors = trackedDescendants.filter { isProcessAlive($0) }
-        if !survivors.isEmpty {
-            forceKillTree(rootPID: spawnedPID, trackedDescendants: survivors)
+    do {
+        try CLICredentialStore.withKeychainLock {
+            AGYPoolLeaseStore.unregister(pid: myPID)
+            // Long runs may refresh the local token. Do not undo a subsequent global account switch.
+            let decoded = try CLICredentialStore.snapshotKeychainSecret().map(CLICredentialStore.decodeGoKeyringValue)
+            let current = try decoded.map(CLICredentialStore.parseCredentialPayload)
+            if current?.refreshToken != chosenAccount.token.refreshToken {
+                let expected = current?.refreshToken == originalRefreshToken ? originalFile : decoded.map { Data($0.utf8) }
+                try restoreTokenFile(tokenFileURL, original: expected, selected: chosenAccount)
+            }
         }
+    } catch {
+        fputs("agy-pool: post-exit credential check failed; verify the active CLI login\n", stderr)
+        return gReceivedSignal == 0 ? 1 : 128 + gReceivedSignal
     }
-
-    if let sig = logTailer?.poll() {
-        if let e = sig.authenticatedEmail { authenticatedEmail = e }
-        if let c = sig.conversationId { conversationId = c }
-    }
-    gChildPID = -1
+    if let c = logTailer?.poll()?.conversationId { conversationId = c }
 
     let exitCode: Int32 = {
         if gReceivedSignal != 0 { return 128 + gReceivedSignal }
@@ -554,13 +495,8 @@ private func runIsolatedAgy(
     // If `agy` failed (e.g. hit 429 quota), refresh just this account's quota so subsequent `agy-pool ls`/`run auto`
     // immediately see the updated remaining percentage.
     if exitCode != 0 && gReceivedSignal == 0 {
-        let sem = DispatchSemaphore(value: 0)
-        Task.detached(priority: .utility) {
-            let updated = await fetchFreshQuota(chosenAccount)
-            _ = try? store.mergeExisting([updated])
-            sem.signal()
-        }
-        _ = sem.wait(timeout: .now() + 3.0)
+        let updated = AGYPoolRefresh.collect([chosenAccount], timeout: 3, refresh: fetchFreshQuota)
+        if !updated.isEmpty { _ = try? store.mergeExisting(updated) }
     }
 
     if !quietMeta {
@@ -608,13 +544,12 @@ private func runMain() -> Int32 {
         return 0
 
     case "ls", "list", "status":
-        let currentCredSnap: CLICredentialSnapshot? = withPoolFileLock {
-            recoverStaleKeychainIfNeededLocked()
-            return CLICredentialStore.readCurrentCLICredentials()
-        }
+        let currentCredSnap = CLICredentialStore.readCurrentCLICredentials()
         let forceRefresh = rest.contains("--refresh") || rest.contains("-r")
         let cachedOnly = rest.contains("--cached") || rest.contains("-c")
-        let loaded = store.load().accounts
+        guard let loaded = try? store.loadChecked().accounts else {
+            fputs("agy-pool: cannot read accounts file\n", stderr); return 1
+        }
         let accounts = refreshAccountsIfNeeded(
             store: store,
             accounts: loaded,
@@ -629,7 +564,6 @@ private func runMain() -> Int32 {
         return 0
 
     case "pick":
-        withPoolFileLock { recoverStaleKeychainIfNeededLocked() }
         var modelArg: String? = nil
         var selector = "auto"
         var cachedOnly = false
@@ -650,14 +584,16 @@ private func runMain() -> Int32 {
             }
             i += 1
         }
-        let loaded = store.load().accounts
+        guard let loaded = try? store.loadChecked().accounts else {
+            fputs("agy-pool: cannot read accounts file\n", stderr); return 1
+        }
         let accounts = refreshAccountsIfNeeded(store: store, accounts: loaded, forceRefresh: false, cachedOnly: cachedOnly, staleThresholdSeconds: 20)
         let leaseCounts = AGYPoolLeaseStore.activeCounts()
         switch AGYPoolSelector.selectAccount(selector: selector, from: accounts, modelHint: modelArg, activeLeaseCounts: leaseCounts) {
         case .success(let acc):
             let caps = AGYPoolFormatter.capabilityTag(for: acc)
-            let pct = acc.effectiveQuotaPercentage(forModelHint: modelArg)
-            print("\(acc.email) \(caps) \(pct)%")
+            let pct = acc.quota == nil ? "?" : "\(acc.effectiveQuotaPercentage(forModelHint: modelArg))%"
+            print("\(acc.email) \(caps) \(pct)")
             return 0
         case .failure(let err):
             fputs("agy-pool: \(err.localizedDescription)\n", stderr)
@@ -674,7 +610,9 @@ private func runMain() -> Int32 {
             return 127
         }
         let prepared = AGYPoolSelector.prepareAgyArguments(from: Array(rest.dropFirst()))
-        let loaded = store.load().accounts
+        guard let loaded = try? store.loadChecked().accounts else {
+            fputs("agy-pool: cannot read accounts file\n", stderr); return 1
+        }
         let lowerSel = selector.lowercased()
         let needsQuotaRefresh = (lowerSel == "auto" || lowerSel == "pro" || lowerSel == "auto:pro" || lowerSel == "trial" || lowerSel == "auto:trial")
         let accounts = refreshAccountsIfNeeded(

@@ -655,8 +655,7 @@ public enum ClientConfigHelper {
         let settingsURL = claudeDir.appendingPathComponent("settings.json")
 
         var root: [String: Any] = [:]
-        if let existing = try? Data(contentsOf: settingsURL),
-           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+        if let (existing, parsed) = try existingConfig(settingsURL) {
             root = parsed
             let backupURL = claudeDir.appendingPathComponent("settings.openag.bak")
             if !FileManager.default.fileExists(atPath: backupURL.path) {
@@ -777,8 +776,7 @@ public enum ClientConfigHelper {
         let configURL = dir.appendingPathComponent("opencode.json")
 
         var root: [String: Any] = ["$schema": "https://opencode.ai/config.json"]
-        if let existing = try? Data(contentsOf: configURL),
-           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+        if let (existing, parsed) = try existingConfig(configURL) {
             root = parsed
             let backupURL = dir.appendingPathComponent("opencode.openag.bak")
             if !FileManager.default.fileExists(atPath: backupURL.path) {
@@ -889,8 +887,7 @@ public enum ClientConfigHelper {
 
         let settingsURL = dir.appendingPathComponent("settings.json")
         var settingsRoot: [String: Any] = [:]
-        if let existing = try? Data(contentsOf: settingsURL),
-           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+        if let (existing, parsed) = try existingConfig(settingsURL) {
             settingsRoot = parsed
             let bak = dir.appendingPathComponent("settings.openag.bak")
             if !FileManager.default.fileExists(atPath: bak.path) {
@@ -908,8 +905,7 @@ public enum ClientConfigHelper {
         // 1. Update ~/.pi/agent/models.json
         let modelsURL = dir.appendingPathComponent("models.json")
         var modelsRoot: [String: Any] = [:]
-        if let existing = try? Data(contentsOf: modelsURL),
-           let parsed = try? JSONSerialization.jsonObject(with: existing) as? [String: Any] {
+        if let (existing, parsed) = try existingConfig(modelsURL) {
             modelsRoot = parsed
             let bak = dir.appendingPathComponent("models.openag.bak")
             if !FileManager.default.fileExists(atPath: bak.path) {
@@ -917,6 +913,8 @@ public enum ClientConfigHelper {
             }
         }
 
+        // Pi uses this budget for compaction, not as a wire parameter. Larger Codex
+        // windows also replay more cached input per turn; keep the conservative default.
         var piModels: [[String: Any]] = []
         var seen = Set<String>()
         for item in models {
@@ -971,8 +969,8 @@ public enum ClientConfigHelper {
            var root = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any],
            var providers = root["providers"] as? [String: Any] {
             providers.removeValue(forKey: "openag")
-            if providers.isEmpty {
-                try? FileManager.default.removeItem(at: modelsURL)
+            if providers.isEmpty && root.count == 1 {
+                try FileManager.default.removeItem(at: modelsURL)
             } else {
                 root["providers"] = providers
                 try writeJSONAtomic(root, to: modelsURL)
@@ -1044,6 +1042,16 @@ public enum ClientConfigHelper {
 
     private static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func existingConfig(_ url: URL) throws -> (Data, [String: Any])? {
+        let data: Data
+        do { data = try Data(contentsOf: url) }
+        catch CocoaError.fileReadNoSuchFile { return nil }
+        guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            throw CocoaError(.fileReadCorruptFile)
+        }
+        return (data, root)
     }
 
     private static func writeJSONAtomic(_ obj: [String: Any], to url: URL) throws {

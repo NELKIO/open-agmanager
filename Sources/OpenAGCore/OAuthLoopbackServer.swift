@@ -190,7 +190,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
                     }
                     return
                 }
-                if stopped || listener == nil {
+                if stopped || listener == nil || continuation != nil {
                     lock.unlock()
                     cont.resume(throwing: OAuthLoopbackError.cancelled)
                     return
@@ -329,6 +329,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         let response = "\(statusLine)\r\nContent-Type: text/html; charset=utf-8\r\nContent-Length: \(html.utf8.count)\r\nConnection: close\r\n\r\n\(html)"
         conn.send(content: Data(response.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { [weak self] _ in
             conn.cancel()
+            if case .failure(.stateMismatch) = parsed { return }
             self?.complete(with: parsed)
         })
     }
@@ -349,15 +350,15 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         let parts = firstLine.split(separator: " ")
         guard parts.count >= 2,
               let comps = URLComponents(string: "http://127.0.0.1" + parts[1]) else {
-            return .failure(.oauthError("Malformed callback URL"))
+            return .failure(.stateMismatch)
         }
         let items = comps.queryItems ?? []
+        let states = items.filter { $0.name == "state" }
+        guard parts.first == "GET", states.count == 1, states.first?.value == expectedState else {
+            return .failure(.stateMismatch)
+        }
         if let err = items.first(where: { $0.name == "error" })?.value {
             return .failure(.oauthError(err))
-        }
-        let returnedState = items.first(where: { $0.name == "state" })?.value ?? ""
-        guard returnedState == expectedState else {
-            return .failure(.stateMismatch)
         }
         guard let code = items.first(where: { $0.name == "code" })?.value, !code.isEmpty else {
             return .failure(.oauthError("Missing authorization code"))

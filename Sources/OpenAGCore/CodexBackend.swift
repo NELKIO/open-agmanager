@@ -38,7 +38,8 @@ public struct CodexAuthData: Codable, Equatable, Sendable {
         if let em = email?.trimmingCharacters(in: .whitespacesAndNewlines), !em.isEmpty {
             return em.lowercased()
         }
-        return "codex-\(accessToken.prefix(16))"
+        let digest = SHA256.hash(data: Data(accessToken.utf8))
+        return "codex-" + digest.prefix(16).map { String(format: "%02x", $0) }.joined()
     }
 }
 
@@ -131,7 +132,7 @@ public struct CodexQuotaSnapshot: Codable, Equatable, Sendable {
         if let s = secondaryRemainingPercent(now: now), s == 0, let r = secondaryResetAt, r > now {
             resets.append(r)
         }
-        if resets.isEmpty && (limitReached || !allowed) {
+        if resets.isEmpty && (limitReached || !allowed) && primaryUsedPercent != 100 && secondaryUsedPercent != 100 {
             if let r = primaryResetAt, r > now { resets.append(r) }
             if let r = secondaryResetAt, r > now { resets.append(r) }
         }
@@ -145,6 +146,8 @@ public struct CodexQuotaSnapshot: Codable, Equatable, Sendable {
         if let s = secondaryRemainingPercent(now: now), s == 0 {
             return true
         }
+        // A resolved 5h limit must not remain blocked until the unrelated weekly reset.
+        if primaryUsedPercent == 100 || secondaryUsedPercent == 100 { return false }
         if limitReached || !allowed {
             // If we have future reset timestamps, or no reset timestamp at all (and snapshot is < 5h old), treat as exhausted
             let hasFutureReset = (primaryResetAt.map { $0 > now } ?? false) || (secondaryResetAt.map { $0 > now } ?? false)
@@ -289,7 +292,7 @@ public struct CodexAccount: Codable, Identifiable, Equatable, Sendable {
            let b = otherAuth.email?.trimmingCharacters(in: .whitespacesAndNewlines), !b.isEmpty {
             return a.caseInsensitiveCompare(b) == .orderedSame
         }
-        return id.caseInsensitiveCompare(otherAuth.canonicalAccountKey) == .orderedSame
+        return auth.accessToken == otherAuth.accessToken || id.caseInsensitiveCompare(otherAuth.canonicalAccountKey) == .orderedSame
     }
 }
 
@@ -537,7 +540,7 @@ public final class CodexAuthStore: @unchecked Sendable {
         try saveDatabaseLocked(db)
         if let active = db.accounts.first(where: { $0.id == db.activeAccountId }) ?? db.accounts.first {
             try? saveLegacyLocked(active.auth)
-        } else {
+        } else if !legacyAliasesPool {
             try? FileManager.default.removeItem(at: fileURL)
         }
     }
@@ -575,18 +578,23 @@ public final class CodexAuthStore: @unchecked Sendable {
         defer { lock.unlock() }
         var db = loadOrMigrateDatabaseLocked()
         guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
-        db.accounts[idx].lastUsed = now
-        db.accounts[idx].lastError = nil
-        if let cd = db.accounts[idx].cooldownUntil, cd <= now {
+        db.accounts[idx].lastUsed = max(now, db.accounts[idx].lastUsed ?? 0)
+        // A concurrent request may already have recorded a revocation or a quota block.
+        let blocked = db.accounts[idx].isInCooldown(now: now) || db.accounts[idx].isAuthRevoked
+        if !blocked {
             db.accounts[idx].cooldownUntil = nil
+            db.accounts[idx].lastError = nil
         }
-        if let q = quotaUpdate {
+        if !blocked, let q = quotaUpdate, q.lastUpdated >= (db.accounts[idx].quota?.lastUpdated ?? 0) {
             db.accounts[idx].quota = q
             if q.isExhausted(now: now), let r = q.nextBlockingResetAt(now: now) {
                 db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, r)
             }
         }
-        if !db.accounts[idx].disabled {
+        let active = db.accounts.first { $0.id == db.activeAccountId }
+        if db.accounts[idx].isHealthyForUse(now: now),
+           active?.isHealthyForUse(now: now) != true,
+           db.accounts[idx].tierScore >= (active?.tierScore ?? 0) {
             db.activeAccountId = accountId
         }
         try? saveDatabaseLocked(db)
@@ -604,15 +612,23 @@ public final class CodexAuthStore: @unchecked Sendable {
         var db = loadOrMigrateDatabaseLocked()
         guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
         let fallbackCooldown = now + 300 // 5m fallback if server gave no reset timestamp
-        let effectiveReset = max(resetAt ?? fallbackCooldown, now + 15)
+        let blockingReset = quotaUpdate?.nextBlockingResetAt(now: now)
+        let effectiveReset = max(blockingReset ?? resetAt ?? fallbackCooldown, now + 15)
         db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, effectiveReset)
-        db.accounts[idx].lastError = String(error.prefix(180))
+        if !db.accounts[idx].isAuthRevoked {
+            db.accounts[idx].lastError = String(error.prefix(180))
+        }
         if var q = quotaUpdate ?? db.accounts[idx].quota {
             q.limitReached = true
             q.allowed = false
             q.lastUpdated = now
-            if q.primaryResetAt == nil || (q.primaryResetAt ?? 0) <= now {
+            if q.primaryUsedPercent != 100 && q.secondaryUsedPercent != 100 {
+                // No window identified: bound the synthetic block to the reported retry time.
+                q.primaryUsedPercent = 100
                 q.primaryResetAt = effectiveReset
+            } else {
+                if q.primaryUsedPercent == 100 && (q.primaryResetAt ?? 0) <= now { q.primaryResetAt = effectiveReset }
+                if q.secondaryUsedPercent == 100 && (q.secondaryResetAt ?? 0) <= now { q.secondaryResetAt = effectiveReset }
             }
             db.accounts[idx].quota = q
         } else {
@@ -665,11 +681,12 @@ public final class CodexAuthStore: @unchecked Sendable {
         try? saveDatabaseLocked(db)
     }
 
-    public func recordAuthError(accountId: String, error: String) {
+    public func recordAuthError(accountId: String, error: String, expectedAccessToken: String? = nil) {
         lock.lock()
         defer { lock.unlock() }
         var db = loadOrMigrateDatabaseLocked()
-        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }),
+              expectedAccessToken == nil || db.accounts[idx].auth.accessToken == expectedAccessToken else { return }
         db.accounts[idx].lastError = String(error.prefix(180))
         // Immediately rotate sticky active pointer away from a revoked/broken account
         if db.activeAccountId == accountId {
@@ -687,6 +704,7 @@ public final class CodexAuthStore: @unchecked Sendable {
         defer { lock.unlock() }
         var db = loadOrMigrateDatabaseLocked()
         guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+        guard quota.lastUpdated >= (db.accounts[idx].quota?.lastUpdated ?? 0) else { return }
         db.accounts[idx].quota = quota
         if quota.isExhausted(now: now) {
             if let r = quota.nextBlockingResetAt(now: now) {
@@ -694,7 +712,7 @@ public final class CodexAuthStore: @unchecked Sendable {
             }
         } else {
             db.accounts[idx].cooldownUntil = nil
-            db.accounts[idx].lastError = nil
+            if !db.accounts[idx].isAuthRevoked { db.accounts[idx].lastError = nil }
         }
         try? saveDatabaseLocked(db)
     }
@@ -733,7 +751,7 @@ public final class CodexAuthStore: @unchecked Sendable {
         for item in external {
             lastImported = upsertLocked(auth: item, quota: nil, makeActive: db.accounts.isEmpty, into: &db)
         }
-        try? saveDatabaseLocked(db)
+        do { try saveDatabaseLocked(db) } catch { return nil }
         if let active = db.accounts.first(where: { $0.id == db.activeAccountId }) ?? lastImported {
             try? saveLegacyLocked(active.auth)
             return active.auth
@@ -783,16 +801,18 @@ public final class CodexAuthStore: @unchecked Sendable {
             case task(Task<CodexAuthData, Error>)
         }
 
-        let resolution: Resolution = lock.withLock {
+        let resolution: Resolution = try lock.withLock {
             if let existingTask = inFlightRefreshTasks[accountId] {
                 return .task(existingTask)
             }
             let db = loadOrMigrateDatabaseLocked()
-            let latest = db.accounts.first(where: { $0.id == accountId })?.auth ?? account.auth
-            if !forceRefresh && !latest.isExpiredOrExpiringSoon {
+            guard let latest = db.accounts.first(where: { $0.id == accountId })?.auth else {
+                throw CodexError.notAuthenticated
+            }
+            if (!forceRefresh || latest.accessToken != account.auth.accessToken) && !latest.isExpiredOrExpiringSoon {
                 return .immediate(latest)
             }
-            let seed = latest.refreshToken.isEmpty ? account.auth : latest
+            let seed = latest
             let newTask = Task<CodexAuthData, Error> {
                 defer {
                     self.clearInFlightRefreshTask(for: accountId)
@@ -802,9 +822,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                 }
                 do {
                     let refreshed = try await Self.refreshOAuthToken(seed)
-                    _ = try self.upsertAccount(auth: refreshed, quota: nil, makeActive: false)
-                    self.syncBackToCodexCLIIfSameAccount(refreshed)
-                    return refreshed
+                    return try self.commitRefresh(refreshed, replacing: seed, accountId: accountId)
                 } catch {
                     // Fallback: if Codex Desktop rotated the refresh token concurrently, adopt the newer ~/.codex/auth.json token
                     if let adopted = self.adoptNewerExternalTokenIfSameAccount(forAccountId: accountId),
@@ -813,11 +831,12 @@ public final class CodexAuthStore: @unchecked Sendable {
                             return adopted
                         }
                         let retried = try await Self.refreshOAuthToken(adopted)
-                        _ = try self.upsertAccount(auth: retried, quota: nil, makeActive: false)
-                        self.syncBackToCodexCLIIfSameAccount(retried)
-                        return retried
+                        return try self.commitRefresh(retried, replacing: adopted, accountId: accountId)
                     }
-                    self.recordAuthError(accountId: accountId, error: error.localizedDescription)
+                    if case CodexError.refreshFailed(let message) = error,
+                       ["invalid_grant", "token_revoked", "refresh_token_reused", "account_deactivated"].contains(where: { message.lowercased().contains($0) }) {
+                        self.recordAuthError(accountId: accountId, error: error.localizedDescription, expectedAccessToken: seed.accessToken)
+                    }
                     throw error
                 }
             }
@@ -830,6 +849,23 @@ public final class CodexAuthStore: @unchecked Sendable {
             return auth
         case .task(let taskToAwait):
             return try await taskToAwait.value
+        }
+    }
+
+    private func commitRefresh(_ fresh: CodexAuthData, replacing seed: CodexAuthData, accountId: String) throws -> CodexAuthData {
+        try lock.withLock {
+            var db = loadOrMigrateDatabaseLocked()
+            guard let i = db.accounts.firstIndex(where: { $0.id == accountId }),
+                  db.accounts[i].auth.accessToken == seed.accessToken,
+                  db.accounts[i].auth.refreshToken == seed.refreshToken,
+                  db.accounts[i].matchesIdentity(of: fresh) || (seed.accountId == nil && seed.email == nil)
+            else { throw CodexError.notAuthenticated }
+            db.accounts[i].auth = fresh
+            if db.accounts[i].isAuthRevoked { db.accounts[i].lastError = nil }
+            try saveDatabaseLocked(db)
+            if db.activeAccountId == accountId { try? saveLegacyLocked(fresh) }
+            syncBackToCodexCLIIfSameAccount(fresh, replacing: seed)
+            return fresh
         }
     }
 
@@ -852,7 +888,7 @@ public final class CodexAuthStore: @unchecked Sendable {
         ].compactMap { $0 }.filter { existing.matchesIdentity(of: $0) }
 
         guard let newest = externalCandidates.max(by: { $0.expiresAt < $1.expiresAt }),
-              newest.expiresAt > existing.auth.expiresAt || newest.refreshToken != existing.auth.refreshToken else {
+              newest.expiresAt > existing.auth.expiresAt else {
             return nil
         }
         var merged = newest
@@ -860,18 +896,19 @@ public final class CodexAuthStore: @unchecked Sendable {
         if merged.email == nil { merged.email = existing.auth.email }
         if merged.accountId == nil { merged.accountId = existing.auth.accountId }
         db.accounts[idx].auth = merged
-        try? saveDatabaseLocked(db)
+        if existing.isAuthRevoked { db.accounts[idx].lastError = nil }
+        do { try saveDatabaseLocked(db) } catch { return nil }
         return merged
     }
 
     /// Keeps `~/.codex/auth.json` in sync ONLY when it already belongs to the exact same ChatGPT account,
     /// preventing Codex Desktop from seeing a stale single-use refresh token while never switching its account.
-    private func syncBackToCodexCLIIfSameAccount(_ refreshed: CodexAuthData) {
+    private func syncBackToCodexCLIIfSameAccount(_ refreshed: CodexAuthData, replacing seed: CodexAuthData) {
         let cliURL = homeDirectory.appendingPathComponent(".codex/auth.json")
         guard let data = try? Data(contentsOf: cliURL),
               var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               var tokens = obj["tokens"] as? [String: Any],
-              let cliAuth = Self.parseCodexCLIAuthData(data),
+              let cliAuth = Self.parseCodexCLIAuthData(data), cliAuth.refreshToken == seed.refreshToken,
               let a = cliAuth.accountId, !a.isEmpty,
               let b = refreshed.accountId, !b.isEmpty,
               a.caseInsensitiveCompare(b) == .orderedSame,
@@ -999,10 +1036,13 @@ public final class CodexAuthStore: @unchecked Sendable {
             updateQuota(accountId: accountId, quota: parsed.quota)
             // Backfill missing email/accountId from wham/usage response if JWT lacked them
             if (auth.email == nil && parsed.email != nil) || (auth.accountId == nil && parsed.accountId != nil) {
-                var enriched = auth
-                enriched.email = enriched.email ?? parsed.email
-                enriched.accountId = enriched.accountId ?? parsed.accountId
-                _ = try? upsertAccount(auth: enriched, quota: parsed.quota, makeActive: false)
+                lock.withLock {
+                    var db = loadOrMigrateDatabaseLocked()
+                    guard let i = db.accounts.firstIndex(where: { $0.id == accountId && $0.auth.accessToken == auth.accessToken }) else { return }
+                    if db.accounts[i].auth.email == nil { db.accounts[i].auth.email = parsed.email }
+                    if db.accounts[i].auth.accountId == nil { db.accounts[i].auth.accountId = parsed.accountId }
+                    try? saveDatabaseLocked(db)
+                }
             }
             return parsed.quota
         }
@@ -1074,9 +1114,9 @@ public final class CodexAuthStore: @unchecked Sendable {
         let email = (root["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let accountId = (root["account_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
         let planType = (root["plan_type"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
-        let rl = root["rate_limit"] as? [String: Any]
-        let allowed = (rl?["allowed"] as? Bool) ?? true
-        let limitReached = (rl?["limit_reached"] as? Bool) ?? false
+        guard let rl = root["rate_limit"] as? [String: Any], !rl.isEmpty else { return nil }
+        let allowed = (rl["allowed"] as? Bool) ?? true
+        let limitReached = (rl["limit_reached"] as? Bool) ?? false
 
         func parseWindow(_ obj: [String: Any]?) -> (used: Int?, resetAt: Int64?) {
             guard let obj else { return (nil, nil) }
@@ -1092,8 +1132,9 @@ public final class CodexAuthStore: @unchecked Sendable {
             return (used, resetAt)
         }
 
-        let primary = parseWindow(rl?["primary_window"] as? [String: Any])
-        let secondary = parseWindow(rl?["secondary_window"] as? [String: Any])
+        let primary = parseWindow(rl["primary_window"] as? [String: Any])
+        let secondary = parseWindow(rl["secondary_window"] as? [String: Any])
+        guard primary.used != nil || secondary.used != nil || limitReached || !allowed else { return nil }
 
         let snap = CodexQuotaSnapshot(
             planType: planType,
@@ -1140,6 +1181,25 @@ public final class CodexAuthStore: @unchecked Sendable {
             secondaryResetAt: sReset,
             lastUpdated: now
         )
+    }
+
+    /// Status, Retry-After and reset headers alone also occur on WAF and burst throttles.
+    public static func isUsageLimit(status: Int, body: Data, headers: [String: String]) -> Bool {
+        guard [402, 403, 429].contains(status),
+              !(headers["content-type"] ?? "").lowercased().contains("html"),
+              String(decoding: body.prefix(128), as: UTF8.self).trimmingCharacters(in: .whitespacesAndNewlines).first != "<"
+        else { return false }
+        if let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] {
+            let error = root["error"] as? [String: Any] ?? root
+            for key in ["code", "type"] {
+                if let code = error[key] as? String,
+                   ["usage_limit_reached", "usage_limit_exceeded", "insufficient_quota", "quota_exceeded"].contains(code.lowercased()) {
+                    return true
+                }
+            }
+        }
+        // Never infer a permission error's cause from incidental quota telemetry.
+        return status == 429 && parseRateLimitHeaders(headers, existing: nil)?.limitReached == true
     }
 
     /// Parses OpenAI/ChatGPT 429 error JSON (`error.resets_at`, `error.resets_in_seconds`, `Retry-After`, or `x-codex-*` headers)
@@ -1349,7 +1409,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                     return WarmUpResult(accountId: accountId, email: account.displayEmail, model: model, success: true, statusCode: status, error: nil)
                 }
                 let errText = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
-                if status == 429 {
+                if Self.isUsageLimit(status: status, body: data, headers: headers) {
                     let resetAt = Self.parseRateLimitErrorResetAt(body: data, headers: headers)
                     recordRateLimit(accountId: accountId, resetAt: resetAt, error: errText, quotaUpdate: headerQuota)
                     _ = try? await fetchUsage(forAccountId: accountId)
@@ -1393,6 +1453,7 @@ public final class CodexAuthStore: @unchecked Sendable {
     /// Exports all saved Codex accounts into a portable JSON bundle (`0600`, OAuth tokens only — never vault passwords/2FA).
     public func exportAllAccountsJSON() throws -> Data {
         let accounts = loadAccounts()
+        guard !accounts.isEmpty else { throw CodexError.notAuthenticated }
         let items: [[String: Any]] = accounts.map { acc in
             var tokens: [String: Any] = [
                 "access_token": acc.auth.accessToken,
@@ -1440,8 +1501,7 @@ public final class CodexAuthStore: @unchecked Sendable {
             return [single]
         }
         // 3. Try single ~/.codex/auth.json or single export dict
-        if let cli = parseCodexCLIAuthData(data) {
-            var enriched = cli
+        if var enriched = parseCodexCLIAuthData(data) {
             if let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any] {
                 if enriched.email == nil, let em = obj["email"] as? String, !em.isEmpty { enriched.email = em }
                 if enriched.expiresAt <= 0, let exp = (obj["expires_at"] as? NSNumber)?.int64Value { enriched.expiresAt = exp }
@@ -1490,12 +1550,32 @@ public final class CodexAuthStore: @unchecked Sendable {
         guard !parsed.isEmpty else {
             throw CodexError.refreshFailed("No valid Codex account tokens found in JSON")
         }
-        var imported: [CodexAccount] = []
-        for auth in parsed {
-            let acc = try upsertAccount(auth: auth, quota: nil, makeActive: loadAccounts().isEmpty)
-            imported.append(acc)
+        let root = try? JSONSerialization.jsonObject(with: data)
+        let object = root as? [String: Any]
+        let entries = root as? [[String: Any]] ?? object?["accounts"] as? [[String: Any]] ?? (object.map { [$0] } ?? [])
+        var plans: [String: String] = [:]
+        for entry in entries {
+            guard let plan = entry["plan_type"] as? String, !plan.isEmpty,
+                  let tokens = entry["tokens"] as? [String: Any], let access = tokens["access_token"] as? String else { continue }
+            plans[access] = plan
         }
-        return imported
+        lock.lock()
+        defer { lock.unlock() }
+        var db = loadOrMigrateDatabaseLocked()
+        var ids = Set<String>()
+        for auth in parsed {
+            let acc = upsertLocked(auth: auth, quota: nil, makeActive: false, into: &db)
+            if let plan = plans[auth.accessToken], let i = db.accounts.firstIndex(where: { $0.id == acc.id }),
+               db.accounts[i].quota?.planType == nil {
+                var q = db.accounts[i].quota ?? CodexQuotaSnapshot(lastUpdated: 0)
+                q.planType = plan
+                db.accounts[i].quota = q
+            }
+            ids.insert(acc.id)
+        }
+        try saveDatabaseLocked(db)
+        if let active = db.accounts.first(where: { $0.id == db.activeAccountId }) { try? saveLegacyLocked(active.auth) }
+        return db.accounts.filter { ids.contains($0.id) }
     }
 
     // MARK: - Persistence Internals (called under `lock`)
@@ -1522,6 +1602,9 @@ public final class CodexAuthStore: @unchecked Sendable {
             return db
         }
 
+        // Unreadable/corrupt pool files are not a first launch. Do not silently reseed them.
+        guard !FileManager.default.fileExists(atPath: accountsFileURL.path),
+              !FileManager.default.fileExists(atPath: backupAccountsFileURL.path) else { return CodexAccountsDatabase() }
         // First-time migration from legacy single-account `codex_auth.json`, CCP, and `~/.codex/auth.json`
         var db = CodexAccountsDatabase()
         var seeds: [CodexAuthData] = []
@@ -1559,9 +1642,10 @@ public final class CodexAuthStore: @unchecked Sendable {
                 if merged.refreshToken.isEmpty { merged.refreshToken = existing.auth.refreshToken }
                 if merged.email == nil { merged.email = existing.auth.email }
                 if merged.accountId == nil { merged.accountId = existing.auth.accountId }
+                if existing.isAuthRevoked && merged.accessToken != existing.auth.accessToken {
+                    existing.lastError = nil
+                }
                 existing.auth = merged
-                existing.lastError = nil
-                existing.cooldownUntil = nil
             } else {
                 if existing.auth.refreshToken.isEmpty && !auth.refreshToken.isEmpty {
                     existing.auth.refreshToken = auth.refreshToken
@@ -1596,7 +1680,15 @@ public final class CodexAuthStore: @unchecked Sendable {
         return auth
     }
 
+    private var legacyAliasesPool: Bool {
+        let path = fileURL.resolvingSymlinksInPath().standardizedFileURL.path
+        return [accountsFileURL, backupAccountsFileURL].contains {
+            $0.resolvingSymlinksInPath().standardizedFileURL.path.caseInsensitiveCompare(path) == .orderedSame
+        }
+    }
+
     private func saveLegacyLocked(_ auth: CodexAuthData) throws {
+        guard !legacyAliasesPool else { return }
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(auth)
@@ -1607,9 +1699,17 @@ public final class CodexAuthStore: @unchecked Sendable {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(db)
-        // Preserve rolling backup before overwriting when we have valid accounts
-        if !db.accounts.isEmpty, let existing = try? Data(contentsOf: accountsFileURL), !existing.isEmpty {
-            try? SystemOps.atomicReplace(path: backupAccountsFileURL.path, data: existing, mode: 0o600)
+        // Never copy a corrupt primary over the last good backup or overwrite it on read failure.
+        let existing: Data?
+        do { existing = try Data(contentsOf: accountsFileURL) }
+        catch CocoaError.fileReadNoSuchFile { existing = nil }
+        if let existing {
+            _ = try JSONDecoder().decode(CodexAccountsDatabase.self, from: existing)
+            if !db.accounts.isEmpty {
+                try SystemOps.atomicReplace(path: backupAccountsFileURL.path, data: existing, mode: 0o600)
+            }
+        } else if FileManager.default.fileExists(atPath: backupAccountsFileURL.path) {
+            _ = try JSONDecoder().decode(CodexAccountsDatabase.self, from: Data(contentsOf: backupAccountsFileURL))
         }
         try SystemOps.atomicReplace(path: accountsFileURL.path, data: data, mode: 0o600)
     }
@@ -1802,6 +1902,16 @@ public enum CodexTranslators {
         case "max", "ultra", "persistent": return supportsMax ? "max" : "xhigh"
         default: return nil
         }
+    }
+
+    private static func reasoningOptions(_ body: [String: Any], model: String) -> [String: String]? {
+        var options: [String: String] = [:]
+        options["effort"] = resolveReasoningEffort(ProxyTranslators.extractRequestedEffort(from: body), model: model)
+        if let summary = (body["reasoning"] as? [String: Any])?["summary"] as? String,
+           ["auto", "concise", "detailed"].contains(summary) {
+            options["summary"] = summary
+        }
+        return options.isEmpty ? nil : options
     }
 
     public static let defaultInstructions = "You are a helpful coding assistant."
@@ -2055,12 +2165,7 @@ public enum CodexTranslators {
             "store": false,
             "stream": true
         ]
-        if let effort = resolveReasoningEffort(ProxyTranslators.extractRequestedEffort(from: body), model: resolvedModel) {
-            payload["reasoning"] = [
-                "effort": effort,
-                "summary": "auto"
-            ]
-        }
+        payload["reasoning"] = reasoningOptions(body, model: resolvedModel)
 
         if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
             let codexTools: [[String: Any]] = tools.compactMap { t in
@@ -2187,12 +2292,7 @@ public enum CodexTranslators {
             "store": false,
             "stream": true
         ]
-        if let effort = resolveReasoningEffort(ProxyTranslators.extractRequestedEffort(from: body), model: resolvedModel) {
-            payload["reasoning"] = [
-                "effort": effort,
-                "summary": "auto"
-            ]
-        }
+        payload["reasoning"] = reasoningOptions(body, model: resolvedModel)
         if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
             let codexTools: [[String: Any]] = tools.compactMap { t in
                 guard let fn = t["function"] as? [String: Any],
