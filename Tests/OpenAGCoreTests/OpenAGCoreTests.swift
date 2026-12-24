@@ -3154,6 +3154,183 @@ struct OpenAGCoreTests {
         #expect(captured[1].turnState == "sticky-turn-token-v1")
         #expect(logs.last?.cacheReadTokens == 4096)
     }
+
+    @Test("Gemini/Helium translation for Pi & OpenCode: routing, aliases, schema sanitizer, tool images, is_error, tool_choice, SSE errors & usage")
+    func geminiHeliumPiAndOpenCodeTranslations() throws {
+        // 1. Routing: unsuffixed gemini-helium & orchestrator must NEVER fall through to Codex!
+        let cfg = ProxyConfig(port: 8317, defaultTargetId: ProxyConfig.codexTargetId, antigravityEnabled: true, codexEnabled: true)
+        #expect(cfg.resolveRoute(for: "gemini-helium").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "gemini-helium-xhigh").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "gemini-4-helium").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "helium").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "gemini-pro-orchestrator").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "gemini-pro-orchestrator[1m]").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "orchestrator-neon").targetId == ProxyConfig.antigravityTargetId)
+        #expect(cfg.resolveRoute(for: "gemini-3-flash[1m]").targetId == ProxyConfig.antigravityTargetId)
+
+        // 2. Model/effort resolution strips ag/ and [1m] even on fallback and handles Helium family
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-helium") == "gemini-helium-xhigh")
+        #expect(ProxyTranslators.resolveAntigravityModel("ag/gemini-helium", effort: "low") == "gemini-helium-low")
+        #expect(ProxyTranslators.resolveAntigravityModel("gemini-4-helium-medium", effort: "xhigh") == "gemini-helium-xhigh")
+        #expect(ProxyTranslators.resolveAntigravityModel("ag/gemini-pro-orchestrator[1m]") == "gemini-pro-orchestrator")
+        #expect(ProxyTranslators.resolveAntigravityModel("orchestrator-neon") == "gemini-pro-orchestrator-neon")
+        #expect(ProxyConfig.normalizeDefaultAntigravityModel("gemini-helium-xhigh") == "gemini-helium")
+
+        // 3. Schema sanitizer: literal unions, null filtering, $ref, dangling required, tuple items, non-string const/enum, objectless top-level params
+        let rawToolSchema: [String: Any] = [
+            "$schema": "https://json-schema.org/draft/2020-12/schema",
+            "type": "object",
+            "patternProperties": ["^x-": ["type": "string"]],
+            "properties": [
+                "path": ["type": "string"],
+                "mode": ["anyOf": [["const": "replace", "type": "string"], ["const": "insert", "type": "string"], ["type": ["null"]]]],
+                "flag": ["const": true],
+                "mixed": ["enum": ["a", "b", NSNull()]],
+                "nums": ["enum": [1, 2]],
+                "tuple": ["type": "array", "items": [["type": "integer"], ["type": "string"]]],
+                "ref_opt": ["$ref": "#/$defs/MyOpt"]
+            ],
+            "$defs": [
+                "MyOpt": ["type": "object", "properties": ["enabled": ["type": "boolean"]]]
+            ],
+            "required": ["path", "missing_key"]
+        ]
+        let anthReq = ProxyTranslators.anthropicToAntigravity(body: [
+            "tools": [["name": "edit_file", "description": "edit", "input_schema": rawToolSchema]],
+            "tool_choice": ["type": "tool", "name": "edit_file"],
+            "messages": [
+                ["role": "user", "content": "hi"],
+                ["role": "assistant", "content": [["type": "tool_use", "id": "tu1", "name": "edit_file", "input": ["path": "/a"]]]],
+                ["role": "system", "content": "mid-turn reminder"],
+                ["role": "user", "content": [[
+                    "type": "tool_result",
+                    "tool_use_id": "tu1",
+                    "is_error": true,
+                    "content": [
+                        ["type": "text", "text": "boom"],
+                        ["type": "image", "source": ["type": "base64", "media_type": "image/png", "data": "AA=="]]
+                    ]
+                ]]]
+            ]
+        ], resolvedModel: "gemini-helium-xhigh", projectId: "p1")
+        let inner = try #require(anthReq["request"] as? [String: Any])
+        let decl = try #require((((inner["tools"] as? [[String: Any]])?.first?["functionDeclarations"] as? [[String: Any]])?.first))
+        let params = try #require(decl["parameters"] as? [String: Any])
+        #expect(params["patternProperties"] == nil)
+        #expect((params["required"] as? [String]) == ["path"])
+        let props = try #require(params["properties"] as? [String: Any])
+        let mode = try #require(props["mode"] as? [String: Any])
+        #expect((mode["enum"] as? [String]) == ["replace", "insert"])
+        #expect((mode["nullable"] as? Bool) == true)
+        #expect(((props["flag"] as? [String: Any])?["type"] as? String) == "boolean")
+        #expect(((props["flag"] as? [String: Any])?["enum"]) == nil)
+        #expect(((props["mixed"] as? [String: Any])?["enum"] as? [String]) == ["a", "b"])
+        #expect(((props["nums"] as? [String: Any])?["enum"]) == nil)
+        #expect((((props["tuple"] as? [String: Any])?["items"] as? [String: Any])?["type"] as? String) == "integer")
+        #expect(((((props["ref_opt"] as? [String: Any])?["properties"] as? [String: Any])?["enabled"] as? [String: Any])?["type"] as? String) == "boolean")
+
+        let tcCfg = try #require((inner["toolConfig"] as? [String: Any])?["functionCallingConfig"] as? [String: Any])
+        #expect((tcCfg["mode"] as? String) == "ANY")
+        #expect((tcCfg["allowedFunctionNames"] as? [String]) == ["edit_file"])
+
+        // tool_result keeps is_error, attaches image inlineData, and puts functionResponse BEFORE trailing mid-turn system text!
+        let contents = try #require(inner["contents"] as? [[String: Any]])
+        let lastUserParts = try #require(contents.last?["parts"] as? [[String: Any]])
+        let fr = try #require(lastUserParts.first?["functionResponse"] as? [String: Any])
+        #expect(((fr["response"] as? [String: Any])?["error"] as? String) == "boom")
+        #expect(lastUserParts.contains(where: { $0["inlineData"] != nil }))
+        #expect(lastUserParts.last?["text"] as? String == "mid-turn reminder")
+
+        // Non-empty objectless top-level parameters become type: object
+        let objLess = ProxyTranslators.anthropicToAntigravity(body: [
+            "tools": [["name": "noop", "input_schema": ["$schema": "https://json-schema.org/draft/2020-12/schema", "additionalProperties": false]]],
+            "messages": [["role": "user", "content": ""]]
+        ], resolvedModel: "gemini-helium-xhigh", projectId: "p1")
+        let noopDecl = try #require(((((objLess["request"] as? [String: Any])?["tools"] as? [[String: Any]])?.first?["functionDeclarations"] as? [[String: Any]])?.first))
+        #expect(((noopDecl["parameters"] as? [String: Any])?["type"] as? String) == "object")
+
+        // 4. OpenAI translator: max_completion_tokens: null does NOT shadow max_tokens, tool_choice: none maps to NONE, data URI case-insensitive
+        let oaiReq = ProxyTranslators.openAIToAntigravity(body: [
+            "max_completion_tokens": NSNull(),
+            "max_tokens": 512,
+            "tool_choice": "none",
+            "tools": [["type": "function", "function": ["name": "t1", "parameters": ["type": "object", "properties": [String: Any]()]]]],
+            "messages": [
+                ["role": "user", "content": [["type": "text", "text": ""], ["type": "image_url", "image_url": ["url": "DATA:image/png;BASE64,AA=="]]]]
+            ]
+        ], resolvedModel: "gemini-helium-xhigh", projectId: "p1")
+        let oaiInner = try #require(oaiReq["request"] as? [String: Any])
+        #expect(((oaiInner["generationConfig"] as? [String: Any])?["maxOutputTokens"] as? Int) == 512)
+        #expect((((oaiInner["toolConfig"] as? [String: Any])?["functionCallingConfig"] as? [String: Any])?["mode"] as? String) == "NONE")
+        let oaiFirstParts = try #require(((oaiInner["contents"] as? [[String: Any]])?.first?["parts"] as? [[String: Any]]))
+        #expect(oaiFirstParts.count == 1)
+        #expect(oaiFirstParts[0]["inlineData"] != nil)
+
+        // 5. SSE converters: mid-stream error chunks surface error (never 200 stop), message_start subtracts cache, OpenAI emits usage chunk, SAFETY maps cleanly
+        let errChunk = Data("{\"error\":{\"code\":429,\"message\":\"Quota exceeded\"}}".utf8)
+        let aErrConv = ProxyTranslators.AnthropicSSEConverter(requestedModel: "gemini-helium")
+        let aErrOut = aErrConv.processAntigravityChunk(errChunk) + aErrConv.finish()
+        #expect(aErrConv.failedErrorMessage == "Quota exceeded")
+        #expect(aErrConv.failedErrorCode == 429)
+        #expect(aErrOut.contains(where: { $0.contains("event: error") }))
+        #expect(!aErrOut.contains(where: { $0.contains("message_stop") }))
+
+        let oErrConv = ProxyTranslators.OpenAISSEConverter(requestedModel: "gemini-helium")
+        let oErrOut = oErrConv.processAntigravityChunk(errChunk) + oErrConv.finish()
+        #expect(oErrConv.failedErrorMessage == "Quota exceeded")
+        #expect(oErrOut.contains(where: { $0.contains("Quota exceeded") }))
+        #expect(!oErrOut.contains(where: { $0.contains("finish_reason") }))
+
+        let okUsageChunk = Data("""
+        {"response":{"responseId":"r1","candidates":[{"content":{"parts":[{"functionCall":{"id":"","name":"read_file","args":{"path":"/a"}}}]},"finishReason":"STOP"}],"usageMetadata":{"promptTokenCount":500,"cachedContentTokenCount":300,"candidatesTokenCount":40,"thoughtsTokenCount":10}}}
+        """.utf8)
+        let aOkConv = ProxyTranslators.AnthropicSSEConverter(requestedModel: "gemini-helium")
+        let aOkOut = aOkConv.processAntigravityChunk(okUsageChunk) + aOkConv.finish()
+        let msgStart = try #require(aOkOut.first(where: { $0.contains("event: message_start") }))
+        #expect(msgStart.contains("\"input_tokens\":200"))
+        #expect(msgStart.contains("\"cache_read_input_tokens\":300"))
+        // Empty functionCall.id replaced with non-empty generated ID
+        #expect(!aOkOut.contains(where: { $0.contains("\"id\":\"\"") }))
+
+        let oOkConv = ProxyTranslators.OpenAISSEConverter(requestedModel: "gemini-helium")
+        let oOkOut = oOkConv.processAntigravityChunk(okUsageChunk) + oOkConv.finish()
+        #expect(oOkOut.contains(where: { $0.contains("\"cached_tokens\":300") && $0.contains("\"reasoning_tokens\":10") }))
+
+        let safetyChunk = Data("{\"response\":{\"candidates\":[{\"finishReason\":\"SAFETY\"}]}}".utf8)
+        let anthSafety = try #require(try JSONSerialization.jsonObject(with: ProxyTranslators.antigravityToAnthropicResponse(safetyChunk, requestedModel: "gemini-helium")) as? [String: Any])
+        #expect((anthSafety["stop_reason"] as? String) == "refusal")
+        let oaiSafety = try #require(try JSONSerialization.jsonObject(with: ProxyTranslators.antigravityToOpenAIResponse(safetyChunk, requestedModel: "gemini-helium")) as? [String: Any])
+        #expect((((oaiSafety["choices"] as? [[String: Any]])?.first?["finish_reason"] as? String)) == "content_filter")
+
+        // 6. CodexResponseAggregator captures upstream SSE errors
+        let codexAgg = CodexTranslators.CodexResponseAggregator()
+        codexAgg.processEvent(Data("{\"type\":\"error\",\"error\":{\"message\":\"Invalid schema\"}}".utf8))
+        #expect(codexAgg.failedErrorMessage == "Invalid schema")
+
+        // 7. ClientConfigHelper: Pi gives gemini-helium 1M context; OpenCode includes limit, modalities & variants
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-client-meta-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let sampleCatalog = [
+            CatalogModel(id: "gemini-helium", name: "Gemini Helium", providerLabel: "Antigravity", reasoning: true),
+            CatalogModel(id: "gemini-4-carbon", name: "Gemini 4 Carbon", providerLabel: "Antigravity", reasoning: true)
+        ]
+        try ClientConfigHelper.applyToPi(baseURL: "http://127.0.0.1:8317", apiKey: "sk-test", defaultModel: "gemini-helium", models: sampleCatalog, homeDirectory: tmp)
+        let piModelsRoot = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: tmp.appendingPathComponent(".pi/agent/models.json"))) as? [String: Any])
+        let piList = try #require((((piModelsRoot["providers"] as? [String: Any])?["openag"] as? [String: Any])?["models"] as? [[String: Any]]))
+        let piHelium = try #require(piList.first(where: { ($0["id"] as? String) == "gemini-helium" }))
+        let piCarbon = try #require(piList.first(where: { ($0["id"] as? String) == "gemini-4-carbon" }))
+        #expect((piHelium["contextWindow"] as? Int) == 1_000_000)
+        #expect(((piHelium["compat"] as? [String: Any])?["forceAdaptiveThinking"] as? Bool) == true)
+        #expect(((piHelium["thinkingLevelMap"] as? [String: Any])?["xhigh"] as? String) == "xhigh")
+        #expect(((piCarbon["thinkingLevelMap"] as? [String: Any])?["xhigh"] as? String) == "high")
+
+        try ClientConfigHelper.applyToOpenCode(baseURL: "http://127.0.0.1:8317", apiKey: "sk-test", defaultModel: "gemini-helium", models: sampleCatalog, homeDirectory: tmp)
+        let ocRoot = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: tmp.appendingPathComponent(".config/opencode/opencode.json"))) as? [String: Any])
+        let ocHel = try #require((((((ocRoot["provider"] as? [String: Any])?["openag"] as? [String: Any])?["models"] as? [String: Any])?["gemini-helium"] as? [String: Any])))
+        #expect(((ocHel["limit"] as? [String: Any])?["context"] as? Int) == 1_000_000)
+        #expect((((ocHel["modalities"] as? [String: Any])?["input"] as? [String])?.contains("image")) == true)
+        #expect(((ocHel["variants"] as? [String: Any])?["xhigh"]) != nil)
+    }
 }
 
 private final class MockCodexCacheProbeServer: @unchecked Sendable {

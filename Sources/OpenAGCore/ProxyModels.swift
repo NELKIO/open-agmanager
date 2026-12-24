@@ -263,6 +263,9 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
             return "gemini-4-carbon"
         case "gemini-4-hydrogen-high", "gemini-4-hydrogen-medium", "gemini-4-hydrogen-low", "gemini-4-hydrogen-xhigh":
             return "gemini-4-hydrogen"
+        case "gemini-helium-xhigh", "gemini-helium-high", "gemini-helium-medium", "gemini-helium-low",
+             "gemini-4-helium", "gemini-4-helium-xhigh", "gemini-4-helium-high", "gemini-4-helium-medium", "gemini-4-helium-low":
+            return "gemini-helium"
         default:
             return raw
         }
@@ -481,11 +484,24 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
             }
         }
         if antigravityEnabled {
-            let isEffortSuffixed = lower.hasSuffix("-high") || lower.hasSuffix("-low") || lower.hasSuffix("-medium") || lower.hasSuffix("-xhigh")
+            var agBase = lower
+            if agBase.hasPrefix("ag/") {
+                agBase = String(agBase.dropFirst(3))
+            } else if agBase.hasPrefix("antigravity/") {
+                agBase = String(agBase.dropFirst("antigravity/".count))
+            }
+            if let bracket = agBase.firstIndex(of: "[") {
+                agBase = String(agBase[..<bracket])
+            }
+            let isEffortSuffixed = agBase.hasSuffix("-high") || agBase.hasSuffix("-low") || agBase.hasSuffix("-medium") || agBase.hasSuffix("-xhigh")
             if lower.hasPrefix("ag/") || lower.hasPrefix("antigravity/")
-                || lower.hasPrefix("gemini-4-") || lower == "gemini-3-flash"
-                || lower == "claude-sonnet-5-5" || lower == "claude-opus-5-5"
-                || ((lower.hasPrefix("gemini-") || lower.hasPrefix("claude-")) && isEffortSuffixed) {
+                || agBase.hasPrefix("gemini-4-")
+                || agBase == "gemini-helium" || agBase.hasPrefix("gemini-helium-") || agBase == "helium" || agBase.hasPrefix("helium-")
+                || agBase == "gemini-3-flash" || agBase == "gemini-3.8-flash" || agBase == "gemini-3.7-flash" || agBase == "gemini-3.6-flash"
+                || agBase == "gemini-pro-default" || agBase.hasPrefix("gemini-pro-orchestrator")
+                || agBase == "orchestrator" || agBase == "orchestrator-carbon" || agBase == "orchestrator-neon"
+                || agBase == "claude-sonnet-5-5" || agBase == "claude-opus-5-5"
+                || ((agBase.hasPrefix("gemini-") || agBase.hasPrefix("claude-")) && isEffortSuffixed) {
                 return (Self.antigravityTargetId, trimmed)
             }
         }
@@ -799,10 +815,10 @@ public enum ClientConfigHelper {
 
         var modelsDict: [String: Any] = [:]
         for item in models {
-            modelsDict[item.id] = ["name": "\(item.name) · \(item.providerLabel)"]
+            modelsDict[item.id] = Self.openCodeModelMetadata(id: item.id, name: "\(item.name) · \(item.providerLabel)", reasoning: item.reasoning)
         }
         if modelsDict[effectiveModel] == nil {
-            modelsDict[effectiveModel] = ["name": effectiveModel]
+            modelsDict[effectiveModel] = Self.openCodeModelMetadata(id: effectiveModel, name: effectiveModel, reasoning: true)
         }
 
         var providers = (root["provider"] as? [String: Any]) ?? [:]
@@ -919,27 +935,18 @@ public enum ClientConfigHelper {
         var seen = Set<String>()
         for item in models {
             seen.insert(item.id.lowercased())
-            let idLower = item.id.lowercased()
-            let has1M = idLower.contains("gemini-4") || idLower == "deepseek-v4-pro" || idLower == "deepseek-flash"
-            let supportsImage = idLower != "deepseek-v4-pro"
-            piModels.append([
-                "id": item.id,
-                "name": "\(item.name) · \(item.providerLabel)",
-                "reasoning": item.reasoning,
-                "input": supportsImage ? ["text", "image"] : ["text"],
-                "contextWindow": has1M ? 1_000_000 : 200_000,
-                "maxTokens": 32_768
-            ])
+            piModels.append(Self.piModelEntry(
+                id: item.id,
+                name: "\(item.name) · \(item.providerLabel)",
+                reasoning: item.reasoning
+            ))
         }
         if !seen.contains(effectiveModel.lowercased()) {
-            piModels.insert([
-                "id": effectiveModel,
-                "name": effectiveModel,
-                "reasoning": true,
-                "input": ["text", "image"],
-                "contextWindow": 200_000,
-                "maxTokens": 32_768
-            ], at: 0)
+            piModels.insert(Self.piModelEntry(
+                id: effectiveModel,
+                name: effectiveModel,
+                reasoning: true
+            ), at: 0)
         }
 
         var providers = (modelsRoot["providers"] as? [String: Any]) ?? [:]
@@ -1042,6 +1049,78 @@ public enum ClientConfigHelper {
 
     private static func shellQuote(_ value: String) -> String {
         "'" + value.replacingOccurrences(of: "'", with: "'\\''") + "'"
+    }
+
+    private static func modelHas1MContext(_ idLower: String) -> Bool {
+        idLower.contains("gemini-4")
+            || idLower.contains("gemini-helium")
+            || idLower == "helium"
+            || idLower.hasPrefix("helium-")
+            || idLower == "deepseek-v4-pro"
+            || idLower == "deepseek-flash"
+    }
+
+    private static func modelSupportsImage(_ idLower: String) -> Bool {
+        idLower != "deepseek-v4-pro"
+    }
+
+    private static func modelSupportsXHigh(_ idLower: String) -> Bool {
+        idLower.contains("neon") || idLower.contains("hydrogen") || idLower.contains("helium")
+            || idLower.contains("gpt-6") || idLower.contains("gpt-5.6")
+    }
+
+    private static func piModelEntry(id: String, name: String, reasoning: Bool) -> [String: Any] {
+        let idLower = id.lowercased()
+        var entry: [String: Any] = [
+            "id": id,
+            "name": name,
+            "reasoning": reasoning,
+            "input": modelSupportsImage(idLower) ? ["text", "image"] : ["text"],
+            "contextWindow": modelHas1MContext(idLower) ? 1_000_000 : 200_000,
+            "maxTokens": 32_768
+        ]
+        if reasoning {
+            // Pi defaults non-built-in anthropic-messages models to budget_tokens (collapsing high & xhigh to 16384).
+            // Force adaptive thinking + explicit thinkingLevelMap so output_config.effort passes through faithfully.
+            entry["compat"] = ["forceAdaptiveThinking": true]
+            entry["thinkingLevelMap"] = [
+                "low": "low",
+                "medium": "medium",
+                "high": "high",
+                "xhigh": modelSupportsXHigh(idLower) ? "xhigh" : "high"
+            ]
+        }
+        return entry
+    }
+
+    private static func openCodeModelMetadata(id: String, name: String, reasoning: Bool) -> [String: Any] {
+        let lower = id.lowercased()
+        let has1M = modelHas1MContext(lower)
+        let supportsImage = modelSupportsImage(lower)
+        var meta: [String: Any] = [
+            "name": name,
+            "reasoning": reasoning,
+            "limit": [
+                "context": has1M ? 1_000_000 : 200_000,
+                "output": 32_768
+            ],
+            "modalities": [
+                "input": supportsImage ? ["text", "image"] : ["text"],
+                "output": ["text"]
+            ]
+        ]
+        if reasoning {
+            var variants: [String: Any] = [
+                "low": ["reasoning_effort": "low"],
+                "medium": ["reasoning_effort": "medium"],
+                "high": ["reasoning_effort": "high"]
+            ]
+            if modelSupportsXHigh(lower) {
+                variants["xhigh"] = ["reasoning_effort": "xhigh"]
+            }
+            meta["variants"] = variants
+        }
+        return meta
     }
 
     private static func existingConfig(_ url: URL) throws -> (Data, [String: Any])? {

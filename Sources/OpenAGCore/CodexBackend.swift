@@ -2694,6 +2694,7 @@ public enum CodexTranslators {
         private var inputTokens = 0
         private var outputTokens = 0
         private var cachedInputTokens = 0
+        public private(set) var failedErrorMessage: String? = nil
 
         public init() {}
 
@@ -2727,6 +2728,12 @@ public enum CodexTranslators {
                         cachedInputTokens = max(cachedInputTokens, ct)
                     }
                 }
+            case "response.failed", "error":
+                let errObj = ((root["response"] as? [String: Any])?["error"] as? [String: Any])
+                    ?? (root["error"] as? [String: Any])
+                failedErrorMessage = (errObj?["message"] as? String)
+                    ?? (root["message"] as? String)
+                    ?? "Codex upstream error"
             default:
                 break
             }

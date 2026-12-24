@@ -1024,7 +1024,7 @@ public final class LocalProxyServer: @unchecked Sendable {
 
         // POST /v1/messages/count_tokens (Claude Code helper)
         if req.method == "POST" && (cleanPath == "/v1/messages/count_tokens" || cleanPath == "/messages/count_tokens") {
-            let est = max(1, req.body.count / 4)
+            let est = Self.estimateTokensExcludingBase64(req.body)
             await writeJSONResponse(to: client, status: 200, body: Data("{\"input_tokens\":\(est)}".utf8))
             await client.finishAndClose()
             return
@@ -1288,6 +1288,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                             if status == 429 || status == 403 || status == 404 {
                                 let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
                                 recordFailoverError(status, String(data: errBytes, encoding: .utf8) ?? "HTTP \(status)")
+                                if status == 404 && endpointIdx + 1 < endpoints.count {
+                                    endpointIdx += 1
+                                    shouldTryNextAccount = true
+                                    continue
+                                }
                                 if status == 429 {
                                     rateLimitedInPass.append(account)
                                 }
@@ -1309,26 +1314,32 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 return
                             }
 
-                            lock.withLock { stickyAntigravityAccountByGroup[agGroupKey] = account.id }
                             guard await writeSSEHeaders(to: client) else { return }
                             sseHeadersSent = true
                             let anthropicConv = isAnthropic ? ProxyTranslators.AnthropicSSEConverter(requestedModel: requestedModel) : nil
                             let openAIConv = isAnthropic ? nil : ProxyTranslators.OpenAISSEConverter(requestedModel: requestedModel)
                             var usage = UsageTracker()
+                            var pinnedSticky = false
 
                             let completed = try await Self.streamSSEPayloads(from: stream, client: client) { chunkData in
                                 usage.absorbJSON(chunkData, detectFirstToken: true)
                                 let outEvents = isAnthropic
                                     ? (anthropicConv?.processAntigravityChunk(chunkData) ?? [])
                                     : (openAIConv?.processAntigravityChunk(chunkData) ?? [])
+                                let chunkErr = anthropicConv?.failedErrorMessage ?? openAIConv?.failedErrorMessage
+                                if !pinnedSticky && chunkErr == nil && !outEvents.isEmpty {
+                                    pinnedSticky = true
+                                    self.lock.withLock { self.stickyAntigravityAccountByGroup[agGroupKey] = account.id }
+                                }
                                 for ev in outEvents {
                                     if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
                                         return false
                                     }
                                 }
-                                return true
+                                return chunkErr == nil
                             }
-                            if completed {
+                            let streamErr = anthropicConv?.failedErrorMessage ?? openAIConv?.failedErrorMessage
+                            if completed && streamErr == nil {
                                 let finalEvents = isAnthropic
                                     ? (anthropicConv?.finish() ?? [])
                                     : (openAIConv?.finish() ?? [])
@@ -1336,18 +1347,22 @@ public final class LocalProxyServer: @unchecked Sendable {
                                     if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
                                 }
                                 await finishChunkedStream(to: client)
+                            } else if streamErr != nil {
+                                await finishChunkedStream(to: client)
                             }
+                            let finalStatus = streamErr != nil ? (anthropicConv?.failedErrorCode ?? openAIConv?.failedErrorCode ?? 502) : (completed ? 200 : 499)
+                            let finalError = streamErr.map { String($0.prefix(120)) } ?? (completed ? nil : "Client disconnected")
                             emitLog(
                                 method: "POST",
                                 path: path,
                                 reqModel: requestedModel,
                                 resModel: resolvedModel,
                                 route: account.email,
-                                status: completed ? 200 : 499,
+                                status: finalStatus,
                                 startTime: startTime,
                                 usage: usage,
                                 isStream: true,
-                                error: completed ? nil : "Client disconnected"
+                                error: finalError
                             )
                             return
                         } else {
@@ -1367,6 +1382,11 @@ public final class LocalProxyServer: @unchecked Sendable {
                             }
                             if status == 429 || status == 403 || status == 404 {
                                 recordFailoverError(status, String(data: data, encoding: .utf8) ?? "HTTP \(status)")
+                                if status == 404 && endpointIdx + 1 < endpoints.count {
+                                    endpointIdx += 1
+                                    shouldTryNextAccount = true
+                                    continue
+                                }
                                 if status == 429 {
                                     rateLimitedInPass.append(account)
                                 }
@@ -1718,6 +1738,22 @@ public final class LocalProxyServer: @unchecked Sendable {
                             return !client.isClosed
                         }
                         if completed {
+                            if let errMsg = agg.failedErrorMessage {
+                                await writeErrorJSON(to: client, status: 502, message: String(errMsg.prefix(400)), isAnthropic: isAnthropic)
+                                emitLog(
+                                    method: "POST",
+                                    path: path,
+                                    reqModel: requestedModel,
+                                    resModel: loggedModel,
+                                    route: routeLabel,
+                                    status: 502,
+                                    startTime: startTime,
+                                    usage: usage,
+                                    isStream: false,
+                                    error: String(errMsg.prefix(120))
+                                )
+                                return
+                            }
                             let outData = isAnthropic
                                 ? agg.buildAnthropicJSON(requestedModel: requestedModel)
                                 : agg.buildOpenAIJSON(requestedModel: requestedModel)
@@ -2257,6 +2293,29 @@ public final class LocalProxyServer: @unchecked Sendable {
     @discardableResult
     private func finishChunkedStream(to client: AsyncClientConnection) async -> Bool {
         await client.sendAll(Data("0\r\n\r\n".utf8))
+    }
+
+    static func estimateTokensExcludingBase64(_ body: Data) -> Int {
+        guard let obj = try? JSONSerialization.jsonObject(with: body) else {
+            return max(1, body.count / 4)
+        }
+        var textBytes = 0
+        var imageCount = 0
+        func walk(_ node: Any, key: String?) {
+            if let s = node as? String {
+                if (key == "data" && s.count > 256) || s.lowercased().hasPrefix("data:image/") {
+                    imageCount += 1
+                } else {
+                    textBytes += s.utf8.count
+                }
+            } else if let dict = node as? [String: Any] {
+                for (k, v) in dict { walk(v, key: k) }
+            } else if let arr = node as? [Any] {
+                for v in arr { walk(v, key: nil) }
+            }
+        }
+        walk(obj, key: nil)
+        return max(1, (textBytes / 4) + (imageCount * 256))
     }
 
     /// Emits a valid protocol-level SSE error event inside an already-started chunked SSE stream
