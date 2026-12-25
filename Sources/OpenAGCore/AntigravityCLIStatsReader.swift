@@ -92,16 +92,20 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                 if let cached {
                     allEvents.append(contentsOf: cached)
                 } else {
-                    let parsed = Self.parseConversationDB(
+                    let result = Self.parseConversationDBWithCacheHint(
                         at: fileURL,
                         providerLabel: src.providerLabel,
                         endpointTag: src.endpointTag,
-                        fallbackMtime: Int64(latestMtime > 0 ? latestMtime : now.timeIntervalSince1970)
+                        fallbackMtime: Int64(latestMtime > 0 ? latestMtime : now.timeIntervalSince1970),
+                        hasNonEmptyWAL: fp.walSize > 0
                     )
-                    lock.withLock {
-                        cache[path] = CachedFile(fingerprint: fp, events: parsed)
+                    let fpAfter = fingerprint(for: fileURL)
+                    if result.cacheable && fpAfter == fp {
+                        lock.withLock {
+                            cache[path] = CachedFile(fingerprint: fp, events: result.events)
+                        }
                     }
-                    allEvents.append(contentsOf: parsed)
+                    allEvents.append(contentsOf: result.events)
                 }
             }
         }
@@ -113,9 +117,24 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             }
         }
 
-        return allEvents
-            .filter { $0.timestamp >= cutoffTs }
-            .sorted { $0.timestamp < $1.timestamp }
+        // Deduplicate by deterministic event ID in case the same conversation appears in both CLI and IDE dirs
+        var dedupById: [UUID: UsageEvent] = [:]
+        dedupById.reserveCapacity(allEvents.count)
+        for ev in allEvents where ev.timestamp >= cutoffTs {
+            if let existing = dedupById[ev.id] {
+                if ev.totalTokens > existing.totalTokens
+                    || (ev.totalTokens == existing.totalTokens && ev.endpoint == "agy-cli" && existing.endpoint != "agy-cli") {
+                    dedupById[ev.id] = ev
+                }
+            } else {
+                dedupById[ev.id] = ev
+            }
+        }
+
+        return dedupById.values.sorted {
+            if $0.timestamp != $1.timestamp { return $0.timestamp < $1.timestamp }
+            return $0.id.uuidString < $1.id.uuidString
+        }
     }
 
     private func fingerprint(for dbURL: URL) -> FileFingerprint {
@@ -140,11 +159,33 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         endpointTag: String,
         fallbackMtime: Int64
     ) -> [UsageEvent] {
+        let walAttrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path + "-wal")
+        let walSize = (walAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
+        return parseConversationDBWithCacheHint(
+            at: fileURL,
+            providerLabel: providerLabel,
+            endpointTag: endpointTag,
+            fallbackMtime: fallbackMtime,
+            hasNonEmptyWAL: walSize > 0
+        ).events
+    }
+
+    private static func parseConversationDBWithCacheHint(
+        at fileURL: URL,
+        providerLabel: String,
+        endpointTag: String,
+        fallbackMtime: Int64,
+        hasNonEmptyWAL: Bool
+    ) -> (events: [UsageEvent], cacheable: Bool) {
         // Try normal read-only URI first (reads active -wal journal too); fall back to immutable=1 if locked/read-only dir
         if let events = queryDB(at: fileURL, immutable: false, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime) {
-            return events
+            return (events, true)
         }
-        return queryDB(at: fileURL, immutable: true, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime) ?? []
+        if let events = queryDB(at: fileURL, immutable: true, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime) {
+            // Never permanently cache an immutable=1 snapshot when an uncheckpointed -wal exists
+            return (events, !hasNonEmptyWAL)
+        }
+        return ([], false)
     }
 
     private static func queryDB(
@@ -171,10 +212,13 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         var responseTimestamps: [String: Int64] = [:]
 
         var stepStmt: OpaquePointer?
-        if sqlite3_prepare_v2(handle, "SELECT idx, metadata FROM steps", -1, &stepStmt, nil) == SQLITE_OK,
-           let stmt = stepStmt {
+        let stepPrepRC = sqlite3_prepare_v2(handle, "SELECT idx, metadata FROM steps", -1, &stepStmt, nil)
+        if stepPrepRC == SQLITE_OK, let stmt = stepStmt {
             defer { sqlite3_finalize(stmt) }
-            while sqlite3_step(stmt) == SQLITE_ROW {
+            var stepRC: Int32 = SQLITE_OK
+            while true {
+                stepRC = sqlite3_step(stmt)
+                if stepRC != SQLITE_ROW { break }
                 let sidx = Int(sqlite3_column_int64(stmt, 0))
                 guard let ptr = sqlite3_column_blob(stmt, 1) else { continue }
                 let len = Int(sqlite3_column_bytes(stmt, 1))
@@ -188,6 +232,10 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                     }
                 }
             }
+            guard stepRC == SQLITE_DONE else { return nil }
+        } else {
+            let errMsg = sqlite3_errmsg(handle).map { String(cString: $0).lowercased() } ?? ""
+            guard errMsg.contains("no such table") else { return nil }
         }
 
         // 2. Read generation metadata rows from `gen_metadata`
@@ -201,7 +249,10 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         let dbId = fileURL.deletingPathExtension().lastPathComponent
         var events: [UsageEvent] = []
 
-        while sqlite3_step(stmt) == SQLITE_ROW {
+        var genRC: Int32 = SQLITE_OK
+        while true {
+            genRC = sqlite3_step(stmt)
+            if genRC != SQLITE_ROW { break }
             let gidx = Int(sqlite3_column_int64(stmt, 0))
             guard let ptr = sqlite3_column_blob(stmt, 1) else { continue }
             let len = Int(sqlite3_column_bytes(stmt, 1))
@@ -221,6 +272,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                 events.append(ev)
             }
         }
+        guard genRC == SQLITE_DONE else { return nil }
         return events
     }
 
@@ -306,16 +358,17 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             switch (field.number, field.wireType) {
             case (4, 2): // usage / responseMetadata
                 for uf in parseProtobufFields(field.bytes) {
+                    let safeTokenCount: Int = uf.varint <= UInt64(Int.max / 4) ? Int(uf.varint) : 0
                     switch (uf.number, uf.wireType) {
-                    case (2, 0): freshInput = Int(truncatingIfNeeded: uf.varint)
-                    case (3, 0): outputTokens = Int(truncatingIfNeeded: uf.varint)
-                    case (5, 0): cacheReadTokens = Int(truncatingIfNeeded: uf.varint)
+                    case (2, 0): freshInput = safeTokenCount
+                    case (3, 0): outputTokens = safeTokenCount
+                    case (5, 0): cacheReadTokens = safeTokenCount
                     case (7, 2):
                         if let s = String(data: uf.bytes, encoding: .utf8), !s.isEmpty {
                             responseId = s
                         }
-                    case (9, 0): reasoningTokens = Int(truncatingIfNeeded: uf.varint)
-                    case (10, 0): visibleOutputTokens = Int(truncatingIfNeeded: uf.varint)
+                    case (9, 0): reasoningTokens = safeTokenCount
+                    case (10, 0): visibleOutputTokens = safeTokenCount
                     default: break
                     }
                 }
@@ -353,14 +406,16 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         }
 
         let effectiveError = topError ?? nestedError
-        let totalInput = max(0, freshInput) + max(0, cacheReadTokens)
+        let (totalInput, inputOverflow) = max(0, freshInput).addingReportingOverflow(max(0, cacheReadTokens))
+        let safeTotalInput = inputOverflow ? Int.max / 2 : totalInput
         if outputTokens == 0 && (reasoningTokens > 0 || visibleOutputTokens > 0) {
-            outputTokens = reasoningTokens + visibleOutputTokens
+            let (outSum, outOverflow) = max(0, reasoningTokens).addingReportingOverflow(max(0, visibleOutputTokens))
+            outputTokens = outOverflow ? Int.max / 2 : outSum
         }
-        let durationMs = (ttftMs ?? 0) + (streamMs ?? 0)
+        let durationMs = min(3_600_000, (ttftMs ?? 0) + (streamMs ?? 0))
 
         // Skip completely empty placeholder rows (no tokens, no error, no timing)
-        guard totalInput > 0 || outputTokens > 0 || effectiveError != nil || durationMs > 0 else {
+        guard safeTotalInput > 0 || outputTokens > 0 || effectiveError != nil || durationMs > 0 else {
             return nil
         }
 
@@ -393,7 +448,12 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             finalEndpoint = endpointTag
         }
 
-        let stableKey = "\(finalEndpoint)|\(responseId ?? "\(dbId)#\(rowIdx)")"
+        let stableKey: String
+        if let rid = responseId, !rid.isEmpty {
+            stableKey = "resp|\(rid)"
+        } else {
+            stableKey = "\(finalEndpoint)|\(dbId)#\(rowIdx)"
+        }
         let stableUUID = deterministicUUID(from: stableKey)
 
         return UsageEvent(
@@ -407,7 +467,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             statusCode: statusCode,
             durationMs: durationMs,
             ttftMs: ttftMs,
-            inputTokens: totalInput,
+            inputTokens: safeTotalInput,
             outputTokens: outputTokens,
             cacheReadTokens: cacheReadTokens,
             cacheWriteTokens: 0,
@@ -447,6 +507,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             base = String(base.dropLast("-tiered".count))
         } else if lower.hasSuffix("-control") {
             base = String(base.dropLast("-control".count))
+        } else if lower == "gemini-4-helium" {
+            base = "gemini-helium"
         } else if lower == "gemini-3.8-flash-n" {
             base = "gemini-3.8-flash"
         } else if lower == "gemini-3-flash-a" {
@@ -466,6 +528,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         }
         if lower.contains("gemini 4 neon") { return "gemini-4-neon" }
         if lower.contains("gemini 4 carbon") { return "gemini-4-carbon" }
+        if lower.contains("gemini 4 helium") || lower.contains("gemini helium") { return "gemini-helium" }
         if lower.contains("gemini 4 hydrogen") { return "gemini-4-hydrogen" }
         if lower.contains("gemini 3 flash") { return "gemini-3-flash" }
         if lower.contains("claude opus 5.5") { return "claude-opus-5-5" }
@@ -477,27 +540,46 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             .replacingOccurrences(of: " ", with: "-")
     }
 
+    private static func containsNumericCode(_ text: String, _ code: String) -> Bool {
+        var searchRange = text.startIndex..<text.endIndex
+        while let r = text.range(of: code, range: searchRange) {
+            let beforeOK = (r.lowerBound == text.startIndex) || !text[text.index(before: r.lowerBound)].isASCII || !text[text.index(before: r.lowerBound)].isNumber
+            let afterOK = (r.upperBound == text.endIndex) || !text[r.upperBound].isASCII || !text[r.upperBound].isNumber
+            if beforeOK && afterOK { return true }
+            searchRange = r.upperBound..<text.endIndex
+        }
+        return false
+    }
+
     private static func classifyStatusCode(error: String?) -> Int {
         guard let err = error?.lowercased(), !err.isEmpty else { return 200 }
         if err.contains("context canceled") || err.contains("cancelled") || err.contains("canceled") {
             return 499
         }
-        if err.contains("429") || err.contains("resource_exhausted") { return 429 }
-        if err.contains("403") || err.contains("permission_denied") { return 403 }
-        if err.contains("401") || err.contains("unauthenticated") { return 401 }
-        if err.contains("404") || err.contains("not_found") { return 404 }
-        if err.contains("503") || err.contains("unavailable") { return 503 }
+        if containsNumericCode(err, "429") || err.contains("resource_exhausted") { return 429 }
+        if containsNumericCode(err, "403") || err.contains("permission_denied") { return 403 }
+        if containsNumericCode(err, "401") || err.contains("unauthenticated") { return 401 }
+        if containsNumericCode(err, "404") || err.contains("not_found") { return 404 }
+        if containsNumericCode(err, "503") || err.contains("unavailable") { return 503 }
         return 500
     }
 
     // MARK: - Lightweight Gen Error Extractor (used by PTY auto-rotate monitor)
 
     static func extractGenModelEffortAndError(from blob: Data) -> (baseModel: String?, effort: String?, error: String?) {
+        let info = extractGenRowInfo(from: blob)
+        return (info.baseModel, info.effort, info.error)
+    }
+
+    static func extractGenRowInfo(from blob: Data) -> (baseModel: String?, effort: String?, error: String?, stepIndices: [Int]) {
         var f1Data: Data?
         var topError: String?
+        var stepIndices: [Int] = []
         for field in parseProtobufFields(blob) {
             switch (field.number, field.wireType) {
             case (1, 2): f1Data = field.bytes
+            case (2, 2): stepIndices.append(contentsOf: decodePackedVarints(field.bytes))
+            case (2, 0): stepIndices.append(Int(truncatingIfNeeded: field.varint))
             case (5, 2):
                 if let s = String(data: field.bytes, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines), !s.isEmpty {
                     topError = s
@@ -543,7 +625,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                 }
             }
         }
-        return (resolvedModel, resolvedEffort, topError ?? nestedError)
+        return (resolvedModel, resolvedEffort, topError ?? nestedError, stepIndices)
     }
 
     // MARK: - Low-Level Protobuf Primitives
@@ -580,8 +662,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                 case 2: // length-delimited
                     guard let (lenU64, p2) = decodeVarint(ptr, count: count, pos: pos) else { return }
                     pos = p2
-                    let len = Int(truncatingIfNeeded: lenU64)
-                    guard len >= 0, pos + len <= count else { return }
+                    guard lenU64 <= UInt64(count - pos) else { return }
+                    let len = Int(lenU64)
                     let slice = Data(bytes: ptr.advanced(by: pos), count: len)
                     pos += len
                     fields.append(ProtoField(number: fieldNum, wireType: 2, varint: 0, bytes: slice))
@@ -652,7 +734,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                 found = true
             }
         }
-        guard found else { return nil }
+        guard found, secs >= 0, secs < 3600, nanos >= 0, nanos < 1_000_000_000 else { return nil }
         let ms = secs * 1000 + nanos / 1_000_000
         return ms >= 0 && ms < 3_600_000 ? Int(ms) : nil
     }

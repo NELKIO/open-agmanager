@@ -293,6 +293,9 @@ public enum CodexBrowserProfileManager {
         url: URL,
         rootURL: URL = defaultProfilesRootURL
     ) throws {
+        guard let scheme = url.scheme?.lowercased(), scheme == "http" || scheme == "https" else {
+            throw CodexBrowserProfileError.launchFailed("Unsupported URL scheme")
+        }
         guard let browserApp = detectInstalledBrowserApp() else {
             throw CodexBrowserProfileError.noChromiumBrowserFound
         }
@@ -306,24 +309,18 @@ public enum CodexBrowserProfileManager {
             guard fchmod(fd, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
         }
 
-        let proc = Process()
-        proc.executableURL = URL(fileURLWithPath: "/usr/bin/open")
-        proc.arguments = [
+        let res = SystemOps.runProcess("/usr/bin/open", arguments: [
             "-na", browserApp,
             "--args",
             "--user-data-dir=\(profileDir.path)",
             "--no-first-run",
             "--no-default-browser-check",
+            "--",
             url.absoluteString
-        ]
-        let errPipe = Pipe()
-        proc.standardError = errPipe
-        try proc.run()
-        proc.waitUntilExit()
-        if proc.terminationStatus != 0 {
-            let errText = String(data: errPipe.fileHandleForReading.readDataToEndOfFile(), encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? "exit \(proc.terminationStatus)"
-            throw CodexBrowserProfileError.launchFailed(errText)
+        ], timeout: 15)
+        if res.exitCode != 0 {
+            let errText = res.stderr.trimmingCharacters(in: .whitespacesAndNewlines)
+            throw CodexBrowserProfileError.launchFailed(errText.isEmpty ? "exit \(res.exitCode)" : errText)
         }
     }
 

@@ -317,6 +317,158 @@ public enum CLIAutoRotateTrigger: Equatable, Sendable {
     case verificationRequired
 }
 
+/// Stateful ANSI/VT100 escape sequence stripper that safely handles CSI, OSC, DCS, APC, PM, SOS,
+/// and charset designation sequences split across arbitrary PTY chunk boundaries.
+public struct ANSIStreamStripper: Sendable {
+    private enum State: Sendable {
+        case normal
+        case esc
+        case csi
+        case osc
+        case oscEsc
+        case stString
+        case stStringEsc
+        case charset
+    }
+
+    private var state: State = .normal
+    private var pendingCR: Bool = false
+
+    public init() {}
+
+    public mutating func reset() {
+        state = .normal
+        pendingCR = false
+    }
+
+    public mutating func strip(_ input: String) -> String {
+        guard !input.isEmpty else { return "" }
+        var result = ""
+        result.reserveCapacity(input.count)
+        let bytes = Array(input.utf8)
+        var i = 0
+
+        while i < bytes.count {
+            let b = bytes[i]
+            if pendingCR {
+                pendingCR = false
+                if b != 0x0A {
+                    if !result.hasSuffix("\n") {
+                        result.append("\n")
+                    }
+                }
+            }
+
+            switch state {
+            case .normal:
+                if b == 0x1B {
+                    state = .esc
+                    i += 1
+                    continue
+                }
+                if b == 0x0D {
+                    if i + 1 < bytes.count {
+                        if bytes[i + 1] == 0x0A {
+                            i += 1
+                            continue
+                        }
+                        if !result.isEmpty && !result.hasSuffix("\n") {
+                            result.append("\n")
+                        }
+                    } else {
+                        pendingCR = true
+                    }
+                    i += 1
+                    continue
+                }
+                if b < 0x80 {
+                    if b >= 0x20 || b == 0x0A || b == 0x09 {
+                        result.append(Character(UnicodeScalar(b)))
+                    }
+                    i += 1
+                } else {
+                    let start = i
+                    i += 1
+                    while i < bytes.count && (bytes[i] & 0xC0) == 0x80 {
+                        i += 1
+                    }
+                    if let s = String(bytes: bytes[start..<i], encoding: .utf8) {
+                        result.append(s)
+                    }
+                }
+
+            case .esc:
+                if b == 0x5B { // CSI: ESC [
+                    state = .csi
+                } else if b == 0x5D { // OSC: ESC ]
+                    state = .osc
+                } else if b == 0x50 || b == 0x5F || b == 0x5E || b == 0x58 { // DCS/APC/PM/SOS
+                    state = .stString
+                } else if b == 0x28 || b == 0x29 || b == 0x2A || b == 0x2B { // Charset: ESC ( / ) / * / + <final>
+                    state = .charset
+                } else {
+                    state = .normal
+                }
+                i += 1
+
+            case .charset:
+                state = .normal
+                i += 1
+
+            case .csi:
+                if b >= 0x40 && b <= 0x7E {
+                    state = .normal
+                    // Cursor positioning / vertical movement / clear-screen separate TUI rows
+                    if b == 0x48 || b == 0x66 || b == 0x41 || b == 0x42
+                        || b == 0x45 || b == 0x46 || b == 0x4A {
+                        if !result.isEmpty && !result.hasSuffix("\n") {
+                            result.append("\n")
+                        }
+                    }
+                } else if b == 0x1B {
+                    state = .esc
+                }
+                i += 1
+
+            case .osc:
+                if b == 0x07 {
+                    state = .normal
+                } else if b == 0x1B {
+                    state = .oscEsc
+                }
+                i += 1
+
+            case .oscEsc:
+                if b == 0x5C { // ST (ESC \)
+                    state = .normal
+                } else if b == 0x1B {
+                    state = .oscEsc
+                } else {
+                    state = .osc
+                }
+                i += 1
+
+            case .stString:
+                if b == 0x1B {
+                    state = .stStringEsc
+                }
+                i += 1
+
+            case .stStringEsc:
+                if b == 0x5C {
+                    state = .normal
+                } else if b == 0x1B {
+                    state = .stStringEsc
+                } else {
+                    state = .stString
+                }
+                i += 1
+            }
+        }
+        return result
+    }
+}
+
 public enum CLIQuotaErrorClassifier {
     /// Classifies an error string recorded in `agy`'s `gen_metadata` SQLite table.
     public static func classifyGenMetadataError(_ rawError: String) -> CLIAutoRotateTrigger? {
@@ -338,84 +490,12 @@ public enum CLIQuotaErrorClassifier {
         return nil
     }
 
-    /// Strips CSI / OSC ANSI terminal escape sequences from PTY output before high-precision error matching.
+    /// Strips CSI / OSC / DCS / APC / charset ANSI terminal escape sequences from PTY output before high-precision error matching.
     /// Converts cursor-movement/screen-clear CSI codes (`H`, `f`, `A`, `B`, `E`, `F`, `J`) and lone `\r`
     /// into line breaks so TUI screen rows remain cleanly separated.
     public static func stripANSI(_ input: String) -> String {
-        var result = ""
-        result.reserveCapacity(input.count)
-        let bytes = Array(input.utf8)
-        var i = 0
-        while i < bytes.count {
-            let b = bytes[i]
-            if b == 0x1B { // ESC
-                i += 1
-                guard i < bytes.count else { break }
-                let next = bytes[i]
-                if next == 0x5B { // CSI: ESC [ ... final byte 0x40..0x7E
-                    i += 1
-                    while i < bytes.count && !(bytes[i] >= 0x40 && bytes[i] <= 0x7E) {
-                        i += 1
-                    }
-                    if i < bytes.count {
-                        let finalByte = bytes[i]
-                        i += 1
-                        // Cursor positioning / vertical movement / clear-screen separate TUI rows
-                        if finalByte == 0x48 || finalByte == 0x66 || finalByte == 0x41 || finalByte == 0x42
-                            || finalByte == 0x45 || finalByte == 0x46 || finalByte == 0x4A {
-                            if !result.isEmpty && !result.hasSuffix("\n") {
-                                result.append("\n")
-                            }
-                        }
-                    }
-                } else if next == 0x5D { // OSC: ESC ] ... BEL (0x07) or ST (ESC \)
-                    i += 1
-                    while i < bytes.count {
-                        if bytes[i] == 0x07 {
-                            i += 1
-                            break
-                        }
-                        if bytes[i] == 0x1B && i + 1 < bytes.count && bytes[i + 1] == 0x5C {
-                            i += 2
-                            break
-                        }
-                        i += 1
-                    }
-                } else {
-                    i += 1
-                }
-                continue
-            }
-            if b == 0x0D { // CR: treat lone \r as newline so overwritten TUI lines don't concatenate
-                if i + 1 < bytes.count && bytes[i + 1] == 0x0A {
-                    i += 1
-                    continue
-                }
-                if !result.isEmpty && !result.hasSuffix("\n") {
-                    result.append("\n")
-                }
-                i += 1
-                continue
-            }
-            // Append valid UTF-8 scalar runs or printable ASCII
-            if b < 0x80 {
-                if b >= 0x20 || b == 0x0A || b == 0x09 {
-                    result.append(Character(UnicodeScalar(b)))
-                }
-                i += 1
-            } else {
-                // Decode multi-byte UTF-8 sequence
-                let start = i
-                i += 1
-                while i < bytes.count && (bytes[i] & 0xC0) == 0x80 {
-                    i += 1
-                }
-                if let s = String(bytes: bytes[start..<i], encoding: .utf8) {
-                    result.append(s)
-                }
-            }
-        }
-        return result
+        var stripper = ANSIStreamStripper()
+        return stripper.strip(input)
     }
 
     public struct PTYQuotaMatch: Equatable, Sendable {
@@ -525,10 +605,12 @@ public enum CLIQuotaErrorClassifier {
     /// Detects active model & effort from `agy`'s bottom TUI status line (e.g. `auto · Gemini 4 Hydrogen · low`
     /// or `Claude Opus 5.5 · high`), catching in-session `/model` changes even before the next turn runs.
     public static func parseTUIStatusBarModelAndEffort(from ansiStrippedChunk: String) -> (model: String, effort: String?)? {
-        let validEfforts = Set(["low", "medium", "high", "xhigh", "max"])
+        let validEfforts = Set(["low", "medium", "high", "xhigh", "max", "ultra", "persistent"])
         let knownLabels: [(needle: String, slug: String, supportsEffort: Bool)] = [
             ("gemini 4 neon", "gemini-4-neon", true),
             ("gemini 4 carbon", "gemini-4-carbon", true),
+            ("gemini 4 helium", "gemini-helium", true),
+            ("gemini helium", "gemini-helium", true),
             ("gemini 4 hydrogen", "gemini-4-hydrogen", true),
             ("gemini 3 flash", "gemini-3-flash", true),
             ("claude opus 5.5", "claude-opus-5-5", true),
@@ -588,6 +670,15 @@ public struct CLILatestGenRow: Equatable, Sendable {
     public let model: String?
     public let effort: String?
     public let error: String?
+    public let timestamp: Int64?
+
+    public init(rowIdx: Int, model: String?, effort: String?, error: String?, timestamp: Int64? = nil) {
+        self.rowIdx = rowIdx
+        self.model = model
+        self.effort = effort
+        self.error = error
+        self.timestamp = timestamp
+    }
 }
 
 public enum CLIConversationMonitor {
@@ -693,17 +784,53 @@ public enum CLIConversationMonitor {
     }
 
     public static func dbWorkspaceMatch(_ dbURL: URL, cwd: String) -> WorkspaceMatch {
-        guard !cwd.isEmpty else { return .unknown }
-        let needle = Data(cwd.utf8)
-        for immutable in [false, true] {
-            if let found = queryWorkspaceMatch(dbURL, needle: needle, immutable: immutable) {
+        let cleanCwd: String = {
+            let trimmed = cwd.trimmingCharacters(in: .whitespacesAndNewlines)
+            if trimmed.count > 1 && trimmed.hasSuffix("/") {
+                return String(trimmed.dropLast())
+            }
+            return trimmed
+        }()
+        guard !cleanCwd.isEmpty else { return .unknown }
+        let walHasData = (statMeta(path: dbURL.path + "-wal")?.size ?? 0) > 0
+        let modes = walHasData ? [false] : [false, true]
+        for immutable in modes {
+            if let found = queryWorkspaceMatch(dbURL, cleanCwd: cleanCwd, immutable: immutable) {
                 return found
             }
         }
         return .unknown
     }
 
-    private static func queryWorkspaceMatch(_ dbURL: URL, needle: Data, immutable: Bool) -> WorkspaceMatch? {
+    private static func blobMatchesWorkspacePath(_ blob: Data, cleanCwd: String) -> Bool {
+        // 1. Check extracted UTF-8 path/URI strings first (exact boundary match + percent-decoding)
+        let encodedCwd = cleanCwd.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanCwd
+        let needles = encodedCwd == cleanCwd ? [cleanCwd] : [cleanCwd, encodedCwd]
+        let text = String(decoding: blob, as: UTF8.self)
+        let decodedText = text.removingPercentEncoding ?? text
+
+        for hay in [text, decodedText] {
+            for needle in needles {
+                var search = hay.startIndex..<hay.endIndex
+                while let r = hay.range(of: needle, range: search) {
+                    if r.upperBound == hay.endIndex {
+                        return true
+                    }
+                    let next = hay[r.upperBound]
+                    // Allow path separator `/`, quotes, whitespace, control/protobuf delimiters, or query/fragment;
+                    // reject sibling path prefix collisions like `/proj` matching `/proj-v2` or `/proj2`.
+                    if next == "/" || next == "\\" || next.isWhitespace || next == "\"" || next == "'"
+                        || next == "?" || next == "#" || (next.asciiValue.map { $0 < 0x20 || $0 == 0x7F } ?? false) {
+                        return true
+                    }
+                    search = r.upperBound..<hay.endIndex
+                }
+            }
+        }
+        return false
+    }
+
+    private static func queryWorkspaceMatch(_ dbURL: URL, cleanCwd: String, immutable: Bool) -> WorkspaceMatch? {
         var db: OpaquePointer?
         let escaped = dbURL.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dbURL.path
         let uri = immutable ? "file:\(escaped)?mode=ro&immutable=1" : "file:\(escaped)?mode=ro"
@@ -717,7 +844,10 @@ public enum CLIConversationMonitor {
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, "SELECT data FROM trajectory_metadata_blob LIMIT 2", -1, &stmt, nil) == SQLITE_OK,
-              let s = stmt else { return .unknown }
+              let s = stmt else {
+            let err = sqlite3_errmsg(handle).map { String(cString: $0).lowercased() } ?? ""
+            return err.contains("no such table") ? .unknown : nil
+        }
         defer { sqlite3_finalize(s) }
 
         var sawWorkspaceMetadata = false
@@ -730,12 +860,15 @@ public enum CLIConversationMonitor {
             Data("/var/".utf8)
         ]
 
-        while sqlite3_step(s) == SQLITE_ROW {
+        var stepRC: Int32 = SQLITE_OK
+        while true {
+            stepRC = sqlite3_step(s)
+            if stepRC != SQLITE_ROW { break }
             if let ptr = sqlite3_column_blob(s, 0) {
                 let len = Int(sqlite3_column_bytes(s, 0))
                 if len > 0 {
                     let blob = Data(bytes: ptr, count: len)
-                    if blob.range(of: needle) != nil {
+                    if blobMatchesWorkspacePath(blob, cleanCwd: cleanCwd) {
                         return .matches
                     }
                     if pathMarkers.contains(where: { blob.range(of: $0) != nil }) {
@@ -744,12 +877,16 @@ public enum CLIConversationMonitor {
                 }
             }
         }
+        guard stepRC == SQLITE_DONE else { return nil }
         return sawWorkspaceMetadata ? .mismatches : .unknown
     }
 
     /// Reads ONLY the newest row of `gen_metadata` from `dbURL` (read-only, WAL-aware).
+    /// Refuses `immutable=1` fallback when a non-empty `-wal` exists so stale pre-WAL rows are never observed.
     public static func latestGenRow(in dbURL: URL) -> CLILatestGenRow? {
-        for immutable in [false, true] {
+        let walHasData = (statMeta(path: dbURL.path + "-wal")?.size ?? 0) > 0
+        let modes = walHasData ? [false] : [false, true]
+        for immutable in modes {
             if let row = queryLatestGenRow(dbURL, immutable: immutable) {
                 return row
             }
@@ -815,8 +952,36 @@ public enum CLIConversationMonitor {
             return CLILatestGenRow(rowIdx: idx, model: nil, effort: nil, error: nil)
         }
         let blob = Data(bytes: ptr, count: len)
-        let extracted = AntigravityCLIStatsReader.extractGenModelEffortAndError(from: blob)
-        return CLILatestGenRow(rowIdx: idx, model: extracted.baseModel, effort: extracted.effort, error: extracted.error)
+        let extracted = AntigravityCLIStatsReader.extractGenRowInfo(from: blob)
+        var rowTs: Int64? = nil
+        if !extracted.stepIndices.isEmpty {
+            var stepStmt: OpaquePointer?
+            if sqlite3_prepare_v2(handle, "SELECT metadata FROM steps WHERE idx = ? LIMIT 1", -1, &stepStmt, nil) == SQLITE_OK,
+               let st = stepStmt {
+                defer { sqlite3_finalize(st) }
+                for si in extracted.stepIndices {
+                    sqlite3_reset(st)
+                    sqlite3_bind_int64(st, 1, Int64(si))
+                    if sqlite3_step(st) == SQLITE_ROW, let sptr = sqlite3_column_blob(st, 0) {
+                        let slen = Int(sqlite3_column_bytes(st, 0))
+                        if slen > 0 {
+                            let sdata = Data(bytes: sptr, count: slen)
+                            if let ts = AntigravityCLIStatsReader.parseStepMetadata(sdata).timestamp {
+                                rowTs = ts
+                                break
+                            }
+                        }
+                    }
+                }
+            }
+        }
+        return CLILatestGenRow(
+            rowIdx: idx,
+            model: extracted.baseModel,
+            effort: extracted.effort,
+            error: extracted.error,
+            timestamp: rowTs
+        )
     }
 }
 
@@ -925,11 +1090,22 @@ public enum CLIInputClassifier {
                         let params = arr[(i + 2)..<j]
                         let isFocus = (params.isEmpty && (finalByte == 0x49 || finalByte == 0x4F)) // I / O
                         let isSGRMouse = (params.first == 0x3C && (finalByte == 0x4D || finalByte == 0x6D)) // <...M/m
-                        let isDeviceAttr = (finalByte == 0x63 && (params.first == 0x3F || params.first == 0x3E)) // ?...c / >...c
+                        let isDeviceAttr = (finalByte == 0x63 && (params.first == 0x3F || params.first == 0x3E || params.first == 0x3D)) // ?/>/=...c
                         let isCursorPosReport = (finalByte == 0x52 && params.contains(0x3B)) // row;colR
+                        let isDECRPM = (finalByte == 0x79 && params.first == 0x3F) // ?...$y
+                        let isKittyQueryReply = (finalByte == 0x75 && params.first == 0x3F) // ?...u
+                        let isDSR = (finalByte == 0x6E && (params.first == 0x3F || params.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x3B })) // ?...n / 0n
+                        let isWindowReport = (finalByte == 0x74 && !params.isEmpty && params.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x3B }) // 4;...t / 8;...t
                         let isBracketedPasteMarker = (finalByte == 0x7E && (params == [0x32, 0x30, 0x30] || params == [0x32, 0x30, 0x31]))
-                        if !isFocus && !isSGRMouse && !isDeviceAttr && !isCursorPosReport && !isBracketedPasteMarker {
+                        if !isFocus && !isSGRMouse && !isDeviceAttr && !isCursorPosReport
+                            && !isDECRPM && !isKittyQueryReply && !isDSR && !isWindowReport && !isBracketedPasteMarker {
                             hasReal = true
+                            // Recognize Kitty keyboard protocol Enter (`ESC [ 13 u`, `ESC [ 13;1 u`, `ESC [ 13;1:1 u`)
+                            if finalByte == 0x75, let pStr = String(bytes: params, encoding: .ascii) {
+                                if pStr == "13" || pStr == "13;1" || pStr == "13;1:1" || pStr == "13:13" || pStr == "13:13;1" {
+                                    hasEnter = true
+                                }
+                            }
                         }
                         i = j + 1
                         continue

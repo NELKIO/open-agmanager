@@ -59,6 +59,7 @@ public enum SystemOps {
         }
 
         if let stdinData = stdin, let writeHandle = inPipe?.fileHandleForWriting {
+            _ = fcntl(writeHandle.fileDescriptor, F_SETNOSIGPIPE, 1)
             DispatchQueue.global(qos: .userInitiated).async {
                 try? writeHandle.write(contentsOf: stdinData)
                 try? writeHandle.close()
@@ -88,6 +89,7 @@ public enum SystemOps {
         }
 
         if sem.wait(timeout: .now() + timeout) == .timedOut {
+            try? inPipe?.fileHandleForWriting.close()
             proc.terminate()
             if sem.wait(timeout: .now() + 1.5) == .timedOut {
                 kill(proc.processIdentifier, SIGKILL)
@@ -231,12 +233,21 @@ public enum SystemOps {
     private static func findLanguageServer(in root: String) -> String? {
         let fm = FileManager.default
         guard fm.fileExists(atPath: root) else { return nil }
+        #if arch(x86_64)
+        let directCandidates = [
+            "\(root)/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_x64",
+            "\(root)/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm",
+            "\(root)/Contents/Resources/language_server",
+            "\(root)/Contents/MacOS/language_server"
+        ]
+        #else
         let directCandidates = [
             "\(root)/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_arm",
             "\(root)/Contents/Resources/app/extensions/antigravity/bin/language_server_macos_x64",
             "\(root)/Contents/Resources/language_server",
             "\(root)/Contents/MacOS/language_server"
         ]
+        #endif
         for c in directCandidates where fm.fileExists(atPath: c) {
             return c
         }
@@ -318,17 +329,17 @@ public enum SystemOps {
 
     // MARK: - Atomic Write & Signing
 
-    public static func atomicReplace(path: String, data: Data, mode: mode_t? = nil) throws {
-        try atomicReplaceImpl(path: path, data: data, mode: mode, signBeforeRename: false)
+    public static func atomicReplace(path: String, data: Data, mode: mode_t? = nil, followSymlinks: Bool = false) throws {
+        try atomicReplaceImpl(path: path, data: data, mode: mode, signBeforeRename: false, followSymlinks: followSymlinks)
     }
 
     /// Writes `data` to a sibling temp file, ad-hoc codesigns it, and only atomically renames it into place if signing succeeds.
-    public static func atomicReplaceAndSign(path: String, data: Data, mode: mode_t? = nil) throws {
-        try atomicReplaceImpl(path: path, data: data, mode: mode, signBeforeRename: true)
+    public static func atomicReplaceAndSign(path: String, data: Data, mode: mode_t? = nil, followSymlinks: Bool = true) throws {
+        try atomicReplaceImpl(path: path, data: data, mode: mode, signBeforeRename: true, followSymlinks: followSymlinks)
     }
 
-    private static func atomicReplaceImpl(path: String, data: Data, mode: mode_t?, signBeforeRename: Bool) throws {
-        let resolvedPath = FileManager.default.fileExists(atPath: path) ? canonicalPath(path) : path
+    private static func atomicReplaceImpl(path: String, data: Data, mode: mode_t?, signBeforeRename: Bool, followSymlinks: Bool) throws {
+        let resolvedPath = (followSymlinks && FileManager.default.fileExists(atPath: path)) ? canonicalPath(path) : path
         let url = URL(fileURLWithPath: resolvedPath)
         let dir = url.deletingLastPathComponent()
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
@@ -336,11 +347,14 @@ public enum SystemOps {
         let tmpURL = dir.appendingPathComponent(tmpName)
 
         var origStat = stat()
-        let hasOrig = stat(resolvedPath, &origStat) == 0
-        let targetMode: mode_t = mode ?? (hasOrig ? (origStat.st_mode & 0o7777) : 0o755)
+        let hasOrig = lstat(resolvedPath, &origStat) == 0
+        if !followSymlinks && hasOrig && (origStat.st_mode & mode_t(S_IFMT)) == mode_t(S_IFLNK) {
+            throw POSIXError(.ELOOP)
+        }
+        let targetMode: mode_t = mode ?? (hasOrig ? (origStat.st_mode & 0o0777) : 0o755)
 
-        // Create temp file directly with targetMode (e.g. 0o600) so secrets are never world-readable on disk.
-        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL, targetMode)
+        // Create temp file directly with targetMode (e.g. 0o600) + O_CLOEXEC|O_NOFOLLOW so secrets are never world-readable or leaked to child processes.
+        let fd = open(tmpURL.path, O_WRONLY | O_CREAT | O_EXCL | O_CLOEXEC | O_NOFOLLOW, targetMode)
         guard fd >= 0 else {
             let err = errno
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
@@ -427,12 +441,16 @@ public enum SystemOps {
                 close(fd)
             }
             if migrate && fd >= 0 {
-                if let items = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: nil) {
+                if let items = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: [.isDirectoryKey]) {
                     for src in items {
                         let dst = target.appendingPathComponent(src.lastPathComponent)
-                        if !fm.fileExists(atPath: dst.path), let data = try? Data(contentsOf: src) {
-                            let mode: mode_t = src.pathExtension == "json" ? 0o600 : 0o644
-                            try? atomicReplace(path: dst.path, data: data, mode: mode)
+                        guard !fm.fileExists(atPath: dst.path) else { continue }
+                        let isDir = (try? src.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
+                        if isDir {
+                            try? fm.copyItem(at: src, to: dst)
+                            _ = chmod(dst.path, 0o700)
+                        } else if let data = try? Data(contentsOf: src) {
+                            try? atomicReplace(path: dst.path, data: data, mode: 0o600)
                         }
                     }
                 }

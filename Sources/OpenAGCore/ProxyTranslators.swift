@@ -255,11 +255,12 @@ public enum ProxyTranslators {
             "minProperties", "maxProperties", "contains", "minContains", "maxContains",
             "unevaluatedItems", "contentEncoding", "contentMediaType",
             "readOnly", "writeOnly", "deprecated",
-            "allOf", "not", "if", "then", "else", "definitions",
+            "not", "if", "then", "else", "definitions",
             "uniqueItems", "multipleOf", "prefixItems", "unevaluatedProperties"
         ]
 
         var out: [String: Any] = [:]
+        var deferredAllOf: [[String: Any]] = []
         var deferredUnions: [[[String: Any]]] = []
         var constValue: Any? = nil
         var rawEnum: [Any]? = nil
@@ -275,11 +276,20 @@ public enum ProxyTranslators {
                 rawEnum = v as? [Any]
                 continue
             }
-            if k == "type", let types = v as? [String] {
-                if let nonNull = types.first(where: { $0.lowercased() != "null" }) {
-                    out["type"] = nonNull
-                } else if types.contains(where: { $0.lowercased() == "null" }) {
-                    out["nullable"] = true
+            if k == "type" {
+                if let types = v as? [String] {
+                    if let nonNull = types.first(where: { $0.lowercased() != "null" }) {
+                        out["type"] = nonNull
+                    }
+                    if types.contains(where: { $0.lowercased() == "null" }) {
+                        out["nullable"] = true
+                    }
+                } else if let tStr = v as? String {
+                    if tStr.lowercased() == "null" {
+                        out["nullable"] = true
+                    } else {
+                        out["type"] = tStr
+                    }
                 }
                 continue
             }
@@ -303,6 +313,12 @@ public enum ProxyTranslators {
                 }
                 continue
             }
+            if k == "allOf" {
+                if let branches = v as? [[String: Any]] {
+                    deferredAllOf.append(contentsOf: branches)
+                }
+                continue
+            }
             if k == "anyOf" || k == "oneOf" {
                 if let variants = v as? [[String: Any]] {
                     deferredUnions.append(variants)
@@ -312,13 +328,46 @@ public enum ProxyTranslators {
             out[k] = sanitizeSchemaNode(v, defs: defs, visitedRefs: visitedRefs)
         }
 
+        // Merge allOf sub-schemas (Pydantic v2 / Zod intersections / $ref wrappers) cleanly
+        for branch in deferredAllOf {
+            // Preserve raw `required` keys before child sanitization prunes keys defined in sibling allOf branches
+            if let rawReq = branch["required"] as? [String] {
+                var mergedReq = (out["required"] as? [String]) ?? []
+                for r in rawReq where !mergedReq.contains(r) {
+                    mergedReq.append(r)
+                }
+                out["required"] = mergedReq
+            }
+            guard let cleaned = sanitizeSchemaNode(branch, defs: defs, visitedRefs: visitedRefs) as? [String: Any] else { continue }
+            if let bProps = cleaned["properties"] as? [String: Any] {
+                var mergedProps = (out["properties"] as? [String: Any]) ?? [:]
+                for (pk, pv) in bProps where mergedProps[pk] == nil {
+                    mergedProps[pk] = pv
+                }
+                out["properties"] = mergedProps
+            }
+            if let bReq = cleaned["required"] as? [String] {
+                var mergedReq = (out["required"] as? [String]) ?? []
+                for r in bReq where !mergedReq.contains(r) {
+                    mergedReq.append(r)
+                }
+                out["required"] = mergedReq
+            }
+            if (cleaned["nullable"] as? Bool) == true {
+                out["nullable"] = true
+            }
+            for ck in cleaned.keys.sorted() where ck != "properties" && ck != "required" && ck != "nullable" && out[ck] == nil {
+                out[ck] = cleaned[ck]
+            }
+        }
+
         // Gemini Schema.enum only allows non-empty string arrays paired with type: "string".
         if let rawEnum {
             let stringValues = rawEnum.compactMap { $0 as? String }
             if !stringValues.isEmpty {
                 out["enum"] = stringValues
                 if rawEnum.contains(where: { $0 is NSNull }) { out["nullable"] = true }
-                if out["type"] == nil { out["type"] = "string" }
+                out["type"] = "string"
             } else if out["type"] == nil {
                 if rawEnum.contains(where: { ($0 as? NSNumber).map { CFGetTypeID($0) == CFBooleanGetTypeID() } == true }) {
                     out["type"] = "boolean"
@@ -331,7 +380,7 @@ public enum ProxyTranslators {
         if let cv = constValue {
             if let s = cv as? String {
                 if out["enum"] == nil { out["enum"] = [s] }
-                if out["type"] == nil { out["type"] = "string" }
+                out["type"] = "string"
             } else if cv is NSNull {
                 out["nullable"] = true
             } else if let num = cv as? NSNumber {
@@ -364,7 +413,7 @@ public enum ProxyTranslators {
                     }
                 }
                 if allStringLiterals && !mergedEnum.isEmpty {
-                    if out["type"] == nil { out["type"] = "string" }
+                    out["type"] = "string"
                     if out["enum"] == nil { out["enum"] = mergedEnum }
                     continue
                 }
@@ -399,6 +448,10 @@ public enum ProxyTranslators {
             } else {
                 out["type"] = "string"
             }
+        }
+        // Gemini requires `items` whenever `type == "array"`
+        if (out["type"] as? String)?.lowercased() == "array", out["items"] == nil {
+            out["items"] = ["type": "string"]
         }
         return out
     }
@@ -1295,13 +1348,23 @@ public enum ProxyTranslators {
         let rawMessages = (body["messages"] as? [[String: Any]]) ?? []
         for msg in rawMessages {
             let role = ((msg["role"] as? String) ?? "user").lowercased()
-            // Lift any in-band system/developer messages (e.g. Claude Code hooks) into the single leading system message
+            // Keep leading system/developer messages in position 0, and keep mid-turn system/developer
+            // messages in-place as `role: "user"` so prefix caches on DeepSeek/OpenAI/OpenRouter are never busted.
             if role == "system" || role == "developer" {
-                if let text = msg["content"] as? String, !text.isEmpty {
-                    systemParts.append(text)
+                let text: String
+                if let t = msg["content"] as? String {
+                    text = t
                 } else if let blocks = msg["content"] as? [[String: Any]] {
-                    let joined = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
-                    if !joined.isEmpty { systemParts.append(joined) }
+                    text = blocks.compactMap { $0["text"] as? String }.joined(separator: "\n")
+                } else {
+                    text = ""
+                }
+                if !text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if outMessages.isEmpty {
+                        systemParts.append(text)
+                    } else {
+                        outMessages.append(["role": "user", "content": text])
+                    }
                 }
                 continue
             }
@@ -1352,8 +1415,27 @@ public enum ProxyTranslators {
                     let bType = (b["type"] as? String) ?? ""
                     if bType == "tool_result" {
                         let tid = (b["tool_use_id"] as? String) ?? ""
-                        let txt = extractAnthropicToolResultText(b["content"])
-                        outMessages.append(["role": "tool", "tool_call_id": tid, "content": txt])
+                        let extracted = extractAnthropicToolResultContent(b["content"])
+                        let isErr = (b["is_error"] as? Bool) == true
+                        let trimmedLower = extracted.text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+                        let toolText: String
+                        if !isErr {
+                            toolText = extracted.text
+                        } else if trimmedLower.isEmpty {
+                            toolText = "Error: Tool execution failed"
+                        } else if trimmedLower.hasPrefix("error") || trimmedLower.hasPrefix("<tool_use_error>") {
+                            toolText = extracted.text
+                        } else {
+                            toolText = "Error: \(extracted.text)"
+                        }
+                        outMessages.append(["role": "tool", "tool_call_id": tid, "content": toolText])
+                        for img in extracted.images {
+                            if let inline = img["inlineData"] as? [String: Any],
+                               let mt = inline["mimeType"] as? String,
+                               let d = inline["data"] as? String {
+                                userContent.append(["type": "image_url", "image_url": ["url": "data:\(mt);base64,\(d)"]])
+                            }
+                        }
                     } else if bType == "text", let t = b["text"] as? String {
                         userContent.append(["type": "text", "text": t])
                     } else if bType == "image",
@@ -1374,6 +1456,37 @@ public enum ProxyTranslators {
             }
         }
 
+        // Merge consecutive `role: "user"` messages (e.g. from in-place mid-turn system/developer conversion)
+        // so strict OpenAI-compatible providers never reject alternating-role violations.
+        var mergedMessages: [[String: Any]] = []
+        for msg in outMessages {
+            if (msg["role"] as? String) == "user",
+               var last = mergedMessages.last,
+               (last["role"] as? String) == "user" {
+                if let prevStr = last["content"] as? String, let curStr = msg["content"] as? String {
+                    last["content"] = prevStr + "\n\n" + curStr
+                    mergedMessages[mergedMessages.count - 1] = last
+                    continue
+                }
+                var combinedBlocks: [[String: Any]] = []
+                if let prevStr = last["content"] as? String {
+                    combinedBlocks.append(["type": "text", "text": prevStr])
+                } else if let prevArr = last["content"] as? [[String: Any]] {
+                    combinedBlocks.append(contentsOf: prevArr)
+                }
+                if let curStr = msg["content"] as? String {
+                    combinedBlocks.append(["type": "text", "text": curStr])
+                } else if let curArr = msg["content"] as? [[String: Any]] {
+                    combinedBlocks.append(contentsOf: curArr)
+                }
+                last["content"] = combinedBlocks
+                mergedMessages[mergedMessages.count - 1] = last
+                continue
+            }
+            mergedMessages.append(msg)
+        }
+        outMessages = mergedMessages
+
         if !systemParts.isEmpty {
             outMessages.insert(["role": "system", "content": systemParts.joined(separator: "\n\n")], at: 0)
         }
@@ -1393,8 +1506,17 @@ public enum ProxyTranslators {
             if let temp = (body["temperature"] as? NSNumber)?.doubleValue { req["temperature"] = temp }
             if let topP = (body["top_p"] as? NSNumber)?.doubleValue { req["top_p"] = topP }
         }
-        // Forward reasoning effort to OpenAI-compatible reasoning models (excluding DeepSeek which selects reasoning by model ID)
-        if !lowerModel.hasPrefix("deepseek"), let effort = extractRequestedEffort(from: body), effort != "none" {
+        // Forward reasoning_effort ONLY to known OpenAI-compatible reasoning model families
+        // (non-reasoning models like gpt-4o / gpt-4.1 reject reasoning_effort with HTTP 400).
+        let unprefixedModel = lowerModel.split(separator: "/").last.map(String.init) ?? lowerModel
+        let supportsOpenAIReasoningEffort = !unprefixedModel.hasPrefix("deepseek") && !lowerModel.contains("deepseek") && (
+            unprefixedModel.hasPrefix("o1") || unprefixedModel.hasPrefix("o3") || unprefixedModel.hasPrefix("o4")
+            || unprefixedModel.hasPrefix("gpt-5") || unprefixedModel.hasPrefix("gpt-6") || unprefixedModel.hasPrefix("gpt-7")
+            || unprefixedModel.contains("codex") || unprefixedModel.contains("grok-3-mini") || unprefixedModel.contains("qwen3")
+            || unprefixedModel.contains("qwq") || unprefixedModel.contains("r1") || unprefixedModel.contains("gemini-")
+            || unprefixedModel.contains("claude-")
+        )
+        if supportsOpenAIReasoningEffort, let effort = extractRequestedEffort(from: body), effort != "none" {
             let mappedEffort: String
             switch effort {
             case "low": mappedEffort = "low"
@@ -1412,9 +1534,48 @@ public enum ProxyTranslators {
                 if let schema = t["input_schema"] { fn["parameters"] = schema }
                 return ["type": "function", "function": fn]
             }
-            if !oTools.isEmpty { req["tools"] = oTools }
+            if !oTools.isEmpty {
+                req["tools"] = oTools
+                if let tc = mapAnthropicToolChoiceForOpenAI(body["tool_choice"]) {
+                    req["tool_choice"] = tc
+                }
+            }
         }
         return req
+    }
+
+    private static func mapAnthropicToolChoiceForOpenAI(_ raw: Any?) -> Any? {
+        guard let dict = raw as? [String: Any],
+              let type = (dict["type"] as? String)?.lowercased() else { return nil }
+        switch type {
+        case "auto": return "auto"
+        case "none": return "none"
+        case "any": return "required"
+        case "tool":
+            if let name = dict["name"] as? String, !name.isEmpty {
+                return ["type": "function", "function": ["name": name]]
+            }
+            return "required"
+        default:
+            return nil
+        }
+    }
+
+    private static func mapOpenAIToolChoiceForAnthropic(_ raw: Any?) -> [String: Any]? {
+        if let str = raw as? String {
+            switch str.lowercased() {
+            case "auto": return ["type": "auto"]
+            case "none": return ["type": "none"]
+            case "required": return ["type": "any"]
+            default: return nil
+            }
+        }
+        if let dict = raw as? [String: Any],
+           let fn = dict["function"] as? [String: Any],
+           let name = fn["name"] as? String, !name.isEmpty {
+            return ["type": "tool", "name": name]
+        }
+        return nil
     }
 
     /// Translates an OpenAI `/v1/chat/completions` JSON response into an Anthropic `/v1/messages` JSON response.
@@ -1429,7 +1590,8 @@ public enum ProxyTranslators {
         let finishRaw = (first?["finish_reason"] as? String) ?? "stop"
 
         var blocks: [[String: Any]] = []
-        if let reasoning = msg["reasoning_content"] as? String, !reasoning.isEmpty {
+        let reasoningText = (msg["reasoning_content"] as? String) ?? (msg["reasoning"] as? String)
+        if let reasoning = reasoningText, !reasoning.isEmpty {
             blocks.append(["type": "thinking", "thinking": reasoning])
         }
         if let text = msg["content"] as? String, !text.isEmpty {
@@ -1453,8 +1615,11 @@ public enum ProxyTranslators {
         if blocks.isEmpty { blocks.append(["type": "text", "text": ""]) }
 
         let usage = (root["usage"] as? [String: Any]) ?? [:]
-        let inTok = (usage["prompt_tokens"] as? NSNumber)?.intValue ?? 0
+        let totalInTok = (usage["prompt_tokens"] as? NSNumber)?.intValue ?? 0
         let outTok = (usage["completion_tokens"] as? NSNumber)?.intValue ?? 0
+        let cachedTok = ((usage["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? NSNumber)?.intValue
+            ?? (usage["prompt_cache_hit_tokens"] as? NSNumber)?.intValue
+            ?? 0
 
         let stopReason: String
         if finishRaw == "length" {
@@ -1465,6 +1630,14 @@ public enum ProxyTranslators {
             stopReason = "end_turn"
         }
 
+        var usageDict: [String: Any] = [
+            "input_tokens": max(0, totalInTok - cachedTok),
+            "output_tokens": outTok
+        ]
+        if cachedTok > 0 {
+            usageDict["cache_read_input_tokens"] = cachedTok
+        }
+
         let resp: [String: Any] = [
             "id": id,
             "type": "message",
@@ -1473,7 +1646,7 @@ public enum ProxyTranslators {
             "content": blocks,
             "stop_reason": stopReason,
             "stop_sequence": NSNull(),
-            "usage": ["input_tokens": inTok, "output_tokens": outTok]
+            "usage": usageDict
         ]
         return (try? JSONSerialization.data(withJSONObject: resp)) ?? data
     }
@@ -1501,13 +1674,34 @@ public enum ProxyTranslators {
             let role = ((msg["role"] as? String) ?? "user").lowercased()
             if role == "system" || role == "developer" {
                 let txt = extractOpenAIContentText(msg["content"])
-                if !txt.isEmpty { systemParts.append(txt) }
+                if !txt.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    if outMessages.isEmpty {
+                        systemParts.append(txt)
+                    } else {
+                        appendMerged(role: "user", blocks: [["type": "text", "text": txt]])
+                    }
+                }
                 continue
             }
             if role == "tool" {
                 let tid = (msg["tool_call_id"] as? String) ?? ""
-                let txt = extractOpenAIContentText(msg["content"])
-                appendMerged(role: "user", blocks: [["type": "tool_result", "tool_use_id": tid, "content": txt]])
+                let extracted = extractOpenAIContentAndImages(msg["content"])
+                if extracted.images.isEmpty {
+                    appendMerged(role: "user", blocks: [["type": "tool_result", "tool_use_id": tid, "content": extracted.text]])
+                } else {
+                    var contentBlocks: [[String: Any]] = []
+                    if !extracted.text.isEmpty {
+                        contentBlocks.append(["type": "text", "text": extracted.text])
+                    }
+                    for img in extracted.images {
+                        if let inline = img["inlineData"] as? [String: Any],
+                           let mt = inline["mimeType"] as? String,
+                           let d = inline["data"] as? String {
+                            contentBlocks.append(["type": "image", "source": ["type": "base64", "media_type": mt, "data": d]])
+                        }
+                    }
+                    appendMerged(role: "user", blocks: [["type": "tool_result", "tool_use_id": tid, "content": contentBlocks]])
+                }
                 continue
             }
 
@@ -1551,7 +1745,9 @@ public enum ProxyTranslators {
             outMessages.append(["role": "user", "content": " "])
         }
 
-        let maxTokens = ((body["max_completion_tokens"] ?? body["max_tokens"]) as? NSNumber)?.intValue ?? 4096
+        let maxTokens = (body["max_completion_tokens"] as? NSNumber)?.intValue
+            ?? (body["max_tokens"] as? NSNumber)?.intValue
+            ?? 4096
         var req: [String: Any] = [
             "model": model,
             "max_tokens": max(1, maxTokens),
@@ -1560,6 +1756,20 @@ public enum ProxyTranslators {
         ]
         if !systemParts.isEmpty {
             req["system"] = systemParts.joined(separator: "\n\n")
+        }
+        if let effort = extractRequestedEffort(from: body) {
+            if effort == "none" {
+                req["thinking"] = ["type": "disabled"]
+            } else {
+                let mappedEffort: String
+                switch effort {
+                case "low": mappedEffort = "low"
+                case "medium": mappedEffort = "medium"
+                case "high": mappedEffort = "high"
+                default: mappedEffort = "max"
+                }
+                req["output_config"] = ["effort": mappedEffort]
+            }
         }
         if let temp = (body["temperature"] as? NSNumber)?.doubleValue { req["temperature"] = temp }
         if let topP = (body["top_p"] as? NSNumber)?.doubleValue { req["top_p"] = topP }
@@ -1579,7 +1789,12 @@ public enum ProxyTranslators {
                 if let desc = fn["description"] as? String { out["description"] = desc }
                 return out
             }
-            if !aTools.isEmpty { req["tools"] = aTools }
+            if !aTools.isEmpty {
+                req["tools"] = aTools
+                if let tc = mapOpenAIToolChoiceForAnthropic(body["tool_choice"]) {
+                    req["tool_choice"] = tc
+                }
+            }
         }
         return req
     }
@@ -1633,8 +1848,20 @@ public enum ProxyTranslators {
         }
 
         let usage = (root["usage"] as? [String: Any]) ?? [:]
-        let inTok = (usage["input_tokens"] as? NSNumber)?.intValue ?? 0
+        let baseInTok = (usage["input_tokens"] as? NSNumber)?.intValue ?? 0
+        let cacheReadTok = (usage["cache_read_input_tokens"] as? NSNumber)?.intValue ?? 0
+        let cacheWriteTok = (usage["cache_creation_input_tokens"] as? NSNumber)?.intValue ?? 0
+        let totalPromptTok = baseInTok + cacheReadTok + cacheWriteTok
         let outTok = (usage["output_tokens"] as? NSNumber)?.intValue ?? 0
+
+        var usageObj: [String: Any] = [
+            "prompt_tokens": totalPromptTok,
+            "completion_tokens": outTok,
+            "total_tokens": totalPromptTok + outTok
+        ]
+        if cacheReadTok > 0 {
+            usageObj["prompt_tokens_details"] = ["cached_tokens": cacheReadTok]
+        }
 
         let resp: [String: Any] = [
             "id": id,
@@ -1646,11 +1873,7 @@ public enum ProxyTranslators {
                 "message": message,
                 "finish_reason": finishReason
             ]],
-            "usage": [
-                "prompt_tokens": inTok,
-                "completion_tokens": outTok,
-                "total_tokens": inTok + outTok
-            ]
+            "usage": usageObj
         ]
         return (try? JSONSerialization.data(withJSONObject: resp)) ?? data
     }
@@ -1670,11 +1893,13 @@ public enum ProxyTranslators {
         private var openBlockType: String? = nil
         private var pendingTools: [Int: PendingTool] = [:]
         private var pendingToolOrder: [Int] = []
+        private var nextSyntheticToolSlot = 1000
         private var hasToolUse = false
         private var finishReason = "end_turn"
         private var inputTokens = 0
         private var outputTokens = 0
-        private var emittedError = false
+        private var cachedInputTokens = 0
+        public private(set) var failedErrorMessage: String? = nil
 
         public init(requestedModel: String, messageId: String = "msg_\(UUID().uuidString.prefix(16))") {
             self.requestedModel = requestedModel
@@ -1682,10 +1907,10 @@ public enum ProxyTranslators {
         }
 
         public func processOpenAIChunk(_ data: Data) -> [String] {
+            if failedErrorMessage != nil { return [] }
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
 
             if let errObj = root["error"] {
-                emittedError = true
                 let msg: String
                 if let errDict = errObj as? [String: Any], let m = errDict["message"] as? String, !m.isEmpty {
                     msg = m
@@ -1694,6 +1919,7 @@ public enum ProxyTranslators {
                 } else {
                     msg = "Upstream streaming error"
                 }
+                failedErrorMessage = msg
                 return [sse("error", [
                     "type": "error",
                     "error": ["type": "api_error", "message": msg]
@@ -1707,6 +1933,10 @@ public enum ProxyTranslators {
                 if let out = (usage["completion_tokens"] as? NSNumber)?.intValue {
                     outputTokens = out
                 }
+                if let ct = ((usage["prompt_tokens_details"] as? [String: Any])?["cached_tokens"] as? NSNumber)?.intValue
+                    ?? (usage["prompt_cache_hit_tokens"] as? NSNumber)?.intValue, ct > 0 {
+                    cachedInputTokens = max(cachedInputTokens, ct)
+                }
             }
             let choices = (root["choices"] as? [[String: Any]]) ?? []
             guard let first = choices.first else { return [] }
@@ -1719,8 +1949,8 @@ public enum ProxyTranslators {
             var events: [String] = []
             ensureStarted(&events, id: root["id"] as? String)
 
-            if let reasoning = delta["reasoning_content"] as? String, !reasoning.isEmpty {
-                flushPendingTools(&events)
+            let reasoningText = (delta["reasoning_content"] as? String) ?? (delta["reasoning"] as? String)
+            if let reasoning = reasoningText, !reasoning.isEmpty {
                 if openBlockType != "thinking" {
                     closeCurrent(&events)
                     openBlockType = "thinking"
@@ -1730,7 +1960,6 @@ public enum ProxyTranslators {
             }
 
             if let text = delta["content"] as? String, !text.isEmpty {
-                flushPendingTools(&events)
                 if openBlockType != "text" {
                     closeCurrent(&events)
                     openBlockType = "text"
@@ -1743,31 +1972,55 @@ public enum ProxyTranslators {
                 closeCurrent(&events)
                 for tc in tcs {
                     hasToolUse = true
-                    let idx = (tc["index"] as? NSNumber)?.intValue ?? 0
+                    let rawIdx = (tc["index"] as? NSNumber)?.intValue
+                    let incomingId = (tc["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+                    let nonEmptyId = (incomingId?.isEmpty == false) ? incomingId : nil
                     let fn = (tc["function"] as? [String: Any]) ?? [:]
-                    if pendingTools[idx] == nil {
-                        let tid = (tc["id"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "toolu_\(UUID().uuidString.prefix(12))"
-                        let name = (fn["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "tool"
-                        pendingTools[idx] = PendingTool(id: tid, name: name, args: "")
-                        pendingToolOrder.append(idx)
+
+                    let slot: Int
+                    if let idx = rawIdx {
+                        if let existing = pendingTools[idx],
+                           let newId = nonEmptyId,
+                           existing.id != newId {
+                            // Provider reused index 0 for a second parallel tool call: allocate distinct slot
+                            slot = nextSyntheticToolSlot
+                            nextSyntheticToolSlot += 1
+                        } else {
+                            slot = idx
+                        }
+                    } else if nonEmptyId != nil || pendingToolOrder.isEmpty {
+                        slot = nextSyntheticToolSlot
+                        nextSyntheticToolSlot += 1
                     } else {
-                        if let tid = tc["id"] as? String, !tid.isEmpty {
-                            pendingTools[idx]?.id = tid
+                        slot = pendingToolOrder.last!
+                    }
+
+                    if pendingTools[slot] == nil {
+                        let tid = nonEmptyId ?? "toolu_\(UUID().uuidString.prefix(12))"
+                        let name = (fn["name"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "tool"
+                        pendingTools[slot] = PendingTool(id: tid, name: name, args: "")
+                        pendingToolOrder.append(slot)
+                    } else {
+                        if let tid = nonEmptyId {
+                            pendingTools[slot]?.id = tid
                         }
                         if let name = fn["name"] as? String, !name.isEmpty {
-                            pendingTools[idx]?.name = name
+                            pendingTools[slot]?.name = name
                         }
                     }
                     if let argsDelta = fn["arguments"] as? String, !argsDelta.isEmpty {
-                        pendingTools[idx]?.args += argsDelta
+                        pendingTools[slot]?.args += argsDelta
                     }
                 }
+            }
+            if (first["finish_reason"] as? String) != nil {
+                flushPendingTools(&events)
             }
             return events
         }
 
         public func finish() -> [String] {
-            if emittedError { return [] }
+            if failedErrorMessage != nil { return [] }
             var events: [String] = []
             ensureStarted(&events, id: nil)
             closeCurrent(&events)
@@ -1782,7 +2035,10 @@ public enum ProxyTranslators {
             }
             var usageDict: [String: Any] = ["output_tokens": outputTokens]
             if inputTokens > 0 {
-                usageDict["input_tokens"] = inputTokens
+                usageDict["input_tokens"] = max(0, inputTokens - cachedInputTokens)
+            }
+            if cachedInputTokens > 0 {
+                usageDict["cache_read_input_tokens"] = cachedInputTokens
             }
             events.append(sse("message_delta", [
                 "type": "message_delta",
@@ -1859,7 +2115,11 @@ public enum ProxyTranslators {
         private var activeToolHasArgs = false
         private var hasToolUse = false
         private var finishReason = "stop"
-        private var emittedError = false
+        private var inputTokens = 0
+        private var cacheReadTokens = 0
+        private var cacheWriteTokens = 0
+        private var outputTokens = 0
+        public private(set) var failedErrorMessage: String? = nil
 
         public init(requestedModel: String, completionId: String = "chatcmpl-\(UUID().uuidString.prefix(16))") {
             self.requestedModel = requestedModel
@@ -1868,17 +2128,27 @@ public enum ProxyTranslators {
         }
 
         public func processAnthropicChunk(_ data: Data) -> [String] {
+            if failedErrorMessage != nil { return [] }
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = root["type"] as? String else { return [] }
 
             switch type {
             case "error":
-                emittedError = true
                 let errDict = root["error"] as? [String: Any]
                 let msg = (errDict?["message"] as? String) ?? "Upstream streaming error"
+                failedErrorMessage = msg
                 let payload: [String: Any] = ["error": ["message": msg, "type": "proxy_error"]]
                 let d = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{\"error\":{\"message\":\"Upstream streaming error\"}}".utf8)
                 return ["data: \(String(data: d, encoding: .utf8) ?? "{}")\n\n", "data: [DONE]\n\n"]
+            case "message_start":
+                if let msg = root["message"] as? [String: Any],
+                   let u = msg["usage"] as? [String: Any] {
+                    if let inp = (u["input_tokens"] as? NSNumber)?.intValue { inputTokens = max(inputTokens, inp) }
+                    if let cr = (u["cache_read_input_tokens"] as? NSNumber)?.intValue { cacheReadTokens = max(cacheReadTokens, cr) }
+                    if let cw = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue { cacheWriteTokens = max(cacheWriteTokens, cw) }
+                    if let out = (u["output_tokens"] as? NSNumber)?.intValue { outputTokens = max(outputTokens, out) }
+                }
+                return []
             case "content_block_start":
                 if let cb = root["content_block"] as? [String: Any], (cb["type"] as? String) == "tool_use" {
                     hasToolUse = true
@@ -1932,8 +2202,14 @@ public enum ProxyTranslators {
             case "message_delta":
                 if let d = root["delta"] as? [String: Any], let sr = d["stop_reason"] as? String {
                     if sr == "max_tokens" { finishReason = "length" }
-                    else if sr == "tool_use" { finishReason = "tool_calls" }
+                    else if sr == "tool_use" { finishReason = "tool_use" }
                     else { finishReason = "stop" }
+                }
+                if let u = root["usage"] as? [String: Any] {
+                    if let inp = (u["input_tokens"] as? NSNumber)?.intValue { inputTokens = max(inputTokens, inp) }
+                    if let cr = (u["cache_read_input_tokens"] as? NSNumber)?.intValue { cacheReadTokens = max(cacheReadTokens, cr) }
+                    if let cw = (u["cache_creation_input_tokens"] as? NSNumber)?.intValue { cacheWriteTokens = max(cacheWriteTokens, cw) }
+                    if let out = (u["output_tokens"] as? NSNumber)?.intValue { outputTokens = max(outputTokens, out) }
                 }
                 return []
             default:
@@ -1942,16 +2218,41 @@ public enum ProxyTranslators {
         }
 
         public func finish() -> [String] {
-            if emittedError { return [] }
+            if failedErrorMessage != nil { return [] }
             let fr: String
             if finishReason == "length" {
                 fr = "length"
-            } else if hasToolUse {
+            } else if hasToolUse || finishReason == "tool_use" {
                 fr = "tool_calls"
             } else {
                 fr = finishReason
             }
-            return [chunk(delta: [:], finishReason: fr), "data: [DONE]\n\n"]
+            var finishDelta: [String: Any] = [:]
+            if !sentRole { finishDelta["role"] = "assistant"; sentRole = true }
+            var out: [String] = [chunk(delta: finishDelta, finishReason: fr)]
+            let totalPrompt = inputTokens + cacheReadTokens + cacheWriteTokens
+            if totalPrompt > 0 || outputTokens > 0 {
+                var usageObj: [String: Any] = [
+                    "prompt_tokens": totalPrompt,
+                    "completion_tokens": outputTokens,
+                    "total_tokens": totalPrompt + outputTokens
+                ]
+                if cacheReadTokens > 0 {
+                    usageObj["prompt_tokens_details"] = ["cached_tokens": cacheReadTokens]
+                }
+                let usagePayload: [String: Any] = [
+                    "id": completionId,
+                    "object": "chat.completion.chunk",
+                    "created": created,
+                    "model": requestedModel,
+                    "choices": [],
+                    "usage": usageObj
+                ]
+                let d = (try? JSONSerialization.data(withJSONObject: usagePayload)) ?? Data("{}".utf8)
+                out.append("data: \(String(data: d, encoding: .utf8) ?? "{}")\n\n")
+            }
+            out.append("data: [DONE]\n\n")
+            return out
         }
 
         private func chunk(delta: [String: Any], finishReason: String?) -> String {

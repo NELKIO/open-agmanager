@@ -171,6 +171,9 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
             if validEfforts.contains(inside) {
                 detectedEffort = inside
                 s = String(s[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
+            } else if inside == "extra high" || inside == "extra-high" {
+                detectedEffort = "xhigh"
+                s = String(s[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
             } else if inside == "none" {
                 s = String(s[..<openIdx]).trimmingCharacters(in: .whitespacesAndNewlines)
             }
@@ -181,6 +184,12 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
             s = String(s.dropFirst(3))
         } else if lowerPrefix.hasPrefix("antigravity/") {
             s = String(s.dropFirst("antigravity/".count))
+        } else if lowerPrefix.hasPrefix("codex/") {
+            s = String(s.dropFirst("codex/".count))
+        }
+
+        if s.lowercased().hasSuffix("[1m]") && s.count > 4 {
+            s = String(s.dropLast(4)).trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         let lowerNow = s.lowercased()
@@ -482,6 +491,7 @@ public struct UsageTimeBucket: Identifiable, Equatable, Sendable {
     public let requests: Int
     public let successCount: Int
     public let errorCount: Int
+    public let cancelledCount: Int
     public let inputTokens: Int
     public let outputTokens: Int
     public let cacheReadTokens: Int
@@ -492,6 +502,46 @@ public struct UsageTimeBucket: Identifiable, Equatable, Sendable {
     public let avgTokensPerSec: Double?
     public let modelSlices: [UsageTimeBucketModelSlice]
     public let isPartial: Bool
+
+    public init(
+        id: Int64,
+        bucketStart: Date,
+        bucketEnd: Date,
+        label: String,
+        requests: Int,
+        successCount: Int,
+        errorCount: Int,
+        cancelledCount: Int = 0,
+        inputTokens: Int,
+        outputTokens: Int,
+        cacheReadTokens: Int,
+        cacheWriteTokens: Int,
+        reasoningTokens: Int,
+        avgTTFTMs: Int?,
+        avgDurationMs: Int?,
+        avgTokensPerSec: Double?,
+        modelSlices: [UsageTimeBucketModelSlice],
+        isPartial: Bool
+    ) {
+        self.id = id
+        self.bucketStart = bucketStart
+        self.bucketEnd = bucketEnd
+        self.label = label
+        self.requests = requests
+        self.successCount = successCount
+        self.errorCount = errorCount
+        self.cancelledCount = cancelledCount
+        self.inputTokens = inputTokens
+        self.outputTokens = outputTokens
+        self.cacheReadTokens = cacheReadTokens
+        self.cacheWriteTokens = cacheWriteTokens
+        self.reasoningTokens = reasoningTokens
+        self.avgTTFTMs = avgTTFTMs
+        self.avgDurationMs = avgDurationMs
+        self.avgTokensPerSec = avgTokensPerSec
+        self.modelSlices = modelSlices
+        self.isPartial = isPartial
+    }
 
     public var totalTokens: Int { inputTokens + outputTokens }
 }
@@ -633,7 +683,7 @@ public enum UsageAnalytics {
         now: Date = Date(),
         calendar: Calendar = .current
     ) -> StatsSnapshot {
-        let rangeEvents = filter(events: events, range: range, now: now)
+        let rangeEvents = filter(events: events, range: range, now: now, calendar: calendar)
         let availableProviders = Array(Set(rangeEvents.map(\.provider))).sorted()
         let activeFilter: String? = {
             guard let f = providerFilter, !f.isEmpty, availableProviders.contains(f) else { return nil }
@@ -705,7 +755,7 @@ public enum UsageAnalytics {
                 case 429: (key, label) = ("429", "429 Limit")
                 case 401, 403: (key, label) = ("401", "401/403 Auth")
                 case 500..<600: (key, label) = ("5xx", "5xx Upstream")
-                default: (key, label) = ("4xx", "\(e.statusCode) Err")
+                default: (key, label) = ("err-\(e.statusCode)", "\(e.statusCode) Err")
                 }
                 var cur = statusBuckets[key] ?? (label, 0, true)
                 cur.count += 1
@@ -751,7 +801,8 @@ public enum UsageAnalytics {
         let p95 = percentile(sortedDurations, p: 0.95)
         let avgTPS = tpsGenMsSum > 0 ? Double(tpsOutSum) / (Double(tpsGenMsSum) / 1000.0) : nil
 
-        let statusOrder = ["2xx", "429", "401", "5xx", "4xx", "499"]
+        let otherErrKeys = statusBuckets.keys.filter { $0.hasPrefix("err-") }.sorted()
+        let statusOrder = ["2xx", "429", "401", "5xx"] + otherErrKeys + ["499"]
         let statusList: [StatusCountStat] = statusOrder.compactMap { key in
             guard let item = statusBuckets[key], item.count > 0 else { return nil }
             return StatusCountStat(id: key, label: item.label, count: item.count, isError: item.isError)
@@ -847,17 +898,28 @@ public enum UsageAnalytics {
         )
     }
 
-    public static func filter(events: [UsageEvent], range: StatsTimeRange, now: Date = Date()) -> [UsageEvent] {
+    public static func filter(
+        events: [UsageEvent],
+        range: StatsTimeRange,
+        now: Date = Date(),
+        calendar: Calendar = .current
+    ) -> [UsageEvent] {
         let nowSec = Int64(now.timeIntervalSince1970)
         switch range {
         case .day24h:
-            let cutoff = nowSec - 86_400
+            let currentHourStart = calendar.dateInterval(of: .hour, for: now)?.start ?? now
+            let start = calendar.date(byAdding: .hour, value: -23, to: currentHourStart) ?? now.addingTimeInterval(-86_400)
+            let cutoff = Int64(start.timeIntervalSince1970)
             return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
         case .week7d:
-            let cutoff = nowSec - 7 * 86_400
+            let todayStart = calendar.startOfDay(for: now)
+            let start = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? now.addingTimeInterval(-6 * 86_400)
+            let cutoff = Int64(start.timeIntervalSince1970)
             return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
         case .month30d:
-            let cutoff = nowSec - 30 * 86_400
+            let todayStart = calendar.startOfDay(for: now)
+            let start = calendar.date(byAdding: .day, value: -29, to: todayStart) ?? now.addingTimeInterval(-29 * 86_400)
+            let cutoff = Int64(start.timeIntervalSince1970)
             return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
         case .all:
             return events
@@ -866,63 +928,121 @@ public enum UsageAnalytics {
 
     // MARK: - Time Bucketing
 
+    private struct BucketInterval {
+        let start: Date
+        let end: Date
+        let startTs: Int64
+        let endTs: Int64
+    }
+
+    private static func bucketIndex(for timestamp: Int64, in intervals: [BucketInterval]) -> Int? {
+        var lo = 0
+        var hi = intervals.count - 1
+        while lo <= hi {
+            let mid = (lo + hi) >> 1
+            let iv = intervals[mid]
+            if timestamp < iv.startTs {
+                hi = mid - 1
+            } else if timestamp >= iv.endTs {
+                lo = mid + 1
+            } else {
+                return mid
+            }
+        }
+        return nil
+    }
+
     private static func buildTimeBuckets(
         events: [UsageEvent],
         range: StatsTimeRange,
         now: Date,
         calendar: Calendar
     ) -> (buckets: [UsageTimeBucket], topModels: [String]) {
-        let stepSeconds: Int64
-        let startDate: Date
-        let bucketCount: Int
+        var intervals: [BucketInterval] = []
+        let isHourly: Bool
+        let isDaily: Bool
+
+        func appendDailyIntervals(count: Int, endingAt todayStart: Date) {
+            intervals.reserveCapacity(count)
+            for offset in (-(count - 1))...0 {
+                let bStart = calendar.date(byAdding: .day, value: offset, to: todayStart)
+                    ?? todayStart.addingTimeInterval(TimeInterval(offset * 86_400))
+                let bEnd = calendar.date(byAdding: .day, value: offset + 1, to: todayStart)
+                    ?? bStart.addingTimeInterval(86_400)
+                intervals.append(BucketInterval(
+                    start: bStart,
+                    end: bEnd,
+                    startTs: Int64(bStart.timeIntervalSince1970),
+                    endTs: Int64(bEnd.timeIntervalSince1970)
+                ))
+            }
+        }
 
         switch range {
         case .day24h:
-            stepSeconds = 3600
+            isHourly = true
+            isDaily = false
             let currentHourStart = calendar.dateInterval(of: .hour, for: now)?.start ?? now
-            startDate = calendar.date(byAdding: .hour, value: -23, to: currentHourStart) ?? now.addingTimeInterval(-23 * 3600)
-            bucketCount = 24
+            intervals.reserveCapacity(24)
+            for offset in -23...0 {
+                let bStart = calendar.date(byAdding: .hour, value: offset, to: currentHourStart)
+                    ?? currentHourStart.addingTimeInterval(TimeInterval(offset * 3600))
+                let bEnd = calendar.date(byAdding: .hour, value: offset + 1, to: currentHourStart)
+                    ?? bStart.addingTimeInterval(3600)
+                intervals.append(BucketInterval(
+                    start: bStart,
+                    end: bEnd,
+                    startTs: Int64(bStart.timeIntervalSince1970),
+                    endTs: Int64(bEnd.timeIntervalSince1970)
+                ))
+            }
         case .week7d:
-            stepSeconds = 86_400
-            let todayStart = calendar.startOfDay(for: now)
-            startDate = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? now.addingTimeInterval(-6 * 86_400)
-            bucketCount = 7
+            isHourly = false
+            isDaily = true
+            appendDailyIntervals(count: 7, endingAt: calendar.startOfDay(for: now))
         case .month30d:
-            stepSeconds = 86_400
-            let todayStart = calendar.startOfDay(for: now)
-            startDate = calendar.date(byAdding: .day, value: -29, to: todayStart) ?? now.addingTimeInterval(-29 * 86_400)
-            bucketCount = 30
+            isHourly = false
+            isDaily = true
+            appendDailyIntervals(count: 30, endingAt: calendar.startOfDay(for: now))
         case .all:
             let todayStart = calendar.startOfDay(for: now)
             if let earliestTs = events.map(\.timestamp).min() {
                 let earliestDay = calendar.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(earliestTs)))
                 let spanDays = max(1, (calendar.dateComponents([.day], from: earliestDay, to: todayStart).day ?? 0) + 1)
                 if spanDays <= 45 {
-                    stepSeconds = 86_400
-                    let days = max(7, spanDays)
-                    startDate = calendar.date(byAdding: .day, value: -(days - 1), to: todayStart) ?? earliestDay
-                    bucketCount = days
+                    isHourly = false
+                    isDaily = true
+                    appendDailyIntervals(count: max(7, spanDays), endingAt: todayStart)
                 } else {
-                    stepSeconds = 7 * 86_400
-                    let weeks = min(14, max(7, (spanDays + 6) / 7))
-                    startDate = calendar.date(byAdding: .day, value: -((weeks - 1) * 7), to: todayStart) ?? earliestDay
-                    bucketCount = weeks
+                    isHourly = false
+                    isDaily = false
+                    let tomorrow = calendar.date(byAdding: .day, value: 1, to: todayStart)
+                        ?? todayStart.addingTimeInterval(86_400)
+                    var cursor = earliestDay
+                    while cursor < tomorrow {
+                        let next = calendar.date(byAdding: .day, value: 7, to: cursor)
+                            ?? cursor.addingTimeInterval(7 * 86_400)
+                        intervals.append(BucketInterval(
+                            start: cursor,
+                            end: next,
+                            startTs: Int64(cursor.timeIntervalSince1970),
+                            endTs: Int64(next.timeIntervalSince1970)
+                        ))
+                        cursor = next
+                    }
                 }
             } else {
-                stepSeconds = 86_400
-                startDate = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? now.addingTimeInterval(-6 * 86_400)
-                bucketCount = 7
+                isHourly = false
+                isDaily = true
+                appendDailyIntervals(count: 7, endingAt: todayStart)
             }
         }
 
-        let startTs = Int64(startDate.timeIntervalSince1970)
+        let bucketCount = intervals.count
         // Determine top models (up to 6 + optional "Other") over events landing in the time window
         var modelTotals: [String: (tokens: Int, requests: Int)] = [:]
         for e in events {
-            let offset = e.timestamp - startTs
-            guard offset >= 0 else { continue }
-            let idx = Int(offset / stepSeconds)
-            guard idx >= 0 && idx < bucketCount else { continue }
+            guard bucketIndex(for: e.timestamp, in: intervals) != nil else { continue }
             let name = e.displayModelName
             var cur = modelTotals[name] ?? (0, 0)
             cur.tokens += e.totalTokens
@@ -957,6 +1077,7 @@ public enum UsageAnalytics {
             var requests = 0
             var successCount = 0
             var errorCount = 0
+            var cancelledCount = 0
             var inputTokens = 0
             var outputTokens = 0
             var cacheReadTokens = 0
@@ -974,13 +1095,12 @@ public enum UsageAnalytics {
         var accs = Array(repeating: Acc(), count: bucketCount)
 
         for e in events {
-            let offset = e.timestamp - startTs
-            guard offset >= 0 else { continue }
-            let idx = Int(offset / stepSeconds)
-            guard idx >= 0 && idx < bucketCount else { continue }
+            guard let idx = bucketIndex(for: e.timestamp, in: intervals) else { continue }
             accs[idx].requests += 1
             if e.isSuccess {
                 accs[idx].successCount += 1
+            } else if e.isCancelled {
+                accs[idx].cancelledCount += 1
             } else if e.isError {
                 accs[idx].errorCount += 1
             }
@@ -1008,10 +1128,11 @@ public enum UsageAnalytics {
 
         let fmt = DateFormatter()
         fmt.calendar = calendar
+        fmt.timeZone = calendar.timeZone
         fmt.locale = Locale(identifier: "en_US_POSIX")
-        if stepSeconds == 3600 {
+        if isHourly {
             fmt.dateFormat = "HH:00"
-        } else if bucketCount <= 7 {
+        } else if isDaily && bucketCount <= 7 {
             fmt.dateFormat = "EEE"
         } else {
             fmt.dateFormat = "MMM d"
@@ -1019,10 +1140,7 @@ public enum UsageAnalytics {
 
         let nowTs = Int64(now.timeIntervalSince1970)
         let buckets: [UsageTimeBucket] = (0..<bucketCount).map { i in
-            let bStartTs = startTs + Int64(i) * stepSeconds
-            let bEndTs = bStartTs + stepSeconds
-            let bStart = Date(timeIntervalSince1970: TimeInterval(bStartTs))
-            let bEnd = Date(timeIntervalSince1970: TimeInterval(bEndTs))
+            let iv = intervals[i]
             let a = accs[i]
             let tps = a.tpsGenMsSum > 0 ? Double(a.tpsOutSum) / (Double(a.tpsGenMsSum) / 1000.0) : nil
             let slices: [UsageTimeBucketModelSlice] = seriesOrder.compactMap { name in
@@ -1031,15 +1149,16 @@ public enum UsageAnalytics {
                 guard tok > 0 || req > 0 else { return nil }
                 return UsageTimeBucketModelSlice(id: name, modelName: name, tokens: tok, requests: req)
             }
-            let isPartialBucket = (i == bucketCount - 1) && (nowTs >= bStartTs) && (nowTs < bEndTs)
+            let isPartialBucket = (i == bucketCount - 1) && (nowTs >= iv.startTs) && (nowTs < iv.endTs)
             return UsageTimeBucket(
-                id: bStartTs,
-                bucketStart: bStart,
-                bucketEnd: bEnd,
-                label: fmt.string(from: bStart),
+                id: iv.startTs,
+                bucketStart: iv.start,
+                bucketEnd: iv.end,
+                label: fmt.string(from: iv.start),
                 requests: a.requests,
                 successCount: a.successCount,
                 errorCount: a.errorCount,
+                cancelledCount: a.cancelledCount,
                 inputTokens: a.inputTokens,
                 outputTokens: a.outputTokens,
                 cacheReadTokens: a.cacheReadTokens,
@@ -1155,7 +1274,9 @@ public enum UsageAnalytics {
             ("medium", "Medium"),
             ("high", "High"),
             ("xhigh", "XHigh"),
-            ("max", "Max")
+            ("max", "Max"),
+            ("ultra", "Ultra"),
+            ("persistent", "Persistent")
         ]
         var counts: [String: (req: Int, tok: Int)] = [:]
         var taggedTotal = 0
@@ -1210,6 +1331,7 @@ public enum UsageAnalytics {
         switch baseModel.lowercased() {
         case "gemini-4-neon": return "Gemini 4 Neon"
         case "gemini-4-carbon": return "Gemini 4 Carbon"
+        case "gemini-helium", "gemini-4-helium": return "Gemini Helium"
         case "gemini-4-hydrogen": return "Gemini 4 Hydrogen"
         case "gemini-3-flash": return "Gemini 3 Flash"
         case "gemini-3.8-flash": return "Gemini 3.8 Flash"

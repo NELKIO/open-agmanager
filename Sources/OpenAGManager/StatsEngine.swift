@@ -40,6 +40,7 @@ final class StatsEngine: ObservableObject {
     private var nativeRefreshTask: Task<Void, Never>?
     private var lastNativeRefreshAt: Date? = nil
     private var hasPendingSave: Bool = false
+    private var isRecomputing: Bool = false
     private var referenceDateOverride: Date? = nil
     private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
     private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
@@ -141,6 +142,7 @@ final class StatsEngine: ObservableObject {
 
     func reload() {
         guard autoLoadEnabled else { return }
+        flushNow()
         proxyEvents = store.load().events
         rebuildMergedAndCompute()
         refreshNativeStats(force: true)
@@ -179,6 +181,9 @@ final class StatsEngine: ObservableObject {
     }
 
     func recomputeSnapshot() {
+        guard !isRecomputing else { return }
+        isRecomputing = true
+        defer { isRecomputing = false }
         let now = referenceDateOverride ?? Date()
         let computed = UsageAnalytics.compute(
             events: events,
@@ -216,18 +221,21 @@ final class StatsEngine: ObservableObject {
         if let pf = selectedProvider, !pf.isEmpty {
             filtered = filtered.filter { $0.provider == pf }
         }
-        let targetEvents = filtered.isEmpty ? events : filtered
+        guard !filtered.isEmpty else {
+            flashBanner("No events in the selected range/filter to export", isError: true)
+            return
+        }
         do {
             let data: Data
             switch format {
             case .csv:
-                data = Data(UsageStatsStore.exportCSV(events: targetEvents).utf8)
+                data = Data(UsageStatsStore.exportCSV(events: filtered).utf8)
             case .json:
-                data = try UsageStatsStore.exportJSON(events: targetEvents)
+                data = try UsageStatsStore.exportJSON(events: filtered)
             }
             try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600)
-            flashBanner("Exported \(targetEvents.count) event(s) to \(url.lastPathComponent)")
-            logSink(.success, "Exported \(targetEvents.count) usage event(s) to \(url.path)")
+            flashBanner("Exported \(filtered.count) event(s) to \(url.lastPathComponent)")
+            logSink(.success, "Exported \(filtered.count) usage event(s) to \(url.path)")
         } catch {
             flashBanner("Export failed: \(error.localizedDescription)", isError: true)
             logSink(.error, "Stats export failed: \(error.localizedDescription)")

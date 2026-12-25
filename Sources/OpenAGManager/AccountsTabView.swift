@@ -29,6 +29,7 @@ struct AccountsTabView: View {
                         ForEach(engine.accounts) { account in
                             AccountCardView(
                                 account: account,
+                                transientRefreshError: engine.transientRefreshErrors[account.id],
                                 isActiveCLI: engine.isActiveInCLI(account),
                                 isRefreshing: engine.refreshingIds.contains(account.id),
                                 isWarmingUp: engine.warmingUpIds.contains(account.id),
@@ -422,6 +423,7 @@ struct AccountsTabView: View {
 
 struct AccountCardView: View {
     let account: ManagedAccount
+    var transientRefreshError: String? = nil
     let isActiveCLI: Bool
     let isRefreshing: Bool
     let isWarmingUp: Bool
@@ -604,7 +606,7 @@ struct AccountCardView: View {
                         onWarmUp(.all)
                     }
                     .disabled(warmUpDisabled)
-                    Button("Warm Up Gemini Only (gemini-4-hydrogen-low)") {
+                    Button("Warm Up Gemini Only (cheapest Gemini)") {
                         onWarmUp(.geminiOnly)
                     }
                     .disabled(warmUpDisabled)
@@ -687,64 +689,72 @@ struct AccountCardView: View {
 
     @ViewBuilder
     private var quotaContent: some View {
-        if let err = account.lastError, !err.isEmpty {
-            HStack(spacing: 6) {
-                Image(systemName: "exclamationmark.triangle.fill")
-                    .foregroundStyle(.orange)
-                    .font(.system(size: 11))
-                Text(err)
-                    .font(.system(size: 11))
-                    .foregroundStyle(.secondary)
-                    .lineLimit(2)
-            }
-            .padding(.leading, 42)
-        } else if let quota = account.quota {
-            let sortedModels = ModelQuota.sortedForDisplay(quota.models)
-            if !quota.quotaGroups.isEmpty {
-                VStack(alignment: .leading, spacing: 8) {
-                    LazyVGrid(columns: columns, spacing: 10) {
-                        ForEach(quota.quotaGroups) { group in
-                            DualQuotaGroupRow(group: group)
-                        }
-                    }
-                    if !sortedModels.isEmpty {
-                        modelDisclosure(models: sortedModels)
-                    }
-                }
-                .padding(.leading, 42)
-            } else if !sortedModels.isEmpty {
-                let visible = showAllModels ? sortedModels : Array(sortedModels.prefix(6))
-                VStack(alignment: .leading, spacing: 8) {
-                    LazyVGrid(columns: columns, spacing: 8) {
-                        ForEach(visible) { model in
-                            QuotaBarRow(
-                                label: model.label,
-                                percentage: model.percentage,
-                                resetText: QuotaFormatting.formatResetCountdown(model.resetTime)
-                            )
-                        }
-                    }
-                    if sortedModels.count > 6 {
-                        Button(showAllModels ? "Show less" : "Show all \(sortedModels.count) models") {
-                            withAnimation(.easeInOut(duration: 0.15)) { showAllModels.toggle() }
-                        }
-                        .buttonStyle(.plain)
+        let warningMessage = (account.lastError?.isEmpty == false)
+            ? account.lastError
+            : ((transientRefreshError?.isEmpty == false) ? transientRefreshError : nil)
+
+        VStack(alignment: .leading, spacing: 8) {
+            if let err = warningMessage {
+                HStack(spacing: 6) {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .foregroundStyle(.orange)
+                        .font(.system(size: 11))
+                    Text(err)
                         .font(.system(size: 11))
                         .foregroundStyle(.secondary)
-                    }
+                        .lineLimit(2)
                 }
                 .padding(.leading, 42)
-            } else if !quota.needsVerification {
-                Text("No quota buckets returned — click refresh to probe.")
+            }
+
+            if let quota = account.quota {
+                let sortedModels = ModelQuota.sortedForDisplay(quota.models)
+                if !quota.quotaGroups.isEmpty {
+                    VStack(alignment: .leading, spacing: 8) {
+                        LazyVGrid(columns: columns, spacing: 10) {
+                            ForEach(quota.quotaGroups) { group in
+                                DualQuotaGroupRow(group: group)
+                            }
+                        }
+                        if !sortedModels.isEmpty {
+                            modelDisclosure(models: sortedModels)
+                        }
+                    }
+                    .padding(.leading, 42)
+                } else if !sortedModels.isEmpty {
+                    let visible = showAllModels ? sortedModels : Array(sortedModels.prefix(6))
+                    VStack(alignment: .leading, spacing: 8) {
+                        LazyVGrid(columns: columns, spacing: 8) {
+                            ForEach(visible) { model in
+                                QuotaBarRow(
+                                    label: model.label,
+                                    percentage: model.effectivePercentage(),
+                                    resetText: QuotaFormatting.formatResetCountdown(model.resetTime)
+                                )
+                            }
+                        }
+                        if sortedModels.count > 6 {
+                            Button(showAllModels ? "Show less" : "Show all \(sortedModels.count) models") {
+                                withAnimation(.easeInOut(duration: 0.15)) { showAllModels.toggle() }
+                            }
+                            .buttonStyle(.plain)
+                            .font(.system(size: 11))
+                            .foregroundStyle(.secondary)
+                        }
+                    }
+                    .padding(.leading, 42)
+                } else if !quota.needsVerification && warningMessage == nil {
+                    Text("No quota buckets returned — click refresh to probe.")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.tertiary)
+                        .padding(.leading, 42)
+                }
+            } else if warningMessage == nil {
+                Text("Quota not loaded yet — click refresh.")
                     .font(.system(size: 11))
                     .foregroundStyle(.tertiary)
                     .padding(.leading, 42)
             }
-        } else {
-            Text("Quota not loaded yet — click refresh.")
-                .font(.system(size: 11))
-                .foregroundStyle(.tertiary)
-                .padding(.leading, 42)
         }
     }
 
@@ -778,7 +788,7 @@ struct AccountCardView: View {
     }
 
     private var avatarTint: Color {
-        if account.lastError != nil || account.quota?.isForbidden == true || account.quota?.needsVerification == true {
+        if account.lastError != nil || transientRefreshError != nil || account.quota?.isForbidden == true || account.quota?.needsVerification == true {
             return .orange
         }
         if isActiveCLI { return .green }
@@ -810,8 +820,9 @@ struct DualQuotaGroupRow: View {
                     .truncationMode(.tail)
 
                 ForEach(Array(ordered.enumerated()), id: \.element.id) { idx, bucket in
+                    let pct = bucket.effectivePercentage(now: ctx.date)
                     let reset = QuotaFormatting.formatResetCountdown(bucket.resetTime, now: ctx.date)
-                    let color = quotaBarColor(bucket.percentage)
+                    let color = quotaBarColor(pct)
                     VStack(alignment: .leading, spacing: 2.5) {
                         HStack(spacing: 4) {
                             Text(bucket.shortWindowLabel)
@@ -823,7 +834,7 @@ struct DualQuotaGroupRow: View {
                                     .font(.system(size: 9.5, design: .monospaced))
                                     .foregroundStyle(.tertiary)
                             }
-                            Text("\(bucket.percentage)%")
+                            Text("\(pct)%")
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(color)
                         }
@@ -833,7 +844,7 @@ struct DualQuotaGroupRow: View {
                                     .fill(Color.primary.opacity(0.08))
                                 Capsule()
                                     .fill(color.opacity(idx == 0 ? 1.0 : 0.78))
-                                    .frame(width: max(0, geo.size.width * CGFloat(bucket.percentage) / 100.0))
+                                    .frame(width: max(0, geo.size.width * CGFloat(pct) / 100.0))
                             }
                         }
                         .frame(height: idx == 0 ? 5 : 4)

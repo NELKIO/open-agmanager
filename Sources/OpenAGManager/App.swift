@@ -29,6 +29,7 @@ final class AppCoordinator: ObservableObject {
             p?.log(level, msg)
         })
         let px = ProxyEngine(
+            initialAccounts: a.accounts,
             logSink: { [weak p] level, msg in
                 p?.log(level, msg)
             },
@@ -292,9 +293,9 @@ struct OpenAGManagerApp: App {
                     tok = try await GoogleAPIClient.refreshAccessToken(refreshToken: tok.refreshToken)
                     acc.token = tok
                 }
-                let q = try await GoogleAPIClient.fetchQuota(accessToken: tok.accessToken)
+                let q = try await GoogleAPIClient.fetchQuota(accessToken: tok.accessToken, preserving: acc.quota)
                 acc.quota = q
-                acc.lastError = q.isForbidden ? (q.forbiddenReason ?? "Forbidden") : nil
+                acc.lastError = (q.isForbidden && !q.needsVerification) ? (q.forbiddenReason ?? "Forbidden (403)") : nil
                 db.accounts[i] = acc
                 let groupSummary = q.quotaGroups.map { g in
                     let minPct = g.buckets.map(\.percentage).min() ?? 0

@@ -28,6 +28,7 @@ private func isProcessAlive(_ pid: pid_t) -> Bool {
 private func cancelAndReap(_ pid: pid_t, signal: Int32) {
     guard pid > 1 else { return }
     _ = kill(-pid, signal)
+    _ = kill(-pid, SIGCONT)
     let deadline = DispatchTime.now() + 2.5
     while DispatchTime.now() < deadline {
         var info = siginfo_t()
@@ -139,11 +140,11 @@ private func fetchFreshQuota(_ account: ManagedAccount) async -> ManagedAccount?
         }
         let quota: AccountQuota
         do {
-            quota = try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken)
+            quota = try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken, preserving: acc.quota)
         } catch GoogleAPIError.unauthorized {
             token = try await GoogleAPIClient.refreshAccessToken(refreshToken: token.refreshToken)
             acc.token = token
-            quota = try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken)
+            quota = try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken, preserving: acc.quota)
         }
         var merged = quota
         if merged.subscriptionTier == nil {
@@ -203,6 +204,7 @@ private func runIsolatedAgy(
 ) -> Int32 {
     let fm = FileManager.default
     let tokenFileURL = fm.homeDirectoryForCurrentUser.appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token")
+    installSignalForwarding()
 
     // Pre-validate & pre-refresh token OUTSIDE flock so network calls never block sibling parallel spawns.
     // For dynamic selectors (`auto`/`pro`/`trial`), final lease-aware selection happens inside flock below
@@ -251,7 +253,6 @@ private func runIsolatedAgy(
         _ = try? store.updateToken(accountId: account.id, email: account.email, token: account.token)
     }
     let byId = Dictionary(refreshed.map { ($0.id, $0) }, uniquingKeysWith: { _, latest in latest })
-    let preparedAccounts = accounts.map { byId[$0.id] ?? $0 }
 
     if gReceivedSignal != 0 {
         return 128 + gReceivedSignal
@@ -284,6 +285,7 @@ private func runIsolatedAgy(
 
     // Only the handshake holds the global credential lock. Keep rollback data in memory.
     var targetAccount: ManagedAccount?
+    var originalKeychain: String?
     var originalFile: Data?
     var originalRefreshToken: String?
     var spawnedPID: pid_t = -1
@@ -301,27 +303,31 @@ private func runIsolatedAgy(
             return
         }
 
+        // Load latest accounts under the lock and merge fresher pre-refreshed access tokens before selection
+        let disk = try store.loadChecked()
+        let liveAccounts: [ManagedAccount] = disk.accounts.map { acc in
+            var merged = acc
+            if let pre = byId[acc.id],
+               pre.token.refreshToken == acc.token.refreshToken,
+               !pre.token.accessToken.isEmpty,
+               (acc.token.accessToken.isEmpty || pre.token.normalizedExpiryTimestamp > acc.token.normalizedExpiryTimestamp) {
+                merged.token = pre.token
+            }
+            return merged
+        }
+
         let liveCounts = AGYPoolLeaseStore.activeCounts()
-        var selected: ManagedAccount
-        switch AGYPoolSelector.selectAccount(selector: selector, from: preparedAccounts, modelHint: modelHint, activeLeaseCounts: liveCounts) {
+        let selected: ManagedAccount
+        switch AGYPoolSelector.selectAccount(selector: selector, from: liveAccounts, modelHint: modelHint, activeLeaseCounts: liveCounts) {
         case .success(let acc):
             selected = acc
         case .failure(let err):
             setupError = (1, "agy-pool: \(err.localizedDescription)")
             return
         }
-        let disk = try store.loadChecked()
-        guard let live = disk.accounts.first(where: { $0.id == selected.id }), live.isHealthyForUse,
-              live.email.caseInsensitiveCompare(selected.email) == .orderedSame,
-              live.token.refreshToken == selected.token.refreshToken else {
-            throw CLICredentialError.securityFailed("selected account changed during refresh; retry")
-        }
-        // A concurrent refresh may have won the disk merge while we were waiting for the lock.
-        if !live.token.accessToken.isEmpty && (selected.token.accessToken.isEmpty || live.token.expiryTimestamp >= selected.token.expiryTimestamp) {
-            selected.token = live.token
-        }
         // nil means a verified missing item, never a read or validation failure.
         let original = try CLICredentialStore.snapshotKeychainSecret()
+        originalKeychain = original
         originalRefreshToken = try original.map { raw in
             try CLICredentialStore.parseCredentialPayload(CLICredentialStore.decodeGoKeyringValue(raw)).refreshToken
         }
@@ -394,7 +400,14 @@ private func runIsolatedAgy(
             return
         }
         defer { posix_spawnattr_destroy(&attr) }
-        guard posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP)) == 0,
+        var defSignals = sigset_t()
+        sigemptyset(&defSignals)
+        sigaddset(&defSignals, SIGPIPE)
+        sigaddset(&defSignals, SIGINT)
+        sigaddset(&defSignals, SIGTERM)
+        sigaddset(&defSignals, SIGHUP)
+        guard posix_spawnattr_setsigdefault(&attr, &defSignals) == 0,
+              posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF)) == 0,
               posix_spawnattr_setpgroup(&attr, 0) == 0 else {
             setupError = (127, "agy-pool: failed to configure an isolated process group")
             return
@@ -453,8 +466,9 @@ private func runIsolatedAgy(
         return 1
     }
 
+    let launchLastUsed = Int64(Date().timeIntervalSince1970)
     _ = try? store.updateToken(accountId: chosenAccount.id, email: chosenAccount.email,
-                               token: chosenAccount.token, lastUsed: Int64(Date().timeIntervalSince1970))
+                               token: chosenAccount.token, lastUsed: launchLastUsed)
 
     // Outside the lock, only this loop may signal or reap the process group leader.
     if !childExitedEarly {
@@ -473,10 +487,18 @@ private func runIsolatedAgy(
     do {
         try CLICredentialStore.withKeychainLock {
             AGYPoolLeaseStore.unregister(pid: myPID)
-            // Long runs may refresh the local token. Do not undo a subsequent global account switch.
+            // Long runs may refresh the local token (and overwrite Keychain). Never undo a subsequent explicit global switch.
             let decoded = try CLICredentialStore.snapshotKeychainSecret().map(CLICredentialStore.decodeGoKeyringValue)
             let current = try decoded.map(CLICredentialStore.parseCredentialPayload)
-            if current?.refreshToken != chosenAccount.token.refreshToken {
+            if current?.refreshToken == chosenAccount.token.refreshToken
+                && chosenAccount.token.refreshToken != originalRefreshToken
+                && AGYPoolLeaseStore.activeCounts()[chosenAccount.id, default: 0] == 0 {
+                let latestLastUsed = store.load().accounts.first(where: { $0.id == chosenAccount.id })?.lastUsed ?? 0
+                if latestLastUsed <= launchLastUsed {
+                    try CLICredentialStore.restoreKeychainSecret(originalKeychain)
+                    try restoreTokenFile(tokenFileURL, original: originalFile, selected: chosenAccount)
+                }
+            } else if current?.refreshToken != chosenAccount.token.refreshToken {
                 let expected = current?.refreshToken == originalRefreshToken ? originalFile : decoded.map { Data($0.utf8) }
                 try restoreTokenFile(tokenFileURL, original: expected, selected: chosenAccount)
             }
@@ -527,7 +549,6 @@ private func printUsage() {
 }
 
 private func runMain() -> Int32 {
-    installSignalForwarding()
     cleanupOrphanPoolLogs()
 
     let args = Array(CommandLine.arguments.dropFirst())

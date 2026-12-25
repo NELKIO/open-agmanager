@@ -107,9 +107,13 @@ public struct OAuthTokenData: Codable, Equatable, Sendable {
         self.idToken = idToken
     }
 
+    public var normalizedExpiryTimestamp: Int64 {
+        expiryTimestamp > 10_000_000_000 ? expiryTimestamp / 1000 : expiryTimestamp
+    }
+
     public var isExpiredOrExpiringSoon: Bool {
         let now = Int64(Date().timeIntervalSince1970)
-        return accessToken.isEmpty || expiryTimestamp <= now + 300
+        return accessToken.isEmpty || normalizedExpiryTimestamp <= now + 300
     }
 }
 
@@ -132,15 +136,25 @@ public struct ModelQuota: Codable, Equatable, Identifiable, Sendable {
         return name
     }
 
+    public func effectivePercentage(now: Date = Date()) -> Int {
+        if percentage < 100,
+           let resetDate = QuotaFormatting.parseISO8601(resetTime),
+           resetDate <= now {
+            return 100
+        }
+        return percentage
+    }
+
     /// Priority rank for displaying newest / flagship models first (Gemini 4 & Claude at top).
     public var sortPriority: (Int, Int, String) {
         let lower = "\(name) \(label)".lowercased()
-        if lower.contains("gemini-4") || lower.contains("gemini 4") {
+        if lower.contains("gemini-4") || lower.contains("gemini 4") || lower.contains("helium") {
             let sub: Int
             if lower.contains("neon") { sub = 0 }
             else if lower.contains("carbon") { sub = 1 }
             else if lower.contains("hydrogen") { sub = 2 }
-            else if lower.contains("argon") { sub = 3 }
+            else if lower.contains("helium") { sub = 3 }
+            else if lower.contains("argon") { sub = 4 }
             else { sub = 9 }
             return (0, sub, label.lowercased())
         }
@@ -202,6 +216,16 @@ public struct QuotaBucket: Codable, Equatable, Identifiable, Sendable {
 
     public var percentage: Int {
         Int(floor(remainingFraction * 100.0))
+    }
+
+    public func effectivePercentage(now: Date = Date()) -> Int {
+        let base = percentage
+        if base < 100,
+           let resetDate = QuotaFormatting.parseISO8601(resetTime),
+           resetDate <= now {
+            return 100
+        }
+        return base
     }
 
     public var shortWindowLabel: String {
@@ -290,6 +314,7 @@ public struct AccountQuota: Codable, Equatable, Sendable {
     public var isTrialTier: Bool {
         if isTrial == true { return true }
         if let disp = tierDisplayName?.lowercased(), disp.contains("trial") { return true }
+        if let sub = subscriptionTier?.lowercased(), sub.contains("trial") { return true }
         return false
     }
 
@@ -371,14 +396,17 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var normalizedTier: String? {
-        let raw = (quota?.subscriptionTier ?? quota?.tierDisplayName ?? "")
-            .trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !raw.isEmpty else { return nil }
-        let lower = raw.lowercased()
-        if lower.contains("ultra") { return "ULTRA" }
-        if lower.contains("pro") || lower.contains("g1-pro") { return "PRO" }
-        if lower.contains("free") { return "FREE" }
-        return raw.uppercased()
+        let candidates = [quota?.subscriptionTier, quota?.tierDisplayName]
+            .compactMap { $0?.trimmingCharacters(in: .whitespacesAndNewlines) }
+            .filter { !$0.isEmpty }
+        guard !candidates.isEmpty else { return nil }
+        for raw in candidates {
+            let lower = raw.lowercased()
+            if lower.contains("ultra") { return "ULTRA" }
+            if lower.contains("pro") || lower.contains("g1-pro") { return "PRO" }
+            if lower.contains("free") { return "FREE" }
+        }
+        return candidates[0].uppercased()
     }
 
     public var isTrialSubscription: Bool {
@@ -434,62 +462,89 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
     }
 
     /// Effective remaining percentage (0..100) for a given model family (`claude`/`gpt`/`3p`, `gemini`, or general).
-    public func effectiveQuotaPercentage(forModelHint modelHint: String? = nil) -> Int {
+    public func effectiveQuotaPercentage(forModelHint modelHint: String? = nil, now: Date = Date()) -> Int {
         guard let quota else { return 0 }
         let hint = modelHint?.lowercased() ?? ""
         let wantsThirdParty = hint.contains("claude") || hint.contains("opus") || hint.contains("sonnet")
-            || hint.contains("gpt") || hint.contains("3p")
+            || hint.contains("haiku") || hint.contains("gpt") || hint.contains("3p")
 
         if !quota.quotaGroups.isEmpty {
+            let groupMin: (QuotaGroup) -> Int = { group in
+                group.buckets.map { $0.effectivePercentage(now: now) }.min() ?? 0
+            }
+            if !hint.isEmpty {
+                let familyTokens = ["neon", "carbon", "helium", "hydrogen", "opus", "sonnet", "haiku", "flash"]
+                if let token = familyTokens.first(where: { hint.contains($0) }),
+                   let specific = quota.quotaGroups.first(where: { $0.displayName.lowercased().contains(token) }) {
+                    return groupMin(specific)
+                }
+            }
             if wantsThirdParty {
                 if let g = quota.quotaGroups.first(where: {
                     let n = $0.displayName.lowercased()
                     return n.contains("claude") || n.contains("gpt") || n.contains("3p")
                 }) {
-                    return g.buckets.map(\.percentage).min() ?? 0
+                    return groupMin(g)
                 }
                 return 0
             }
-            if !hint.isEmpty && hint.contains("gemini") {
+            if !hint.isEmpty && (hint.contains("gemini") || hint.contains("helium") || hint.contains("orchestrator")) {
                 if let g = quota.quotaGroups.first(where: { $0.displayName.lowercased().contains("gemini") }) {
-                    return g.buckets.map(\.percentage).min() ?? 0
+                    return groupMin(g)
                 }
             }
-            // Overall primary quota: prefer Gemini group (or average/min across groups)
+            // Overall primary quota: prefer Gemini group (or max across groups)
             if let gemini = quota.quotaGroups.first(where: { $0.displayName.lowercased().contains("gemini") }) {
-                return gemini.buckets.map(\.percentage).min() ?? 0
+                return groupMin(gemini)
             }
-            return quota.quotaGroups.compactMap { $0.buckets.map(\.percentage).min() }.max() ?? 0
+            return quota.quotaGroups.map(groupMin).max() ?? 0
         }
 
         if !quota.models.isEmpty {
+            if !hint.isEmpty {
+                let targetFamily = Self.normalizeModelFamily(hint)
+                if let exact = quota.models.first(where: { Self.normalizeModelFamily($0.name) == targetFamily }) {
+                    return exact.effectivePercentage(now: now)
+                }
+            }
             if wantsThirdParty {
                 let thirdPartyModels = quota.models.filter {
                     let n = $0.name.lowercased()
                     return n.contains("claude") || n.contains("gpt")
                 }
-                return thirdPartyModels.map(\.percentage).max() ?? 0
+                return thirdPartyModels.map { $0.effectivePercentage(now: now) }.max() ?? 0
             }
-            return quota.models.map(\.percentage).max() ?? 0
+            if !hint.isEmpty && (hint.contains("gemini") || hint.contains("helium") || hint.contains("orchestrator")) {
+                let geminiModels = quota.models.filter { $0.name.lowercased().contains("gemini") }
+                if !geminiModels.isEmpty {
+                    return geminiModels.map { $0.effectivePercentage(now: now) }.max() ?? 0
+                }
+            }
+            return quota.models.map { $0.effectivePercentage(now: now) }.max() ?? 0
         }
         return 0
     }
 
     /// Returns `(window5h, weekly7d, effective)` remaining percentages (0..100) for the primary quota group (preferring Gemini).
     public var primaryWindowPercentages: (window5h: Int?, weekly7d: Int?, effective: Int?) {
+        primaryWindowPercentages(now: Date())
+    }
+
+    public func primaryWindowPercentages(now: Date) -> (window5h: Int?, weekly7d: Int?, effective: Int?) {
         guard let quota, !quota.isForbidden, !quota.needsVerification else { return (nil, nil, nil) }
         if !quota.quotaGroups.isEmpty {
             let primaryGroup = quota.quotaGroups.first(where: { $0.displayName.lowercased().contains("gemini") })
                 ?? quota.quotaGroups.first
             guard let group = primaryGroup, !group.buckets.isEmpty else { return (nil, nil, nil) }
             let ordered = group.orderedBuckets
-            let bucket5h = ordered.first(where: { $0.shortWindowLabel == "5h" }) ?? ordered.first
             let bucket7d = ordered.first(where: { $0.shortWindowLabel == "7d" })
-            let effective = group.buckets.map(\.percentage).min()
-            return (bucket5h?.percentage, bucket7d?.percentage, effective)
+            let bucket5h = ordered.first(where: { $0.shortWindowLabel == "5h" })
+                ?? (bucket7d == nil ? ordered.first : nil)
+            let effective = group.buckets.map { $0.effectivePercentage(now: now) }.min()
+            return (bucket5h?.effectivePercentage(now: now), bucket7d?.effectivePercentage(now: now), effective)
         }
         if !quota.models.isEmpty {
-            let pct = quota.models.map(\.percentage).max()
+            let pct = quota.models.map { $0.effectivePercentage(now: now) }.max()
             return (pct, nil, pct)
         }
         return (nil, nil, nil)
@@ -551,14 +606,14 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
             if base.contains("orchestrator") {
                 if base.contains("neon") { return supported.contains("gemini-4-neon") }
                 if base.contains("argon") { return supported.contains("gemini-4-carbon") || supported.contains("gemini-4-neon") }
-                return supported.contains("gemini-4-carbon")
+                return supported.contains("gemini-4-carbon") || supported.contains("gemini-4-neon")
             }
             return false
         }
 
         // 2. Fallback when quota.models is not yet populated: Trial and Free accounts do not have paid-only models.
         let requiresPaidNonTrial = base.contains("claude") || base.contains("opus") || base.contains("sonnet")
-            || base.contains("neon") || base.contains("carbon") || base.contains("orchestrator")
+            || base.contains("haiku") || base.contains("neon") || base.contains("carbon") || base.contains("orchestrator")
         if requiresPaidNonTrial && (isTrialSubscription || normalizedTier == "FREE") {
             return false
         }
@@ -572,11 +627,17 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         } else if s.hasPrefix("antigravity/") {
             s = String(s.dropFirst("antigravity/".count))
         }
+        if let bracket = s.firstIndex(of: "[") {
+            s = String(s[..<bracket])
+        }
         for suffix in ["-xhigh", "-high", "-medium", "-low", "-disabled"] {
             if s.hasSuffix(suffix) && s.count > suffix.count {
                 s = String(s.dropLast(suffix.count))
                 break
             }
+        }
+        if s == "gemini-4-helium" || s == "helium" {
+            return "gemini-helium"
         }
         return s
     }
@@ -592,7 +653,7 @@ public enum AccountRotation {
 
         let hint = modelHint?.lowercased() ?? ""
         let needsPaidNonTrial = hint.contains("claude") || hint.contains("opus") || hint.contains("sonnet")
-            || hint.contains("neon") || hint.contains("carbon") || hint.contains("orchestrator")
+            || hint.contains("haiku") || hint.contains("neon") || hint.contains("carbon") || hint.contains("orchestrator")
 
         let tierScore: Int
         switch (account.normalizedTier, account.isTrialSubscription) {
@@ -701,7 +762,8 @@ public enum AccountRotation {
                 return top
             }
 
-            if let alt = rest.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 }) {
+            if let alt = rest.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 })
+                ?? rest.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0 }) {
                 return alt
             }
             return top

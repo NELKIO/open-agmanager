@@ -523,6 +523,12 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         lock.lock()
+        guard starting else {
+            // stop() was called concurrently while start() was awaiting listener readiness.
+            lock.unlock()
+            newListener.cancel()
+            throw LocalProxyError.bindFailed(port: targetPort, reason: "Proxy stopped during startup")
+        }
         self.listener = newListener
         self.boundPort = actualPort
         self.running = true
@@ -666,7 +672,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         return !client.isClosed
     }
 
-    private static func collectErrorBody(from stream: AsyncThrowingStream<Data, Error>, limit: Int = 8192) async -> Data {
+    private static func collectErrorBody(from stream: AsyncThrowingStream<Data, Error>, limit: Int = 65536) async -> Data {
         var out = Data()
         do {
             for try await chunk in stream {
@@ -1406,6 +1412,21 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 return
                             }
 
+                            if let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                               let errObj = root["error"] as? [String: Any] {
+                                let errCode = (errObj["code"] as? NSNumber)?.intValue ?? 502
+                                let errMsg = (errObj["message"] as? String) ?? (errObj["status"] as? String) ?? "Antigravity upstream error"
+                                if errCode == 429 || errCode == 403 || errCode == 404 || errCode >= 500 {
+                                    recordFailoverError(errCode, errMsg)
+                                    if errCode == 429 { rateLimitedInPass.append(account) }
+                                    shouldTryNextAccount = true
+                                    break
+                                }
+                                await writeErrorJSON(to: client, status: errCode, message: errMsg, isAnthropic: isAnthropic)
+                                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: errCode, startTime: startTime, isStream: false, error: String(errMsg.prefix(120)))
+                                return
+                            }
+
                             lock.withLock { stickyAntigravityAccountByGroup[agGroupKey] = account.id }
                             var usage = UsageTracker()
                             usage.absorbJSON(data)
@@ -1567,14 +1588,27 @@ public final class LocalProxyServer: @unchecked Sendable {
 
                     if status == 401 {
                         let initialErrData = await Self.collectErrorBody(from: stream)
-                        if authAttempt == 0 && !auth.refreshToken.isEmpty,
-                           let refreshed = try? await codexStore.ensureFreshAuth(forAccountId: candidate.id, forceRefresh: true) {
-                            auth = refreshed
-                            onCodexAccountsChanged?()
-                            continue
-                        }
                         let errStr = String(data: initialErrData, encoding: .utf8) ?? "Codex HTTP 401"
-                        codexStore.recordAuthError(accountId: candidate.id, error: "HTTP 401: " + errStr, expectedAccessToken: auth.accessToken)
+                        var transientRefreshFailure = false
+                        if authAttempt == 0 && !auth.refreshToken.isEmpty {
+                            do {
+                                auth = try await codexStore.ensureFreshAuth(forAccountId: candidate.id, forceRefresh: true)
+                                onCodexAccountsChanged?()
+                                continue
+                            } catch {
+                                let lowerRef = error.localizedDescription.lowercased()
+                                let isPermanentRefreshErr = lowerRef.contains("invalid_grant")
+                                    || lowerRef.contains("token_revoked")
+                                    || lowerRef.contains("refresh_token_reused")
+                                    || lowerRef.contains("account_deactivated")
+                                if !isPermanentRefreshErr {
+                                    transientRefreshFailure = true
+                                }
+                            }
+                        }
+                        if !transientRefreshFailure {
+                            codexStore.recordAuthError(accountId: candidate.id, error: "HTTP 401: " + errStr, expectedAccessToken: auth.accessToken)
+                        }
                         onCodexAccountsChanged?()
                         lastStatus = 401
                         lastErrorMsg = errStr
@@ -1590,6 +1624,19 @@ public final class LocalProxyServer: @unchecked Sendable {
                     if status == 429 || status == 402 || status == 403 {
                         let errData = await Self.collectErrorBody(from: stream)
                         let errStr = String(data: errData, encoding: .utf8) ?? "Codex HTTP \(status)"
+                        if CodexAuthStore.isPermanentAccountError(status: status, body: errData, headers: respHeaders) {
+                            codexStore.recordAuthError(accountId: candidate.id, error: "HTTP 403: " + errStr, expectedAccessToken: auth.accessToken)
+                            onCodexAccountsChanged?()
+                            lastStatus = 403
+                            lastErrorMsg = errStr
+                            lastRoute = routeLabel
+                            if hasMoreCandidates {
+                                break // Fail over away from deactivated/revoked account
+                            }
+                            await writeErrorJSON(to: client, status: 403, message: String(errStr.prefix(400)), isAnthropic: isAnthropic)
+                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 403, startTime: startTime, error: String(errStr.prefix(120)))
+                            return
+                        }
                         guard CodexAuthStore.isUsageLimit(status: status, body: errData, headers: respHeaders) else {
                             // WAF challenges and transient throttles are not evidence of account exhaustion.
                             let message = errStr.trimmingCharacters(in: .whitespacesAndNewlines).hasPrefix("<")
@@ -1689,8 +1736,13 @@ public final class LocalProxyServer: @unchecked Sendable {
                     if let turnState = respHeaders["x-codex-turn-state"], !turnState.isEmpty {
                         storeCodexTurnState(turnState, accountId: candidate.id, cacheKey: promptCacheKey)
                     }
-                    codexStore.recordSuccess(accountId: candidate.id, quotaUpdate: headerQuota)
-                    onCodexAccountsChanged?()
+
+                    func isCodexStreamUsageLimit(code: String?, message: String) -> Bool {
+                        let c = (code ?? "").lowercased()
+                        let m = message.lowercased()
+                        return ["usage_limit_reached", "usage_limit_exceeded", "insufficient_quota", "quota_exceeded"].contains(c)
+                            || m.contains("usage_limit_reached") || m.contains("quota_exceeded")
+                    }
 
                     var usage = UsageTracker()
                     if isStream {
@@ -1704,56 +1756,92 @@ public final class LocalProxyServer: @unchecked Sendable {
                             let outEvents = isAnthropic
                                 ? (aConv?.processEvent(d) ?? [])
                                 : (oConv?.processEvent(d) ?? [])
+                            let streamErr = aConv?.failedErrorMessage ?? oConv?.failedErrorMessage
                             for ev in outEvents {
                                 if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
                                     return false
                                 }
                             }
-                            return true
+                            return streamErr == nil
                         }
-                        if completed {
+                        let streamErr = aConv?.failedErrorMessage ?? oConv?.failedErrorMessage
+                        let streamErrCode = aConv?.failedErrorCode ?? oConv?.failedErrorCode
+                        if completed && streamErr == nil {
                             let finalEvents = isAnthropic ? (aConv?.finish() ?? []) : (oConv?.finish() ?? [])
                             for ev in finalEvents {
                                 if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
                             }
-                            await finishChunkedStream(to: client)
+                            codexStore.recordSuccess(accountId: candidate.id, quotaUpdate: headerQuota)
+                            onCodexAccountsChanged?()
+                        } else if let errMsg = streamErr {
+                            if isCodexStreamUsageLimit(code: streamErrCode, message: errMsg) {
+                                codexStore.recordRateLimit(accountId: candidate.id, resetAt: nil, error: errMsg, quotaUpdate: headerQuota)
+                                onCodexAccountsChanged?()
+                            } else if let headerQuota {
+                                codexStore.updateQuota(accountId: candidate.id, quota: headerQuota)
+                                onCodexAccountsChanged?()
+                            }
+                        } else if let headerQuota {
+                            codexStore.updateQuota(accountId: candidate.id, quota: headerQuota)
+                            onCodexAccountsChanged?()
                         }
+                        let finalStatus = streamErr != nil ? (isCodexStreamUsageLimit(code: streamErrCode, message: streamErr!) ? 429 : 502) : (completed ? 200 : 499)
+                        let finalError = streamErr.map { String($0.prefix(120)) } ?? (completed ? nil : "Client disconnected")
                         emitLog(
                             method: "POST",
                             path: path,
                             reqModel: requestedModel,
                             resModel: loggedModel,
                             route: routeLabel,
-                            status: completed ? 200 : 499,
+                            status: finalStatus,
                             startTime: startTime,
                             usage: usage,
                             isStream: true,
-                            error: completed ? nil : "Client disconnected"
+                            error: finalError
                         )
+                        if completed || streamErr != nil {
+                            await finishChunkedStream(to: client)
+                        }
                     } else {
                         let agg = CodexTranslators.CodexResponseAggregator()
                         let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
                             usage.absorbJSON(d)
                             agg.processEvent(d)
-                            return !client.isClosed
+                            return !client.isClosed && agg.failedErrorMessage == nil
+                        }
+                        if let errMsg = agg.failedErrorMessage {
+                            let isLimit = isCodexStreamUsageLimit(code: agg.failedErrorCode, message: errMsg)
+                            if isLimit {
+                                codexStore.recordRateLimit(accountId: candidate.id, resetAt: nil, error: errMsg, quotaUpdate: headerQuota)
+                            } else if let headerQuota {
+                                codexStore.updateQuota(accountId: candidate.id, quota: headerQuota)
+                            }
+                            onCodexAccountsChanged?()
+                            let errStatus = isLimit ? 429 : 502
+                            lastStatus = errStatus
+                            lastErrorMsg = errMsg
+                            lastRoute = routeLabel
+                            if hasMoreCandidates {
+                                break // Fail over cleanly since no HTTP response headers were sent yet
+                            }
+                            await writeErrorJSON(to: client, status: errStatus, message: String(errMsg.prefix(400)), isAnthropic: isAnthropic)
+                            emitLog(
+                                method: "POST",
+                                path: path,
+                                reqModel: requestedModel,
+                                resModel: loggedModel,
+                                route: routeLabel,
+                                status: errStatus,
+                                startTime: startTime,
+                                usage: usage,
+                                isStream: false,
+                                error: String(errMsg.prefix(120))
+                            )
+                            return
                         }
                         if completed {
-                            if let errMsg = agg.failedErrorMessage {
-                                await writeErrorJSON(to: client, status: 502, message: String(errMsg.prefix(400)), isAnthropic: isAnthropic)
-                                emitLog(
-                                    method: "POST",
-                                    path: path,
-                                    reqModel: requestedModel,
-                                    resModel: loggedModel,
-                                    route: routeLabel,
-                                    status: 502,
-                                    startTime: startTime,
-                                    usage: usage,
-                                    isStream: false,
-                                    error: String(errMsg.prefix(120))
-                                )
-                                return
-                            }
+                            codexStore.recordSuccess(accountId: candidate.id, quotaUpdate: headerQuota)
+                            onCodexAccountsChanged?()
                             let outData = isAnthropic
                                 ? agg.buildAnthropicJSON(requestedModel: requestedModel)
                                 : agg.buildOpenAIJSON(requestedModel: requestedModel)
@@ -1881,19 +1969,21 @@ public final class LocalProxyServer: @unchecked Sendable {
                 let (status, stream) = try await Self.openUpstreamStream(for: req)
                 if !(200..<300).contains(status) {
                     let errData = await Self.collectErrorBody(from: stream)
-                    let errStr = String(data: errData, encoding: .utf8) ?? "Upstream HTTP \(status)"
-                    if needsCrossTranslation {
+                    let errStr = GoogleAPIClient.sanitizeHTTPErrorBody(errData, status: status)
+                    let isValidJSON = !errData.isEmpty && (try? JSONSerialization.jsonObject(with: errData)) != nil
+                    if needsCrossTranslation || !isValidJSON {
                         await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
                     } else {
                         await writeJSONResponse(to: client, status: status, body: errData)
                     }
-                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, error: "Upstream HTTP \(status)")
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, error: String(errStr.prefix(120)))
                     return
                 }
                 guard await writeSSEHeaders(to: client) else { return }
                 sseHeadersSent = true
                 var usage = UsageTracker()
                 var completed = true
+                var crossStreamErr: String? = nil
 
                 if !needsCrossTranslation {
                     // Buffered chunk passthrough with immediate client-disconnect cancellation + SSE usage telemetry
@@ -1946,9 +2036,10 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 return false
                             }
                         }
-                        return true
+                        return conv.failedErrorMessage == nil
                     }
-                    if completed {
+                    crossStreamErr = conv.failedErrorMessage
+                    if completed && crossStreamErr == nil {
                         for ev in conv.finish() {
                             if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
                         }
@@ -1963,41 +2054,45 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 return false
                             }
                         }
-                        return true
+                        return conv.failedErrorMessage == nil
                     }
-                    if completed {
+                    crossStreamErr = conv.failedErrorMessage
+                    if completed && crossStreamErr == nil {
                         for ev in conv.finish() {
                             if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
                         }
                     }
                 }
 
-                if completed {
+                if completed || crossStreamErr != nil {
                     await finishChunkedStream(to: client)
                 }
+                let finalStatus = crossStreamErr != nil ? 502 : (completed ? status : 499)
+                let finalError = crossStreamErr.map { String($0.prefix(120)) } ?? (completed ? nil : "Client disconnected")
                 emitLog(
                     method: "POST",
                     path: path,
                     reqModel: requestedModel,
                     resModel: loggedModel,
                     route: provider.name,
-                    status: completed ? status : 499,
+                    status: finalStatus,
                     startTime: startTime,
                     usage: usage,
                     isStream: true,
-                    error: completed ? nil : "Client disconnected"
+                    error: finalError
                 )
             } else {
                 let (data, resp) = try await Self.upstreamSession.data(for: req)
                 let status = (resp as? HTTPURLResponse)?.statusCode ?? 502
                 if !(200..<300).contains(status) {
-                    let errStr = String(data: data, encoding: .utf8) ?? "Upstream HTTP \(status)"
-                    if needsCrossTranslation {
+                    let errStr = GoogleAPIClient.sanitizeHTTPErrorBody(data, status: status)
+                    let isValidJSON = !data.isEmpty && (try? JSONSerialization.jsonObject(with: data)) != nil
+                    if needsCrossTranslation || !isValidJSON {
                         await writeErrorJSON(to: client, status: status, message: errStr, isAnthropic: isAnthropic)
                     } else {
                         await writeJSONResponse(to: client, status: status, body: data)
                     }
-                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, error: "Upstream HTTP \(status)")
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, error: String(errStr.prefix(120)))
                     return
                 }
                 var usage = UsageTracker()
@@ -2105,8 +2200,9 @@ public final class LocalProxyServer: @unchecked Sendable {
             if let colon = line.firstIndex(of: ":") {
                 let k = String(line[..<colon]).trimmingCharacters(in: .whitespaces).lowercased()
                 let v = String(line[line.index(after: colon)...]).trimmingCharacters(in: .whitespaces)
-                if k == "content-length", let existing = headers[k], existing != v {
-                    return nil
+                if k == "content-length", let existing = headers[k] {
+                    if existing != v { return nil }
+                    continue
                 }
                 if let existing = headers[k] {
                     headers[k] = "\(existing), \(v)"

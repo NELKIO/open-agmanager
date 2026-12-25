@@ -307,6 +307,8 @@ public enum AGYPoolSelector {
         var lower = trimmed.lowercased()
         if lower.hasPrefix("ag/") {
             lower = String(lower.dropFirst(3))
+        } else if lower.hasPrefix("antigravity/") {
+            lower = String(lower.dropFirst("antigravity/".count))
         }
 
         let baseResolved: String
@@ -348,6 +350,8 @@ public enum AGYPoolSelector {
             return "gemini-pro-orchestrator"
         case "orchestrator-neon":
             return "gemini-pro-orchestrator-neon"
+        case "orchestrator-argon":
+            return "gemini-pro-orchestrator-argon"
         default:
             baseResolved = (lower.hasPrefix("gemini-4-neon-") || lower.hasPrefix("gemini-helium-")
                 || lower.hasPrefix("gemini-4-hydrogen-") || lower.hasPrefix("gemini-4-carbon-")
@@ -576,6 +580,15 @@ public enum AGYPoolSelector {
         let isGemini = lower.contains("gemini") || lower.contains("neon") || lower.contains("carbon") || lower.contains("helium") || lower.contains("hydrogen")
         if isGemini && account.isPaidNonTrial {
             if let q = account.quota, q.quotaGroups.contains(where: { $0.displayName.lowercased().contains("gemini") }) {
+                return true
+            }
+        }
+        let isClaude = lower.contains("claude") || lower.contains("opus") || lower.contains("sonnet") || lower.contains("haiku")
+        if isClaude && account.isPaidNonTrial {
+            if let q = account.quota, q.quotaGroups.contains(where: {
+                let n = $0.displayName.lowercased()
+                return n.contains("claude") || n.contains("gpt") || n.contains("3p")
+            }) {
                 return true
             }
         }

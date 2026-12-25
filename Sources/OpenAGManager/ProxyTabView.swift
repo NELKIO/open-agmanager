@@ -32,14 +32,22 @@ struct ProxyTabView: View {
     @State private var routeTargetId = ProxyConfig.antigravityTargetId
     @State private var routeRewriteModel = ""
 
-    private let antigravityModels: [(id: String, label: String)] = [
-        ("ag/claude-sonnet-5-5", "Claude Sonnet 5.5"),
-        ("ag/claude-opus-5-5", "Claude Opus 5.5"),
-        ("gemini-4-neon", "Gemini 4 Neon"),
-        ("gemini-4-carbon", "Gemini 4 Carbon"),
-        ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
-        ("gemini-3-flash", "Gemini 3 Flash")
-    ]
+    private var antigravityModels: [(id: String, label: String)] {
+        var list: [(id: String, label: String)] = [
+            ("ag/claude-sonnet-5-5", "Claude Sonnet 5.5"),
+            ("ag/claude-opus-5-5", "Claude Opus 5.5"),
+            ("gemini-4-neon", "Gemini 4 Neon"),
+            ("gemini-4-carbon", "Gemini 4 Carbon"),
+            ("gemini-helium", "Gemini Helium"),
+            ("gemini-4-hydrogen", "Gemini 4 Hydrogen"),
+            ("gemini-3-flash", "Gemini 3 Flash")
+        ]
+        let current = engine.config.defaultAntigravityModel.trimmingCharacters(in: .whitespacesAndNewlines)
+        if !current.isEmpty, !list.contains(where: { $0.id.lowercased() == current.lowercased() }) {
+            list.append((current, UsageAnalytics.humanModelName(for: UsageEvent.parseModelAndEffort(current).baseModel)))
+        }
+        return list
+    }
 
     private var codexPickerModels: [CatalogModel] {
         var list = engine.codexPickerModels
@@ -495,12 +503,13 @@ struct ProxyTabView: View {
     // MARK: - Native Codex Multi-Account Pool Card
 
     private var nativeCodexPoolCard: some View {
-        let nowSec = Int64(Date().timeIntervalSince1970)
-        let totalCount = engine.codexAccounts.count
-        let readyCount = engine.codexAccounts.filter { $0.isHealthyForUse(now: nowSec) }.count
-        let pausedCount = engine.codexAccounts.filter(\.disabled).count
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            let nowSec = Int64(ctx.date.timeIntervalSince1970)
+            let totalCount = engine.codexAccounts.count
+            let readyCount = engine.codexAccounts.filter { $0.isHealthyForUse(now: nowSec) }.count
+            let pausedCount = engine.codexAccounts.filter(\.disabled).count
 
-        return VStack(alignment: .leading, spacing: 8) {
+            VStack(alignment: .leading, spacing: 8) {
             HStack(spacing: 10) {
                 ZStack {
                     RoundedRectangle(cornerRadius: 8, style: .continuous)
@@ -708,9 +717,10 @@ struct ProxyTabView: View {
                 }
                 .padding(.top, 2)
             }
+            }
+            .padding(10)
+            .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
         }
-        .padding(10)
-        .background(RoundedRectangle(cornerRadius: 9, style: .continuous).fill(Color.primary.opacity(0.03)))
     }
 
     private func codexAccountRow(_ acc: CodexAccount, nowSec: Int64) -> some View {
@@ -811,6 +821,7 @@ struct ProxyTabView: View {
                 p7: p7,
                 p7Reset: p7ResetStr,
                 revoked: revoked,
+                disabled: acc.disabled,
                 exhausted: exhausted,
                 resetText: resetText,
                 healthy: healthy
@@ -832,6 +843,7 @@ struct ProxyTabView: View {
         p7: Int?,
         p7Reset: String?,
         revoked: Bool,
+        disabled: Bool,
         exhausted: Bool,
         resetText: String,
         healthy: Bool
@@ -888,7 +900,7 @@ struct ProxyTabView: View {
                 }
             }
         }
-        if p5 == nil && p7 == nil && !exhausted {
+        if p5 == nil && p7 == nil && !exhausted && !revoked && !disabled {
             Text(healthy ? "ready" : "error")
                 .font(.system(size: 10, design: .monospaced))
                 .foregroundStyle(healthy ? Color.secondary : Color.orange)

@@ -263,7 +263,7 @@ struct StatsTabView: View {
             .menuStyle(.borderedButton)
             .controlSize(.small)
             .fixedSize()
-            .disabled(engine.events.isEmpty)
+            .disabled(snapshot.filteredEventsCount == 0)
 
             Button {
                 showClearConfirm = true
@@ -352,11 +352,12 @@ struct StatsTabView: View {
                 tint: .indigo
             )
 
+            let onlyCancelled = (summary.successfulRequests == 0 && summary.errorRequests == 0 && summary.cancelledRequests > 0)
             kpiCard(
                 title: "Requests",
                 value: UsageAnalytics.formatCompactNumber(summary.totalRequests),
-                badge: "\(UsageAnalytics.formatPercent(summary.successRate)) OK",
-                badgeColor: summary.successRate >= 0.95 ? .green : (summary.successRate >= 0.8 ? .orange : .red),
+                badge: onlyCancelled ? "\(summary.cancelledRequests) stop" : "\(UsageAnalytics.formatPercent(summary.successRate)) OK",
+                badgeColor: onlyCancelled ? .secondary : (summary.successRate >= 0.95 ? .green : (summary.successRate >= 0.8 ? .orange : .red)),
                 subtitle: requestsSubtitle,
                 icon: "arrow.left.arrow.right",
                 tint: .blue
@@ -827,6 +828,9 @@ struct StatsTabView: View {
             case .requests:
                 legendDot(color: .indigo, label: "OK")
                 legendDot(color: .orange, label: "Err")
+                if summary.cancelledRequests > 0 {
+                    legendDot(color: .secondary, label: "Stop")
+                }
             case .latency:
                 legendDot(color: .cyan, label: "Avg TTFT")
             case .speed:
@@ -875,7 +879,8 @@ struct StatsTabView: View {
             let cachePart = b.cacheReadTokens > 0 ? " · Cache \(UsageAnalytics.formatCompactNumber(b.cacheReadTokens))" : ""
             return "\(timeTag) · \(UsageAnalytics.formatCompactNumber(b.totalTokens)) tok (In \(UsageAnalytics.formatCompactNumber(b.inputTokens)) · Out \(UsageAnalytics.formatCompactNumber(b.outputTokens))\(cachePart))"
         case .requests:
-            return "\(timeTag) · \(b.requests) req (\(b.successCount) OK, \(b.errorCount) err)"
+            let cancelPart = b.cancelledCount > 0 ? ", \(b.cancelledCount) stop" : ""
+            return "\(timeTag) · \(b.requests) req (\(b.successCount) OK, \(b.errorCount) err\(cancelPart))"
         case .latency:
             let ttftStr = b.avgTTFTMs.map(UsageAnalytics.formatDurationMs) ?? "—"
             let durStr = b.avgDurationMs.map(UsageAnalytics.formatDurationMs) ?? "—"
@@ -1038,6 +1043,7 @@ struct StatsTabView: View {
         if lower.contains("neon") { return "Neon" }
         if lower.contains("opus") { return "Opus" }
         if lower.contains("sonnet") { return "Sonnet" }
+        if lower.contains("helium") { return "Helium" }
         if lower.contains("hydrogen") { return "Hydro" }
         if lower.contains("carbon") { return "Carbon" }
         if lower.contains("astra") { return "Astra" }
@@ -1081,6 +1087,13 @@ struct StatsTabView: View {
         let terraceXDomain: ClosedRange<Date>? = (isTerracesMode && !buckets.isEmpty)
             ? (buckets.first!.bucketStart...buckets.last!.bucketEnd)
             : nil
+        let genericXDomain: ClosedRange<Date>? = (!buckets.isEmpty)
+            ? (buckets.first!.bucketStart...buckets.last!.bucketStart)
+            : nil
+        let latencyValid = (metric == .latency) ? buckets.filter { $0.avgTTFTMs != nil } : []
+        let speedValid = (metric == .speed) ? buckets.filter { $0.avgTokensPerSec != nil } : []
+        let latencyCeiling = max(100, Int(Double(latencyValid.compactMap(\.avgTTFTMs).max() ?? 100) * 1.18))
+        let speedCeiling = max(10.0, (speedValid.compactMap(\.avgTokensPerSec).max() ?? 10.0) * 1.18)
 
         let baseChart = Chart {
             switch metric {
@@ -1330,18 +1343,26 @@ struct StatsTabView: View {
                         .foregroundStyle(Color.orange)
                         .cornerRadius(4)
                     }
+
+                    if b.cancelledCount > 0 {
+                        BarMark(
+                            x: .value("Time", b.bucketStart),
+                            y: .value("Stop", b.cancelledCount)
+                        )
+                        .foregroundStyle(Color.secondary.opacity(0.65))
+                        .cornerRadius(4)
+                    }
                 }
 
             case .latency:
-                let valid = buckets.filter { $0.avgTTFTMs != nil }
-                ForEach(valid) { b in
+                ForEach(latencyValid) { b in
                     let ms = b.avgTTFTMs ?? 0
                     AreaMark(
                         x: .value("Time", b.bucketStart),
                         yStart: .value("Zero", 0),
                         yEnd: .value("TTFT", ms)
                     )
-                    .interpolationMethod(valid.count >= 3 ? .catmullRom : .linear)
+                    .interpolationMethod(latencyValid.count >= 3 ? .monotone : .linear)
                     .foregroundStyle(
                         LinearGradient(
                             colors: [Color.cyan.opacity(0.32), Color.cyan.opacity(0.02)],
@@ -1354,7 +1375,7 @@ struct StatsTabView: View {
                         x: .value("Time", b.bucketStart),
                         y: .value("TTFT", ms)
                     )
-                    .interpolationMethod(valid.count >= 3 ? .catmullRom : .linear)
+                    .interpolationMethod(latencyValid.count >= 3 ? .monotone : .linear)
                     .foregroundStyle(Color.cyan)
                     .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
 
@@ -1367,15 +1388,14 @@ struct StatsTabView: View {
                 }
 
             case .speed:
-                let valid = buckets.filter { $0.avgTokensPerSec != nil }
-                ForEach(valid) { b in
+                ForEach(speedValid) { b in
                     let tps = b.avgTokensPerSec ?? 0
                     AreaMark(
                         x: .value("Time", b.bucketStart),
                         yStart: .value("Zero", 0.0),
                         yEnd: .value("TPS", tps)
                     )
-                    .interpolationMethod(valid.count >= 3 ? .catmullRom : .linear)
+                    .interpolationMethod(speedValid.count >= 3 ? .monotone : .linear)
                     .foregroundStyle(
                         LinearGradient(
                             colors: [Color.purple.opacity(0.34), Color.purple.opacity(0.02)],
@@ -1388,7 +1408,7 @@ struct StatsTabView: View {
                         x: .value("Time", b.bucketStart),
                         y: .value("TPS", tps)
                     )
-                    .interpolationMethod(valid.count >= 3 ? .catmullRom : .linear)
+                    .interpolationMethod(speedValid.count >= 3 ? .monotone : .linear)
                     .foregroundStyle(Color.purple)
                     .lineStyle(StrokeStyle(lineWidth: 2.2, lineCap: .round))
 
@@ -1428,7 +1448,8 @@ struct StatsTabView: View {
                                 Text(formatAxisDate(matched.bucketStart))
                                     .font(.system(size: 10, weight: (isHovered || matched.isPartial) ? .semibold : .regular, design: .monospaced))
                                     .foregroundStyle((isHovered || matched.isPartial) ? Color.primary : Color.secondary)
-                                if matched.isPartial && (isCurvesMode || isTerracesMode) {
+                                if matched.isPartial && (isCurvesMode || isTerracesMode)
+                                    && matched.bucketEnd.timeIntervalSince(matched.bucketStart) <= 90_000 {
                                     HStack(spacing: 3) {
                                         Circle()
                                             .fill(Color.green)
@@ -1521,7 +1542,27 @@ struct StatsTabView: View {
         }
 
         return Group {
-            if isCurvesMode, let curveXDomain {
+            if metric == .latency && latencyValid.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "bolt.slash")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.tertiary)
+                    Text("No TTFT latency samples recorded in this period")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if metric == .speed && speedValid.isEmpty {
+                VStack(spacing: 6) {
+                    Image(systemName: "gauge.with.dots.needle.0percent")
+                        .font(.system(size: 18))
+                        .foregroundStyle(.tertiary)
+                    Text("No generation speed samples (≥20 output tokens) in this period")
+                        .font(.system(size: 11.5))
+                        .foregroundStyle(.secondary)
+                }
+                .frame(maxWidth: .infinity, maxHeight: .infinity)
+            } else if isCurvesMode, let curveXDomain {
                 baseChart
                     .chartXScale(domain: curveXDomain)
                     .chartYScale(domain: 0...curveData.yCeiling)
@@ -1529,6 +1570,14 @@ struct StatsTabView: View {
                 baseChart
                     .chartXScale(domain: terraceXDomain)
                     .chartYScale(domain: 0...terraceData.yCeiling)
+            } else if metric == .latency, let genericXDomain {
+                baseChart
+                    .chartXScale(domain: genericXDomain)
+                    .chartYScale(domain: 0...latencyCeiling)
+            } else if metric == .speed, let genericXDomain {
+                baseChart
+                    .chartXScale(domain: genericXDomain)
+                    .chartYScale(domain: 0...speedCeiling)
             } else {
                 baseChart
             }
@@ -1605,8 +1654,9 @@ struct StatsTabView: View {
                     ZStack {
                         Chart(items) { item in
                             let isDimmed = engine.selectedProvider != nil && engine.selectedProvider != item.name
+                            let sliceValue = totalRangeTokens > 0 ? item.totalTokens : item.requests
                             SectorMark(
-                                angle: .value("Tokens", max(1, item.totalTokens > 0 ? item.totalTokens : item.requests)),
+                                angle: .value("Tokens", max(0, sliceValue)),
                                 innerRadius: .ratio(0.64),
                                 angularInset: 2.0
                             )
@@ -2027,10 +2077,14 @@ struct StatsTabView: View {
                 recentErrorsOnly = true
                 showAllRecent = false
             } label: {
-                let errCount = summary.errorRequests
-                let hasErrors = errCount > 0
+                let errTotal = summary.errorRequests
+                let errShown = snapshot.recentErrors.count
+                let errLabel = errTotal > errShown
+                    ? "Errors \(errShown)/\(UsageAnalytics.formatCompactNumber(errTotal))"
+                    : "Errors \(errShown)"
+                let hasErrors = errTotal > 0
                 let active = recentErrorsOnly
-                Text("Errors \(UsageAnalytics.formatCompactNumber(errCount))")
+                Text(errLabel)
                     .font(.system(size: 10, weight: active ? .semibold : .medium, design: .monospaced))
                     .foregroundStyle(active ? (hasErrors ? Color.red : .primary) : (hasErrors ? Color.orange : .secondary))
                     .padding(.horizontal, 7)
@@ -2290,10 +2344,14 @@ struct StatsTabView: View {
             uniquingKeysWith: { first, _ in first }
         )
         let activeItems = Array(snapshot.accounts.prefix(10))
-        let activeEmails = Set(snapshot.accounts.map { $0.name.lowercased() })
+        let activeAntigravityEmails = Set(
+            snapshot.accounts
+                .filter { ($0.subtitle ?? "Antigravity") == "Antigravity" }
+                .map { $0.name.lowercased() }
+        )
         let showIdlePool = (engine.selectedProvider == nil || engine.selectedProvider == "Antigravity")
         let idleAccounts: [ManagedAccount] = showIdlePool
-            ? managedAccounts.filter { !activeEmails.contains($0.email.lowercased()) }
+            ? managedAccounts.filter { !activeAntigravityEmails.contains($0.email.lowercased()) }
             : []
         let maxTokens = max(1, activeItems.map(\.totalTokens).max() ?? 1)
         let maxReqs = max(1, activeItems.map(\.requests).max() ?? 1)
@@ -2318,7 +2376,7 @@ struct StatsTabView: View {
                         ForEach(activeItems) { item in
                             let prov = item.subtitle ?? "Antigravity"
                             let tint = colorForProvider(prov)
-                            let managed = managedMap[item.name.lowercased()]
+                            let managed = (prov == "Antigravity") ? managedMap[item.name.lowercased()] : nil
                             let barRatio: Double = item.totalTokens > 0
                                 ? Double(item.totalTokens) / Double(maxTokens)
                                 : Double(item.requests) / Double(maxReqs)
@@ -2802,7 +2860,7 @@ struct StatsTabView: View {
         case "499": return .secondary
         case "429": return .orange
         case "401", "5xx", "4xx": return .red
-        default: return .secondary
+        default: return id.hasPrefix("err-") ? .red : .secondary
         }
     }
 
@@ -2829,6 +2887,8 @@ struct StatsTabView: View {
         case "high": return .indigo
         case "xhigh": return .purple
         case "max": return .orange
+        case "ultra": return .pink
+        case "persistent": return .red
         default: return .secondary
         }
     }
@@ -2868,6 +2928,7 @@ struct StatsTabView: View {
             if lower.contains("deepseek") { return ("royal", royal) }
             if lower.contains("orchestrator") { return ("violet", violet) }
             if lower.contains("carbon") { return ("sky", sky) }
+            if lower.contains("helium") { return ("emerald", emerald) }
             if lower.contains("hydrogen") { return ("teal", teal) }
             if lower.contains("flash") || lower.contains("haiku") { return ("gold", gold) }
             return nil

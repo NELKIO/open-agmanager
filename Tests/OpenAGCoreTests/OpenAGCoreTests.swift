@@ -1186,10 +1186,11 @@ struct OpenAGCoreTests {
 
         // 2. Background quota refresh (mergeExisting) MUST preserve disabled=true on a1
         var refreshedA1 = a1
-        refreshedA1.quota?.lastUpdated = 9999
+        let newerTs = (a1.quota?.lastUpdated ?? 0) + 60
+        refreshedA1.quota?.lastUpdated = newerTs
         db = try store.mergeExisting([refreshedA1])
         #expect(db.accounts.first(where: { $0.id == "a1" })?.isDisabled == true)
-        #expect(db.accounts.first(where: { $0.id == "a1" })?.quota?.lastUpdated == 9999)
+        #expect(db.accounts.first(where: { $0.id == "a1" })?.quota?.lastUpdated == newerTs)
 
         // 3. Exclusive mode ("Use Only This Account") enables a1 and pauses a2
         db = try store.setExclusiveEnabled(id: "a1")
@@ -1743,14 +1744,17 @@ struct OpenAGCoreTests {
         #expect((modelParts[0]["thoughtSignature"] as? String) == "sig_real_abc")
         #expect((modelParts[1]["thoughtSignature"] as? String) == ProxyTranslators.geminiSkipThoughtSignatureSentinel)
 
-        // 3. OpenAI cross-translator merges all system messages into single leading role=system
+        // 3. OpenAI cross-translator keeps top-level system at front and mid-turn system/developer in-place as user (cache-preserving)
         let oai = ProxyTranslators.anthropicRequestToOpenAI(body, model: "deepseek-v4-pro", stream: true)
         let oaiMsgs = (oai["messages"] as? [[String: Any]]) ?? []
         let oaiRoles = oaiMsgs.compactMap { $0["role"] as? String }
         #expect(oaiRoles == ["system", "user", "assistant", "user"])
         let firstSys = (oaiMsgs.first?["content"] as? String) ?? ""
-        #expect(firstSys.contains("SessionStart hook context."))
-        #expect(firstSys.contains("Developer guidance."))
+        #expect(firstSys.contains("Base system prompt."))
+        #expect(!firstSys.contains("SessionStart hook context."))
+        let firstUser = (oaiMsgs[1]["content"] as? String) ?? ""
+        #expect(firstUser.contains("SessionStart hook context."))
+        #expect(firstUser.contains("Developer guidance."))
     }
 
     @Test("Orchestrator meta-models and GPT 3P quota eligibility work across Pro and Trial accounts")
@@ -3331,6 +3335,320 @@ struct OpenAGCoreTests {
         #expect((((ocHel["modalities"] as? [String: Any])?["input"] as? [String])?.contains("image")) == true)
         #expect((((ocHel["variants"] as? [String: Any])?["xhigh"] as? [String: Any])?["reasoningEffort"] as? String) == "xhigh")
         #expect((((ocHel["variants"] as? [String: Any])?["low"] as? [String: Any])?["reasoningEffort"] as? String) == "low")
+    }
+
+    @Test("Quota HTML sanitization, Proto3 zero omission, expired resetTime recovery, and ms timestamp normalization")
+    func quotaHTMLSanitizationAndProto3ZeroOmission() throws {
+        // 1. HTML GFE 403 page is detected & sanitized without leaking raw markup
+        let html403 = Data("<!DOCTYPE html>\n<html lang=en>\n<title>Error 403 (Forbidden)!!1</title><body><p>Your client does not have permission.</p></body></html>".utf8)
+        #expect(GoogleAPIClient.isHTMLResponseBody(html403) == true)
+        #expect(GoogleAPIClient.isHTMLResponseBody(Data("{\"error\":{\"message\":\"ok\"}}".utf8)) == false)
+        let clean403 = GoogleAPIClient.sanitizeHTTPErrorBody(html403, status: 403)
+        #expect(!clean403.contains("<!DOCTYPE"))
+        #expect(!clean403.contains("<html"))
+        #expect(clean403.contains("403"))
+
+        // 2. Proto3 zero-omission in parseQuotaSummary (missing remainingFraction => 0%, boolean rejected)
+        let summaryJSON = Data("""
+        {
+          "groups": [
+            {
+              "displayName": "Gemini Models",
+              "buckets": [
+                {"bucketId": "g-5h", "window": "5h", "resetTime": "2030-01-01T00:00:00Z"},
+                {"bucketId": "g-7d", "window": "7d", "remainingFraction": 0.42, "resetTime": "2030-01-05T00:00:00Z"},
+                {"bucketId": "g-badbool", "window": "1d", "remainingFraction": true, "resetTime": "2030-01-02T00:00:00Z"}
+              ]
+            }
+          ]
+        }
+        """.utf8)
+        let groups = GoogleAPIClient.parseQuotaSummary(summaryJSON)
+        #expect(groups.count == 1)
+        let b5 = try #require(groups[0].buckets.first(where: { $0.bucketId == "g-5h" }))
+        let b7 = try #require(groups[0].buckets.first(where: { $0.bucketId == "g-7d" }))
+        #expect(groups[0].buckets.first(where: { $0.bucketId == "g-badbool" }) == nil)
+        #expect(b5.percentage == 0)
+        #expect(b7.percentage == 42)
+
+        // 3. Proto3 zero-omission in parseFetchAvailableModels (missing remainingFraction with resetTime => 0%)
+        let modelsJSON = Data("""
+        {
+          "models": {
+            "gemini-4-neon": {"displayName": "Gemini 4 Neon", "quotaInfo": {"resetTime": "2030-01-01T05:00:00Z"}},
+            "gemini-helium": {"displayName": "Gemini Helium", "quotaInfo": {"remainingFraction": 0.85, "resetTime": "2030-01-01T05:00:00Z"}}
+          }
+        }
+        """.utf8)
+        let models = GoogleAPIClient.parseFetchAvailableModels(modelsJSON)
+        #expect(models.first(where: { $0.name == "gemini-4-neon" })?.percentage == 0)
+        #expect(models.first(where: { $0.name == "gemini-helium" })?.percentage == 85)
+
+        // 4. Expired resetTime recovers to 100% in effectivePercentage & primaryWindowPercentages doesn't duplicate 7d into 5h
+        let pastNow = Date(timeIntervalSince1970: 1_900_000_000)
+        let expiredBucket = QuotaBucket(bucketId: "b5", window: "5h", remainingFraction: 0.0, resetTime: "2020-01-01T00:00:00Z")
+        #expect(expiredBucket.effectivePercentage(now: pastNow) == 100)
+        let expiredModel = ModelQuota(name: "gemini-4-neon", percentage: 0, resetTime: "2020-01-01T00:00:00Z")
+        #expect(expiredModel.effectivePercentage(now: pastNow) == 100)
+
+        let only7dAcc = ManagedAccount(
+            email: "only7d@example.com",
+            token: OAuthTokenData(accessToken: "a", refreshToken: "r", expiresIn: 3600, expiryTimestamp: 1_900_000_000_000),
+            quota: AccountQuota(
+                quotaGroups: [
+                    QuotaGroup(displayName: "Gemini Models", buckets: [
+                        QuotaBucket(bucketId: "b7", window: "7d", remainingFraction: 0.65, resetTime: "2035-01-01T00:00:00Z")
+                    ])
+                ]
+            )
+        )
+        #expect(only7dAcc.token.normalizedExpiryTimestamp == 1_900_000_000)
+        let wins = only7dAcc.primaryWindowPercentages(now: pastNow)
+        #expect(wins.window5h == nil)
+        #expect(wins.weekly7d == 65)
+        #expect(only7dAcc.supportsModel("gemini-4-helium[1m]") == true)
+    }
+
+    @Test("AccountStore mergeExisting protects against stale/errored overwrites and rotated refresh tokens")
+    func accountStoreMergeGuardsStaleAndPartialRefreshes() throws {
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-merge-\(UUID().uuidString).json")
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let store = AccountStore(fileURL: tmp)
+
+        let freshQuota = AccountQuota(
+            models: [ModelQuota(name: "gemini-4-neon", percentage: 80)],
+            quotaGroups: [QuotaGroup(displayName: "Gemini Models", buckets: [QuotaBucket(bucketId: "5h", window: "5h", remainingFraction: 0.8, resetTime: "")])],
+            subscriptionTier: "g1-pro-tier",
+            isTrial: false,
+            lastUpdated: 2000
+        )
+        let initial = ManagedAccount(
+            id: "acc-1",
+            email: "alice@example.com",
+            token: OAuthTokenData(accessToken: "at-new", refreshToken: "rt-1", expiresIn: 3600, expiryTimestamp: 9_999_999_999),
+            quota: freshQuota,
+            lastError: nil
+        )
+        try store.save(AccountsDatabase(accounts: [initial]))
+
+        // Stale errored refresh with empty quota must NOT wipe fresh healthy quota
+        var staleErr = initial
+        staleErr.quota = AccountQuota(models: [], quotaGroups: [], isForbidden: true, forbiddenReason: "HTTP 403", lastUpdated: 1500)
+        staleErr.lastError = "HTTP 403: transient"
+        let afterStale = try store.mergeExisting([staleErr])
+        #expect(afterStale.accounts.first?.quota?.quotaGroups.count == 1)
+        #expect(afterStale.accounts.first?.lastError == nil)
+
+        // Partial refresh (models present, quotaGroups omitted) must preserve cached quotaGroups
+        var partial = initial
+        partial.quota = AccountQuota(models: [ModelQuota(name: "gemini-4-neon", percentage: 75)], quotaGroups: [], lastUpdated: 2100)
+        let afterPartial = try store.mergeExisting([partial])
+        #expect(afterPartial.accounts.first?.quota?.models.first?.percentage == 75)
+        #expect(afterPartial.accounts.first?.quota?.quotaGroups.count == 1)
+        #expect(afterPartial.accounts.first?.quota?.subscriptionTier == "g1-pro-tier")
+
+        // Mismatched expectedRefreshTokens must reject stale write
+        var wrongRT = initial
+        wrongRT.quota = AccountQuota(models: [ModelQuota(name: "gemini-4-neon", percentage: 10)], lastUpdated: 3000)
+        let afterMismatch = try store.mergeExisting([wrongRT], expectedRefreshTokens: ["acc-1": "rt-old"])
+        #expect(afterMismatch.accounts.first?.quota?.models.first?.percentage == 75)
+
+        // parseImportEntries rejects JSON/quote garbage as plain-text emails
+        let garbage = Data("{\"junk\": \"bad@email.com\"} 1//validtoken1234567890\n".utf8)
+        let parsed = AccountStore.parseImportEntries(from: garbage)
+        #expect(parsed.allSatisfy { $0.email == nil })
+    }
+
+    @Test("Codex interleaved parallel function calls, sticky Pro->Plus rotation, decimal headers, and hidden models")
+    func codexParallelInterleavedToolsAndStickyRotation() throws {
+        // 1. Interleaved parallel tool calls in CodexToAnthropicSSEConverter
+        let conv = CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: "gpt-6.3-astra")
+        var chunks: [String] = []
+        let events = [
+            "{\"type\":\"response.output_item.added\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read_file\"}}",
+            "{\"type\":\"response.output_item.added\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"grep\"}}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"{\\\"path\\\":\\\"/a\\\"\"}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_2\",\"output_index\":1,\"delta\":\"{\\\"pattern\\\":\\\"foo\\\"\"}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_1\",\"output_index\":0,\"delta\":\"}\"}",
+            "{\"type\":\"response.function_call_arguments.delta\",\"item_id\":\"fc_2\",\"output_index\":1,\"delta\":\"}\"}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":0,\"item\":{\"type\":\"function_call\",\"id\":\"fc_1\",\"call_id\":\"call_1\",\"name\":\"read_file\",\"arguments\":\"{\\\"path\\\":\\\"/a\\\"}\"}}",
+            "{\"type\":\"response.output_item.done\",\"output_index\":1,\"item\":{\"type\":\"function_call\",\"id\":\"fc_2\",\"call_id\":\"call_2\",\"name\":\"grep\",\"arguments\":\"{\\\"pattern\\\":\\\"foo\\\"}\"}}",
+            "{\"type\":\"response.completed\",\"response\":{\"status\":\"completed\",\"usage\":{\"input_tokens\":50,\"output_tokens\":20}}}"
+        ]
+        for ev in events {
+            chunks.append(contentsOf: conv.processEvent(Data(ev.utf8)))
+        }
+        chunks.append(contentsOf: conv.finish())
+        let joined = chunks.joined()
+        #expect(joined.contains("\"id\":\"call_1\""))
+        #expect(joined.contains("\"id\":\"call_2\""))
+        #expect(joined.contains("\\\"path\\\":\\\"\\/a\\\"") || joined.contains("\\\"path\\\":\\\"/a\\\""))
+        #expect(joined.contains("\\\"pattern\\\":\\\"foo\\\""))
+        #expect(joined.contains("\"stop_reason\":\"tool_use\""))
+
+        // 2. response.failed populates failedErrorMessage & failedErrorCode
+        let failConv = CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: "gpt-6.3-astra")
+        _ = failConv.processEvent(Data("{\"type\":\"response.failed\",\"response\":{\"error\":{\"code\":\"usage_limit_reached\",\"message\":\"5h limit hit\"}}}".utf8))
+        #expect(failConv.failedErrorCode == "usage_limit_reached")
+        #expect(failConv.failedErrorMessage == "5h limit hit")
+
+        // 3. Decimal rate-limit header + expired window reset (must NOT inherit old 100%)
+        let now: Int64 = 1_800_000_000
+        let expiredExisting = CodexQuotaSnapshot(
+            planType: "plus",
+            limitReached: true,
+            primaryUsedPercent: 100,
+            primaryResetAt: now - 300,
+            secondaryUsedPercent: 20,
+            secondaryResetAt: now + 86_400
+        )
+        let parsedHeaders = CodexAuthStore.parseRateLimitHeaders(
+            ["x-codex-secondary-used-percent": "25.5", "x-codex-plan-type": "plus"],
+            existing: expiredExisting,
+            now: now
+        )
+        #expect(parsedHeaders?.primaryUsedPercent == nil)
+        #expect(parsedHeaders?.secondaryUsedPercent == 26)
+
+        // 4. Permanent account JSON 403 vs HTML WAF 403 + detail unwrap
+        let json403 = Data("{\"error\":{\"code\":\"account_deactivated\",\"message\":\"deactivated\"}}".utf8)
+        let html403 = Data("<!DOCTYPE html><html>Cloudflare challenge</html>".utf8)
+        #expect(CodexAuthStore.isPermanentAccountError(status: 403, body: json403, headers: ["content-type": "application/json"]) == true)
+        #expect(CodexAuthStore.isPermanentAccountError(status: 403, body: html403, headers: ["content-type": "text/html"]) == false)
+        let detailLimit = Data("{\"detail\":{\"type\":\"usage_limit_reached\",\"resets_in_seconds\":1200}}".utf8)
+        #expect(CodexAuthStore.parseRateLimitErrorResetAt(body: detailLimit, headers: [:], now: now) == now + 1200)
+
+        // 5. parseSupportedModelSlugsJSON includes hidden API-supported models
+        let modelsJSON = Data("""
+        {"models":[
+          {"slug":"gpt-6.3-astra","visibility":"list","supported_in_api":true},
+          {"slug":"gpt-6.2-sol","visibility":"hidden","supported_in_api":true},
+          {"slug":"legacy-ui-only","visibility":"list","supported_in_api":false}
+        ]}
+        """.utf8)
+        let slugs = CodexAuthStore.parseSupportedModelSlugsJSON(modelsJSON)
+        #expect(Set(slugs) == Set(["gpt-6.3-astra", "gpt-6.2-sol"]))
+    }
+
+    @Test("Proxy schema sanitization, cross-protocol parallel tools & usage, and non-destructive client config merge")
+    func proxySchemaSanitizationCrossProtocolAndClientMerge() throws {
+        // 1. sanitizeSchemaForGemini handles allOf, scalar null, nullable union, bare array, enum type
+        let rawSchema: [String: Any] = [
+            "allOf": [
+                ["type": "object", "properties": ["a": ["type": ["string", "null"]], "b": ["type": "array"], "c": ["enum": ["x", "y"]]], "required": ["a"]],
+                ["properties": ["d": ["type": "null"]], "required": ["c"]]
+            ]
+        ]
+        let sanitized = try #require(ProxyTranslators.sanitizeSchemaForGemini(rawSchema) as? [String: Any])
+        let props = try #require(sanitized["properties"] as? [String: [String: Any]])
+        #expect((props["a"]?["type"] as? String) == "string")
+        #expect((props["a"]?["nullable"] as? Bool) == true)
+        #expect(((props["b"]?["items"] as? [String: Any])?["type"] as? String) == "string")
+        #expect((props["c"]?["type"] as? String) == "string")
+        #expect((props["d"]?["nullable"] as? Bool) == true)
+        #expect((props["d"]?["type"] as? String) != "null")
+        let req = Set((sanitized["required"] as? [String]) ?? [])
+        #expect(req == Set(["a", "c"]))
+
+        // 2. OpenAIToAnthropicSSEConverter parallel tool calls without `index` + `delta.reasoning`
+        let o2a = ProxyTranslators.OpenAIToAnthropicSSEConverter(requestedModel: "deepseek-v4-pro")
+        let s1 = o2a.processOpenAIChunk(Data("{\"id\":\"1\",\"choices\":[{\"delta\":{\"reasoning\":\"think\",\"tool_calls\":[{\"id\":\"tc_a\",\"function\":{\"name\":\"fnA\",\"arguments\":\"{\\\"x\\\":1}\"}}]}}]}".utf8)).joined()
+        let s2 = o2a.processOpenAIChunk(Data("{\"id\":\"1\",\"choices\":[{\"delta\":{\"tool_calls\":[{\"id\":\"tc_b\",\"function\":{\"name\":\"fnB\",\"arguments\":\"{\\\"y\\\":2}\"}}]},\"finish_reason\":\"tool_calls\"}]}".utf8)).joined()
+        let sAll = s1 + s2 + o2a.finish().joined()
+        #expect(sAll.contains("\"thinking\":\"think\""))
+        #expect(sAll.contains("\"id\":\"tc_a\""))
+        #expect(sAll.contains("\"id\":\"tc_b\""))
+        #expect(sAll.contains("\"stop_reason\":\"tool_use\""))
+
+        // 3. AnthropicToOpenAISSEConverter emits role fallback & trailing usage with cached_tokens
+        let a2o = ProxyTranslators.AnthropicToOpenAISSEConverter(requestedModel: "claude-opus-5-5")
+        let o1 = a2o.processAnthropicChunk(Data("{\"type\":\"message_start\",\"message\":{\"usage\":{\"input_tokens\":100,\"cache_read_input_tokens\":800,\"cache_creation_input_tokens\":50}}}".utf8)).joined()
+        let o2 = a2o.processAnthropicChunk(Data("{\"type\":\"content_block_delta\",\"delta\":{\"type\":\"text_delta\",\"text\":\"Hi\"}}".utf8)).joined()
+        let o3 = a2o.processAnthropicChunk(Data("{\"type\":\"message_delta\",\"delta\":{\"stop_reason\":\"end_turn\"},\"usage\":{\"output_tokens\":25}}".utf8)).joined()
+        let oAll = o1 + o2 + o3 + a2o.finish().joined()
+        #expect(oAll.contains("\"prompt_tokens\":950"))
+        #expect(oAll.contains("\"completion_tokens\":25"))
+        #expect(oAll.contains("\"cached_tokens\":800"))
+
+        // 4. ClientConfigHelper preserves user's pre-existing enabled_providers & enabledModels
+        let tmp = FileManager.default.temporaryDirectory.appendingPathComponent("openag-merge-cfg-\(UUID().uuidString)", isDirectory: true)
+        defer { try? FileManager.default.removeItem(at: tmp) }
+        let ocDir = tmp.appendingPathComponent(".config/opencode", isDirectory: true)
+        let piDir = tmp.appendingPathComponent(".pi/agent", isDirectory: true)
+        try FileManager.default.createDirectory(at: ocDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: piDir, withIntermediateDirectories: true)
+        try Data("{\"enabled_providers\":[\"anthropic\",\"custom\"]}".utf8).write(to: ocDir.appendingPathComponent("opencode.json"))
+        try Data("{\"enabledModels\":[\"anthropic/*\"]}".utf8).write(to: piDir.appendingPathComponent("settings.json"))
+
+        let models = [CatalogModel(id: "gemini-helium", name: "Gemini Helium", providerLabel: "Antigravity", reasoning: true)]
+        try ClientConfigHelper.applyToOpenCode(baseURL: "http://127.0.0.1:8317", apiKey: "sk-test", defaultModel: "gemini-helium", models: models, homeDirectory: tmp)
+        try ClientConfigHelper.applyToPi(baseURL: "http://127.0.0.1:8317", apiKey: "sk-test", defaultModel: "gemini-helium", models: models, homeDirectory: tmp)
+
+        let ocObj = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: ocDir.appendingPathComponent("opencode.json"))) as? [String: Any])
+        let ocEnabled = (ocObj["enabled_providers"] as? [String]) ?? []
+        #expect(ocEnabled == ["anthropic", "custom", "openag"])
+
+        let piObj = try #require(try JSONSerialization.jsonObject(with: Data(contentsOf: piDir.appendingPathComponent("settings.json"))) as? [String: Any])
+        let piEnabled = (piObj["enabledModels"] as? [String]) ?? []
+        #expect(piEnabled == ["anthropic/*", "openag/*"])
+
+        // 5. ProxyConfig routes gemini-helium & strips [1m] for custom providers
+        let custom = CustomAPIProvider(id: "skd", name: "SKD", protocolKind: .anthropic, baseURL: "https://example.com", apiKey: "k", defaultModel: "claude-opus-5-5", models: ["claude-opus-5-5"], enabled: true)
+        let cfg = ProxyConfig(defaultTargetId: ProxyConfig.antigravityTargetId, antigravityEnabled: true, codexEnabled: true, providers: [custom])
+        let route1m = cfg.resolveRoute(for: "claude-opus-5-5[1m]")
+        #expect(route1m.targetId == "skd" && route1m.mappedModel == "claude-opus-5-5[1m]")
+        let routeHelium = cfg.resolveRoute(for: "gemini-helium")
+        #expect(routeHelium.targetId == ProxyConfig.antigravityTargetId && routeHelium.mappedModel == "gemini-helium")
+    }
+
+    @Test("Stats reader overflow safety, Analytics DST/weekly buckets, ANSIStreamStripper, and Kitty input")
+    func statsReaderOverflowSafetyAndAnalyticsDSTBuckets() throws {
+        // 1. Malformed protobuf with huge length varint (0xFFFFFFFFFFFFFFFF) must never trap
+        let malformed = Data([0x0A, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0xFF, 0x01, 0x01, 0x02])
+        #expect(AntigravityCLIStatsReader.parseGenMetadataBlob(
+            malformed, dbId: "d", rowIdx: 0, providerLabel: "agy CLI", endpointTag: "agy-cli",
+            stepTimestamps: [:], responseTimestamps: [:], fallbackTimestamp: 1_800_000_000
+        ) == nil)
+        #expect(AntigravityCLIStatsReader.normalizeDisplayLabelToSlug("Gemini 4 Helium") == "gemini-helium")
+
+        // 2. UsageEvent.parseModelAndEffort strips codex/, [1m], and parses (Extra High)
+        let p1 = UsageEvent.parseModelAndEffort("codex/gpt-6.3-astra (Extra High)")
+        #expect(p1.baseModel == "gpt-6.3-astra" && p1.effort == "xhigh")
+        let p2 = UsageEvent.parseModelAndEffort("claude-opus-5-5[1m]")
+        #expect(p2.baseModel == "claude-opus-5-5" && p2.effort == nil)
+
+        // 3. UsageAnalytics distinct error buckets, ultra/persistent effort, and `.all` weekly span covering earliest event
+        var cal = Calendar(identifier: .gregorian)
+        cal.timeZone = TimeZone(identifier: "America/New_York")!
+        let now = Date(timeIntervalSince1970: 1_805_000_000)
+        let nowSec = Int64(now.timeIntervalSince1970)
+        let evs: [UsageEvent] = [
+            UsageEvent(timestamp: nowSec - 85 * 86_400, model: "gemini-helium (ultra)", provider: "Antigravity", statusCode: 200, durationMs: 500, inputTokens: 1000, outputTokens: 200),
+            UsageEvent(timestamp: nowSec - 300, model: "gemini-4-neon (persistent)", provider: "Antigravity", statusCode: 400, durationMs: 100, error: "bad req"),
+            UsageEvent(timestamp: nowSec - 200, model: "gemini-4-neon", provider: "Antigravity", statusCode: 422, durationMs: 100, error: "unprocessable")
+        ]
+        let snapAll = UsageAnalytics.compute(events: evs, range: .all, now: now, calendar: cal)
+        #expect(snapAll.timeBuckets.reduce(0) { $0 + $1.requests } == 3)
+        #expect(snapAll.efforts.map(\.level) == ["ultra", "persistent"])
+        let errLabels = Set(snapAll.summary.statusBreakdown.filter(\.isError).map(\.label))
+        #expect(errLabels == Set(["400 Err", "422 Err"]))
+        #expect(UsageAnalytics.humanModelName(for: "gemini-helium") == "Gemini Helium")
+
+        // 4. ANSIStreamStripper handles split CSI/OSC/DCS/charset across chunks
+        var stripper = ANSIStreamStripper()
+        let outA = stripper.strip("Hello \u{1B}[38;5;")
+        let outB = stripper.strip("141mWorld\u{1B}(B\u{1B}]0;title")
+        let outC = stripper.strip("text\u{07}!\u{1B}Pdcs\u{1B}\\Done")
+        #expect(outA + outB + outC == "Hello World!Done")
+
+        // 5. CLIInputClassifier filters DECRPM/Kitty query replies and recognizes Kitty Enter
+        #expect(CLIInputClassifier.classify(Array("\u{1B}[?2026;2$y".utf8)[...]) == .init(hasRealKeystroke: false, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(Array("\u{1B}[?1u".utf8)[...]) == .init(hasRealKeystroke: false, hasEnterKey: false))
+        #expect(CLIInputClassifier.classify(Array("\u{1B}[13u".utf8)[...]) == .init(hasRealKeystroke: true, hasEnterKey: true))
+
+        // 6. TUI status bar detects Gemini 4 Helium
+        let tuiHelium = CLIQuotaErrorClassifier.parseTUIStatusBarModelAndEffort(from: "auto · Gemini 4 Helium · xhigh")
+        #expect(tuiHelium?.model == "gemini-helium" && tuiHelium?.effort == "xhigh")
     }
 }
 

@@ -113,16 +113,49 @@ struct MenuBarView: View {
             }
 
             if let active = accounts.activeCLIAccount {
+                let needsVerif = active.quota?.needsVerification == true
+                let isForbidden = active.quota?.isForbidden == true
+                let transientErr = accounts.transientRefreshErrors[active.id]
+                let warningText = active.lastError ?? transientErr
+                let statusDotColor: Color = {
+                    if isForbidden { return .red }
+                    if needsVerif || warningText != nil || active.isDisabled { return .orange }
+                    return .green
+                }()
+
                 HStack(spacing: 7) {
                     Circle()
-                        .fill(Color.green)
+                        .fill(statusDotColor)
                         .frame(width: 7, height: 7)
-                        .shadow(color: Color.green.opacity(0.6), radius: 3)
+                        .shadow(color: statusDotColor.opacity(0.6), radius: 3)
                     Text(active.email)
                         .font(.system(size: 12.5, weight: .semibold))
                         .lineLimit(1)
                         .truncationMode(.middle)
                     Spacer()
+                }
+
+                if needsVerif {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.orange)
+                        Text("Verification required — open app")
+                            .font(.system(size: 9.5, weight: .medium))
+                            .foregroundStyle(.orange)
+                            .lineLimit(1)
+                    }
+                } else if let err = warningText, !err.isEmpty {
+                    HStack(spacing: 4) {
+                        Image(systemName: "exclamationmark.triangle.fill")
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(isForbidden ? .red : .orange)
+                        Text(err)
+                            .font(.system(size: 9.5))
+                            .foregroundStyle(.secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
+                    }
                 }
 
                 if let groups = active.quota?.quotaGroups, !groups.isEmpty {
@@ -132,7 +165,8 @@ struct MenuBarView: View {
                                 let ordered = g.orderedBuckets
                                 let primaryBucket = ordered.first(where: { $0.shortWindowLabel == "5h" }) ?? ordered.first
                                 let weeklyBucket = ordered.first(where: { $0.shortWindowLabel == "7d" })
-                                let mainPct = primaryBucket?.percentage ?? (g.buckets.map(\.percentage).min() ?? 0)
+                                let mainPct = primaryBucket?.effectivePercentage(now: ctx.date)
+                                    ?? (g.buckets.map { $0.effectivePercentage(now: ctx.date) }.min() ?? 0)
                                 let resetText = primaryBucket.map { QuotaFormatting.formatResetCountdown($0.resetTime, now: ctx.date) } ?? ""
                                 VStack(alignment: .leading, spacing: 3) {
                                     HStack(spacing: 4) {
@@ -164,9 +198,10 @@ struct MenuBarView: View {
                                                 .truncationMode(.tail)
                                             Spacer(minLength: 2)
                                             if let w7 = weeklyBucket {
-                                                Text("7d \(w7.percentage)%")
+                                                let w7Pct = w7.effectivePercentage(now: ctx.date)
+                                                Text("7d \(w7Pct)%")
                                                     .font(.system(size: 8.5, weight: .medium, design: .monospaced))
-                                                    .foregroundStyle(w7.percentage < 20 ? quotaColor(w7.percentage) : .secondary)
+                                                    .foregroundStyle(w7Pct < 20 ? quotaColor(w7Pct) : .secondary)
                                                     .lineLimit(1)
                                             }
                                         }
@@ -176,7 +211,7 @@ struct MenuBarView: View {
                         }
                     }
                 } else if let models = active.quota?.models, !models.isEmpty {
-                    let pct = models.map(\.percentage).max() ?? 0
+                    let pct = models.map { $0.effectivePercentage() }.max() ?? 0
                     VStack(alignment: .leading, spacing: 3) {
                         HStack(spacing: 4) {
                             Text("Available Models (\(models.count))")
@@ -314,6 +349,7 @@ struct MenuBarView: View {
             ForEach(accounts.accounts) { acc in
                 TrayAccountRow(
                     account: acc,
+                    transientError: accounts.transientRefreshErrors[acc.id],
                     isActive: accounts.isActiveInCLI(acc),
                     isSwitching: accounts.isSwitchingId == acc.id,
                     onSelect: {
@@ -417,6 +453,7 @@ struct MenuBarView: View {
 
 private struct TrayAccountRow: View {
     let account: ManagedAccount
+    var transientError: String? = nil
     let isActive: Bool
     let isSwitching: Bool
     let onSelect: () -> Void
@@ -426,16 +463,20 @@ private struct TrayAccountRow: View {
     var body: some View {
         let pct = account.effectiveQuotaPercentage()
         let needsVerif = account.quota?.needsVerification == true
-        let hasError = (account.lastError != nil) || (account.quota?.isForbidden == true)
+        let hasPersistedError = (account.lastError != nil) || (account.quota?.isForbidden == true)
+        let hasTransientError = (transientError != nil)
 
         Button(action: onSelect) {
             HStack(spacing: 7) {
                 if isSwitching {
                     ProgressView().controlSize(.mini).scaleEffect(0.7).frame(width: 13)
                 } else if isActive {
-                    Image(systemName: "checkmark.circle.fill")
+                    Image(systemName: (needsVerif || hasPersistedError) ? "exclamationmark.triangle.fill" : "checkmark.circle.fill")
                         .font(.system(size: 12))
-                        .foregroundStyle(Color(red: 0.28, green: 0.84, blue: 0.48))
+                        .foregroundStyle(
+                            hasPersistedError ? Color.red
+                                : ((needsVerif || account.isDisabled || hasTransientError) ? Color.orange : Color(red: 0.28, green: 0.84, blue: 0.48))
+                        )
                 } else if account.isDisabled {
                     Image(systemName: "pause.circle.fill")
                         .font(.system(size: 11))
@@ -444,10 +485,14 @@ private struct TrayAccountRow: View {
                     Image(systemName: "exclamationmark.triangle.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(.orange)
-                } else if hasError {
+                } else if hasPersistedError {
                     Image(systemName: "exclamationmark.circle.fill")
                         .font(.system(size: 11))
                         .foregroundStyle(.red)
+                } else if hasTransientError {
+                    Image(systemName: "exclamationmark.triangle.fill")
+                        .font(.system(size: 11))
+                        .foregroundStyle(.orange)
                 } else {
                     Circle()
                         .strokeBorder(Color.primary.opacity(0.28), lineWidth: 1.2)
@@ -470,7 +515,7 @@ private struct TrayAccountRow: View {
                     )
                 }
 
-                if account.quota != nil && !needsVerif && !hasError {
+                if account.quota != nil && !needsVerif && !hasPersistedError {
                     Text("\(pct)%")
                         .font(.system(size: 11, weight: .semibold, design: .monospaced))
                         .foregroundStyle(pctColor(pct))

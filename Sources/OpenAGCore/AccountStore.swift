@@ -20,6 +20,9 @@ public struct AccountStore: Sendable {
             if errno == ENOENT { return AccountsDatabase() }
             throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else {
+            throw POSIXError(.EINVAL)
+        }
         let data = try Data(contentsOf: fileURL)
         return try JSONDecoder().decode(AccountsDatabase.self, from: data)
     }
@@ -62,9 +65,11 @@ public struct AccountStore: Sendable {
         defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         for account in accounts {
-            let key = account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
-            if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
+            let trimmedEmail = account.email.trimmingCharacters(in: .whitespacesAndNewlines)
+            let key = trimmedEmail.lowercased()
+            if let idx = db.accounts.firstIndex(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }) {
                 var updated = account
+                updated.email = trimmedEmail
                 updated.id = db.accounts[idx].id
                 updated.createdAt = db.accounts[idx].createdAt
                 if updated.disabled == nil {
@@ -72,7 +77,9 @@ public struct AccountStore: Sendable {
                 }
                 db.accounts[idx] = updated
             } else {
-                db.accounts.append(account)
+                var cleanAccount = account
+                cleanAccount.email = trimmedEmail
+                db.accounts.append(cleanAccount)
             }
         }
         try saveUnlocked(db)
@@ -90,20 +97,46 @@ public struct AccountStore: Sendable {
 
     private static func newerToken(_ incoming: OAuthTokenData, than stored: OAuthTokenData) -> OAuthTokenData {
         guard !incoming.accessToken.isEmpty,
-              stored.accessToken.isEmpty || incoming.expiryTimestamp > stored.expiryTimestamp else { return stored }
+              stored.accessToken.isEmpty || incoming.normalizedExpiryTimestamp > stored.normalizedExpiryTimestamp else { return stored }
         return incoming
     }
 
-    /// Atomically merges refresh results without resurrecting deleted accounts or replacing newer credentials.
+    private static func mergeQuota(_ incoming: AccountQuota?, over existing: AccountQuota?, incomingHasError: Bool) -> AccountQuota? {
+        guard var next = incoming else { return existing }
+        guard let prev = existing else { return next }
+        // Never replace a newer valid quota snapshot with an older background snapshot.
+        if prev.lastUpdated > next.lastUpdated {
+            return prev
+        }
+        // If an errored refresh carried empty quota shells, keep cached quota bars intact.
+        if incomingHasError && next.models.isEmpty && next.quotaGroups.isEmpty && (!prev.models.isEmpty || !prev.quotaGroups.isEmpty) {
+            return prev
+        }
+        if !next.isForbidden && !next.needsVerification {
+            if next.quotaGroups.isEmpty && !prev.quotaGroups.isEmpty {
+                next.quotaGroups = prev.quotaGroups
+            }
+            if next.projectId == nil { next.projectId = prev.projectId }
+            if next.subscriptionTier == nil {
+                next.subscriptionTier = prev.subscriptionTier
+                next.tierDisplayName = prev.tierDisplayName
+                next.isTrial = prev.isTrial
+            }
+        }
+        return next
+    }
+
+    /// Atomically merges refresh results without resurrecting deleted accounts or replacing newer credentials/quotas.
     @discardableResult
-    public func mergeExisting(_ accounts: [ManagedAccount]) throws -> AccountsDatabase {
+    public func mergeExisting(_ accounts: [ManagedAccount], expectedRefreshTokens: [String: String] = [:]) throws -> AccountsDatabase {
         let lock = try StoreLock(fileURL)
         defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         var changed = false
         for account in accounts {
+            let expectedRT = expectedRefreshTokens[account.id] ?? account.token.refreshToken
             guard let idx = Self.matchingIndex(
-                in: db, id: account.id, email: account.email, refreshToken: account.token.refreshToken
+                in: db, id: account.id, email: account.email, refreshToken: expectedRT
             ) else { continue }
             let existing = db.accounts[idx]
             var merged = account
@@ -111,7 +144,19 @@ public struct AccountStore: Sendable {
             merged.createdAt = existing.createdAt
             merged.disabled = existing.disabled
             merged.lastUsed = max(existing.lastUsed, account.lastUsed)
-            merged.token = Self.newerToken(account.token, than: existing.token)
+            if account.token.refreshToken != existing.token.refreshToken && !account.token.refreshToken.isEmpty {
+                merged.token = account.token
+            } else {
+                merged.token = Self.newerToken(account.token, than: existing.token)
+            }
+            let existingTs = existing.quota?.lastUpdated ?? 0
+            let incomingTs = account.quota?.lastUpdated ?? 0
+            let incomingHasError = (account.lastError?.isEmpty == false)
+            merged.quota = Self.mergeQuota(account.quota, over: existing.quota, incomingHasError: incomingHasError)
+            // Do not let a stale failed refresh overwrite a newer healthy snapshot on disk.
+            if incomingHasError && existing.lastError == nil && existingTs > incomingTs {
+                merged.lastError = nil
+            }
             db.accounts[idx] = merged
             changed = true
         }
@@ -127,13 +172,19 @@ public struct AccountStore: Sendable {
         accountId: String,
         email: String,
         token: OAuthTokenData,
-        lastUsed: Int64? = nil
+        lastUsed: Int64? = nil,
+        expectedRefreshToken: String? = nil
     ) throws -> AccountsDatabase {
         let lock = try StoreLock(fileURL)
         defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
-        if let idx = Self.matchingIndex(in: db, id: accountId, email: email, refreshToken: token.refreshToken) {
-            db.accounts[idx].token = Self.newerToken(token, than: db.accounts[idx].token)
+        let matchRT = expectedRefreshToken ?? token.refreshToken
+        if let idx = Self.matchingIndex(in: db, id: accountId, email: email, refreshToken: matchRT) {
+            if token.refreshToken != db.accounts[idx].token.refreshToken && !token.refreshToken.isEmpty {
+                db.accounts[idx].token = token
+            } else {
+                db.accounts[idx].token = Self.newerToken(token, than: db.accounts[idx].token)
+            }
             if let lastUsed {
                 db.accounts[idx].lastUsed = max(db.accounts[idx].lastUsed, lastUsed)
             }
@@ -489,8 +540,12 @@ public struct AccountStore: Sendable {
                     let tokenPart = String(line[range.lowerBound...])
                         .components(separatedBy: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ",;\"'"))).first ?? ""
                     let prefix = String(line[..<range.lowerBound])
-                        .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ":;,|")))
-                    let email = prefix.contains("@") ? prefix : nil
+                        .trimmingCharacters(in: CharacterSet.whitespaces.union(CharacterSet(charactersIn: ":;,|\"'")))
+                    let isValidEmail = !prefix.isEmpty
+                        && !prefix.contains(where: \.isWhitespace)
+                        && prefix.rangeOfCharacter(from: CharacterSet(charactersIn: "{}[]\"'\\")) == nil
+                        && prefix.range(of: #"^[^\s@]+@[^\s@]+\.[^\s@]+$"#, options: .regularExpression) != nil
+                    let email = isValidEmail ? prefix : nil
                     appendEntry(email: email, name: nil, refreshToken: tokenPart)
                 }
             }
@@ -506,10 +561,12 @@ public struct AccountStore: Sendable {
         var updated = 0
 
         for entry in entries {
-            guard let email = entry.email, !email.isEmpty else { continue }
+            guard let rawEmail = entry.email else { continue }
+            let email = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !email.isEmpty else { continue }
             let key = email.lowercased()
             let token = OAuthTokenData(accessToken: "", refreshToken: entry.refreshToken, expiresIn: 0, expiryTimestamp: 0)
-            if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
+            if let idx = db.accounts.firstIndex(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }) {
                 var existing = db.accounts[idx]
                 if existing.token.refreshToken != entry.refreshToken {
                     existing.token = token

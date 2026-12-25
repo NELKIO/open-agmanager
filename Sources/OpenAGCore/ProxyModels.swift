@@ -365,6 +365,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
             add(CatalogModel(id: "gemini-4-neon", name: "Gemini 4 Neon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
             add(CatalogModel(id: "gemini-4-carbon", name: "Gemini 4 Carbon", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
             add(CatalogModel(id: "gemini-4-hydrogen", name: "Gemini 4 Hydrogen", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
+            add(CatalogModel(id: "gemini-helium", name: "Gemini Helium", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-8"), trackAGFamily: true)
             add(CatalogModel(id: "ag/claude-opus-5-5", name: "Claude Opus 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-opus-4-6"), trackAGFamily: true)
             add(CatalogModel(id: "ag/claude-sonnet-5-5", name: "Claude Sonnet 5.5", providerLabel: "Antigravity", reasoning: true, behavesAs: "claude-sonnet-4-6"), trackAGFamily: true)
             add(CatalogModel(id: "gemini-3-flash", name: "Gemini 3 Flash", providerLabel: "Antigravity", reasoning: false, behavesAs: "claude-haiku-4-5"), trackAGFamily: true)
@@ -451,10 +452,19 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
             }
         }
 
-        // 2. Exact match on an enabled custom provider's configured models (defaultModel or fetched models list)
-        if !lower.isEmpty,
+        // 2. Exact match on an enabled custom provider's configured models (also matching with trailing `[1m]` stripped)
+        let baseLower: String = {
+            if let bracket = lower.firstIndex(of: "[") {
+                return String(lower[..<bracket])
+            }
+            return lower
+        }()
+        if !baseLower.isEmpty,
            let matchedProvider = providers.first(where: { prov in
-               prov.enabled && prov.allConfiguredModels.contains(where: { $0.lowercased() == lower })
+               prov.enabled && prov.allConfiguredModels.contains(where: {
+                   let ml = $0.lowercased()
+                   return ml == lower || ml == baseLower
+               })
            }) {
             return (matchedProvider.id, trimmed)
         }
@@ -495,13 +505,12 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
             }
             let isEffortSuffixed = agBase.hasSuffix("-high") || agBase.hasSuffix("-low") || agBase.hasSuffix("-medium") || agBase.hasSuffix("-xhigh")
             if lower.hasPrefix("ag/") || lower.hasPrefix("antigravity/")
-                || agBase.hasPrefix("gemini-4-")
-                || agBase == "gemini-helium" || agBase.hasPrefix("gemini-helium-") || agBase == "helium" || agBase.hasPrefix("helium-")
-                || agBase == "gemini-3-flash" || agBase == "gemini-3.8-flash" || agBase == "gemini-3.7-flash" || agBase == "gemini-3.6-flash"
-                || agBase == "gemini-pro-default" || agBase.hasPrefix("gemini-pro-orchestrator")
-                || agBase == "orchestrator" || agBase == "orchestrator-carbon" || agBase == "orchestrator-neon"
+                || agBase.hasPrefix("gemini-")
+                || agBase == "helium" || agBase.hasPrefix("helium-")
+                || agBase.hasPrefix("gpt-oss-")
+                || agBase == "orchestrator" || agBase == "orchestrator-carbon" || agBase == "orchestrator-neon" || agBase == "orchestrator-argon"
                 || agBase == "claude-sonnet-5-5" || agBase == "claude-opus-5-5"
-                || ((agBase.hasPrefix("gemini-") || agBase.hasPrefix("claude-")) && isEffortSuffixed) {
+                || (agBase.hasPrefix("claude-") && isEffortSuffixed) {
                 return (Self.antigravityTargetId, trimmed)
             }
         }
@@ -832,7 +841,14 @@ public enum ClientConfigHelper {
             "models": modelsDict
         ]
         root["provider"] = providers
-        root["enabled_providers"] = ["openag"]
+        if var existingEnabled = root["enabled_providers"] as? [String] {
+            if !existingEnabled.contains("openag") {
+                existingEnabled.append("openag")
+            }
+            root["enabled_providers"] = existingEnabled
+        } else {
+            root["enabled_providers"] = ["openag"]
+        }
         root["model"] = "openag/\(effectiveModel)"
 
         try writeJSONAtomic(root, to: configURL)
@@ -960,10 +976,17 @@ public enum ClientConfigHelper {
         modelsRoot["providers"] = providers
         try writeJSONAtomic(modelsRoot, to: modelsURL)
 
-        // 2. Update ~/.pi/agent/settings.json defaultProvider / defaultModel / enabledModels
+        // 2. Update ~/.pi/agent/settings.json defaultProvider / defaultModel / enabledModels (merging existing entries)
         settingsRoot["defaultProvider"] = "openag"
         settingsRoot["defaultModel"] = effectiveModel
-        settingsRoot["enabledModels"] = ["openag/*"]
+        if var existingEnabled = settingsRoot["enabledModels"] as? [String] {
+            if !existingEnabled.contains("openag/*") {
+                existingEnabled.append("openag/*")
+            }
+            settingsRoot["enabledModels"] = existingEnabled
+        } else {
+            settingsRoot["enabledModels"] = ["openag/*"]
+        }
         try writeJSONAtomic(settingsRoot, to: settingsURL)
     }
 

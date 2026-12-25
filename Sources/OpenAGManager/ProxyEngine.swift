@@ -54,6 +54,7 @@ final class ProxyEngine: ObservableObject {
         store: ProxyConfigStore = ProxyConfigStore(),
         codexStore: CodexAuthStore = CodexAuthStore(),
         codexVaultStore: CodexVaultStore = CodexVaultStore(),
+        initialAccounts: [ManagedAccount] = [],
         autoLoad: Bool = true,
         logSink: @escaping (LogLevel, String) -> Void,
         onAccountTokenRefreshed: @escaping @Sendable (ManagedAccount) -> Void
@@ -63,6 +64,7 @@ final class ProxyEngine: ObservableObject {
         self.codexVaultStore = codexVaultStore
         self.autoLoadEnabled = autoLoad
         self.logSink = logSink
+        self.latestAccounts = initialAccounts
         let loaded = autoLoad ? store.load() : ProxyConfig()
         let initialCodexModels = autoLoad ? codexStore.loadCachedModels() : []
         let initialCodexDB = autoLoad ? codexStore.loadDatabase() : CodexAccountsDatabase()
@@ -74,10 +76,13 @@ final class ProxyEngine: ObservableObject {
         self.codexVaultCredentials = autoLoad ? codexVaultStore.loadAll() : []
         self.codexModels = initialCodexModels
         self.server = LocalProxyServer(config: loaded, codexModels: initialCodexModels, codexStore: codexStore)
+        if !initialAccounts.isEmpty {
+            self.server.updateAccounts(initialAccounts)
+        }
         self.isClaudeCodeLinked = autoLoad ? ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: loaded.port) : false
         self.isOpenCodeLinked = autoLoad ? ClientConfigHelper.isOpenCodeConfiguredForProxy(port: loaded.port) : false
         self.isPiLinked = autoLoad ? ClientConfigHelper.isPiConfiguredForProxy(port: loaded.port) : false
-        self.lastCatalogModelIds = loaded.catalogModels(accounts: [], codexModels: initialCodexModels).map(\.id)
+        self.lastCatalogModelIds = loaded.catalogModels(accounts: initialAccounts, codexModels: initialCodexModels).map(\.id)
 
         self.server.onAccountTokenRefreshed = onAccountTokenRefreshed
         self.server.onCodexAccountsChanged = { [weak self] in
@@ -87,7 +92,7 @@ final class ProxyEngine: ObservableObject {
         }
         self.server.onUnexpectedStop = { [weak self] reason in
             Task { @MainActor [weak self] in
-                guard let self else { return }
+                guard let self, !self.server.isRunning else { return }
                 self.isRunning = false
                 self.logSink(.error, "Local Proxy stopped unexpectedly: \(reason)")
                 self.flashBanner("Proxy stopped unexpectedly: \(reason)", isError: true)
@@ -133,7 +138,12 @@ final class ProxyEngine: ObservableObject {
         self.latestAccounts = accounts
         server.updateAccounts(accounts)
         let nextCatalogIds = config.catalogModels(accounts: accounts, codexModels: codexModels).map(\.id)
+        let allModelsTemporarilyEmpty = !accounts.isEmpty && accounts.allSatisfy { ($0.quota?.models.isEmpty ?? true) }
         if nextCatalogIds != lastCatalogModelIds {
+            if allModelsTemporarilyEmpty && nextCatalogIds.count < lastCatalogModelIds.count {
+                // Avoid shrinking linked client catalogs during a transient quota outage
+                return
+            }
             lastCatalogModelIds = nextCatalogIds
             if autoLoadEnabled {
                 refreshClientStatuses()
@@ -224,9 +234,12 @@ final class ProxyEngine: ObservableObject {
                 let msg = "Cannot bind port \(clamped): \(error.localizedDescription)"
                 logSink(.error, msg)
                 flashBanner(msg, isError: true)
-                if (try? server.start(port: oldPort)) != nil {
+                do {
+                    try server.start(port: oldPort)
                     isRunning = true
                     activePort = Int(server.activePort)
+                } catch {
+                    logSink(.error, "Proxy stopped: failed to restore listener on port \(oldPort): \(error.localizedDescription)")
                 }
                 return
             }
@@ -381,13 +394,18 @@ final class ProxyEngine: ObservableObject {
         isSigningInCodex = true
         logSink(.step, "Waiting for ChatGPT OAuth sign-in on localhost:\(oauthServer.port)…")
         if let profileId = isolatedProfileAccountId {
-            do {
-                try CodexBrowserProfileManager.launchIsolatedBrowser(for: profileId, url: pkce.authorizeURL)
-            } catch {
-                flashBanner(error.localizedDescription, isError: true)
-                logSink(.error, error.localizedDescription)
-                cancelCodexSignIn()
-                return
+            let authURL = pkce.authorizeURL
+            Task.detached(priority: .userInitiated) { [weak self] in
+                do {
+                    try CodexBrowserProfileManager.launchIsolatedBrowser(for: profileId, url: authURL)
+                } catch {
+                    await MainActor.run { [weak self] in
+                        guard let self, self.codexOAuthServer === oauthServer else { return }
+                        self.flashBanner(error.localizedDescription, isError: true)
+                        self.logSink(.error, error.localizedDescription)
+                        self.cancelCodexSignIn()
+                    }
+                }
             }
         } else if openBrowser {
             NSWorkspace.shared.open(pkce.authorizeURL)
@@ -550,7 +568,7 @@ final class ProxyEngine: ObservableObject {
     func warmUpAllCodexAccounts() async {
         guard autoLoadEnabled, !isWarmingUpAllCodex else { return }
         let nowSec = Int64(Date().timeIntervalSince1970)
-        let targets = codexAccounts.filter { !$0.disabled && !$0.isInCooldown(now: nowSec) && !$0.isQuotaExhausted(now: nowSec) }
+        let targets = codexAccounts.filter { $0.isHealthyForUse(now: nowSec) && !warmingUpCodexIds.contains($0.id) }
         guard !targets.isEmpty else {
             flashBanner("No ready ChatGPT accounts to warm up", isError: true)
             return
@@ -645,9 +663,18 @@ final class ProxyEngine: ObservableObject {
             syncCodexAccountsFromStore()
             flashBanner("Imported \(imported.count) ChatGPT account(s)")
             logSink(.success, "Imported \(imported.count) Codex account(s) into pool")
+            let importedIds = imported.map(\.id)
             Task { @MainActor [weak self] in
-                await self?.refreshCodexQuotas(quiet: true)
-                await self?.refreshCodexModels(quiet: true)
+                guard let self else { return }
+                if self.isRefreshingCodexQuotas {
+                    for id in importedIds {
+                        _ = try? await self.codexStore.fetchUsage(forAccountId: id)
+                    }
+                    self.syncCodexAccountsFromStore()
+                } else {
+                    await self.refreshCodexQuotas(quiet: true)
+                }
+                await self.refreshCodexModels(quiet: true)
             }
             return true
         } catch {
@@ -707,16 +734,24 @@ final class ProxyEngine: ObservableObject {
 
     func openCodexBrowserProfile(for accountId: String) {
         guard let acc = codexAccounts.first(where: { $0.id == accountId }) else { return }
-        do {
-            try CodexBrowserProfileManager.launchIsolatedBrowser(
-                for: acc.id,
-                url: URL(string: "https://chatgpt.com")!
-            )
-            flashBanner("Opened isolated Chrome profile for \(acc.displayEmail)")
-            logSink(.info, "Launched isolated browser profile for \(acc.displayEmail)")
-        } catch {
-            flashBanner(error.localizedDescription, isError: true)
-            logSink(.error, error.localizedDescription)
+        let email = acc.displayEmail
+        let accId = acc.id
+        Task.detached(priority: .userInitiated) { [weak self] in
+            do {
+                try CodexBrowserProfileManager.launchIsolatedBrowser(
+                    for: accId,
+                    url: URL(string: "https://chatgpt.com")!
+                )
+                await MainActor.run { [weak self] in
+                    self?.flashBanner("Opened isolated Chrome profile for \(email)")
+                    self?.logSink(.info, "Launched isolated browser profile for \(email)")
+                }
+            } catch {
+                await MainActor.run { [weak self] in
+                    self?.flashBanner(error.localizedDescription, isError: true)
+                    self?.logSink(.error, error.localizedDescription)
+                }
+            }
         }
     }
 
@@ -726,6 +761,15 @@ final class ProxyEngine: ObservableObject {
             let fetched = try await codexStore.fetchAvailableModels()
             syncCodexAccountsFromStore()
             guard !fetched.isEmpty else { return }
+            let hasPaidAccount = codexAccounts.contains {
+                let p = $0.normalizedPlan
+                return p == "PRO" || p == "PLUS" || p == "TEAM"
+            }
+            if hasPaidAccount && !codexModels.isEmpty && fetched.count < codexModels.count
+                && !fetched.contains(where: { $0.id.lowercased().contains("astra") })
+                && codexModels.contains(where: { $0.id.lowercased().contains("astra") }) {
+                return
+            }
             let changed = fetched != codexModels
             if changed {
                 self.codexModels = fetched
@@ -998,13 +1042,25 @@ final class ProxyEngine: ObservableObject {
         let model = config.activeDefaultModel
         let models = config.catalogModels(accounts: latestAccounts, codexModels: codexModels)
         if isClaudeCodeLinked {
-            try? ClientConfigHelper.applyToClaudeCode(baseURL: baseURL, apiKey: config.apiKey, model: model, models: models, preserveExistingModel: preserveExistingModel)
+            do {
+                try ClientConfigHelper.applyToClaudeCode(baseURL: baseURL, apiKey: config.apiKey, model: model, models: models, preserveExistingModel: preserveExistingModel)
+            } catch {
+                logSink(.warning, "Could not sync Claude Code config: \(error.localizedDescription)")
+            }
         }
         if isOpenCodeLinked {
-            try? ClientConfigHelper.applyToOpenCode(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models, preserveExistingModel: preserveExistingModel)
+            do {
+                try ClientConfigHelper.applyToOpenCode(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models, preserveExistingModel: preserveExistingModel)
+            } catch {
+                logSink(.warning, "Could not sync OpenCode config: \(error.localizedDescription)")
+            }
         }
         if isPiLinked {
-            try? ClientConfigHelper.applyToPi(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models, preserveExistingModel: preserveExistingModel)
+            do {
+                try ClientConfigHelper.applyToPi(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models, preserveExistingModel: preserveExistingModel)
+            } catch {
+                logSink(.warning, "Could not sync Pi config: \(error.localizedDescription)")
+            }
         }
     }
 }

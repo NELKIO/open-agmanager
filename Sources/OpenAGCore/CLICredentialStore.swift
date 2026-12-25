@@ -229,13 +229,53 @@ public enum CLICredentialStore {
         return "add-generic-password -U -s \(keychainService) -a \(keychainAccount) -w \(encodedValue)\n"
     }
 
+    public enum KeychainReadResult: Sendable {
+        case found(CLICredentialSnapshot)
+        case notFound
+        case readFailed
+    }
+
+    public static func readCurrentCLICredentialsResult(
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
+    ) -> KeychainReadResult {
+        if homeDirectory.standardizedFileURL.path != FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path {
+            if let snap = readLocalFileCredentials(homeDirectory: homeDirectory) {
+                return .found(snap)
+            }
+            return .notFound
+        }
+        do {
+            return try withKeychainLock {
+                do {
+                    guard let raw = try readKeychainValue() else {
+                        if let local = readLocalFileCredentials(homeDirectory: homeDirectory) {
+                            return .found(local)
+                        }
+                        return .notFound
+                    }
+                    let snap = try parseCredentialPayload(decodeGoKeyringValue(raw))
+                    return .found(snap)
+                } catch CLICredentialError.securityFailed {
+                    if let local = readLocalFileCredentials(homeDirectory: homeDirectory) {
+                        return .found(local)
+                    }
+                    return .readFailed
+                } catch {
+                    return .readFailed
+                }
+            }
+        } catch {
+            return .readFailed
+        }
+    }
+
     public static func readCurrentCLICredentials(
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) -> CLICredentialSnapshot? {
-        if homeDirectory.standardizedFileURL.path != FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path {
-            return readLocalFileCredentials(homeDirectory: homeDirectory)
+        if case .found(let snap) = readCurrentCLICredentialsResult(homeDirectory: homeDirectory) {
+            return snap
         }
-        return try? withKeychainLock { readCurrentCLICredentialsLocked(homeDirectory: homeDirectory) }
+        return nil
     }
 
     /// Caller already holds `withKeychainLock` (e.g. pool recovery followed by account lookup).
@@ -247,7 +287,11 @@ public enum CLICredentialStore {
                 return readLocalFileCredentials(homeDirectory: homeDirectory)
             }
             return try parseCredentialPayload(decodeGoKeyringValue(raw))
-        } catch { return nil }
+        } catch CLICredentialError.securityFailed {
+            return readLocalFileCredentials(homeDirectory: homeDirectory)
+        } catch {
+            return nil
+        }
     }
 
     // `/usr/bin/security` returns errSecItemNotFound (-25300) in the low byte of its exit status.
@@ -272,11 +316,20 @@ public enum CLICredentialStore {
         try? readKeychainValue()
     }
 
-    /// Returns nil only for a missing item. Never stage over an unreadable or unrestorable value.
+    /// Returns nil only for a missing item. Canonicalizes valid plain-JSON/non-canonical base64 credentials
+    /// so rollback via `security -i` stays safe without wedging switches.
     public static func snapshotKeychainSecret() throws -> String? {
         guard let raw = try readKeychainValue() else { return nil }
-        _ = try validatedUpdateCommand(for: raw)
-        return raw
+        if (try? validatedUpdateCommand(for: raw)) != nil {
+            return raw
+        }
+        if let decoded = try? decodeGoKeyringValue(raw),
+           (try? parseCredentialPayload(decoded)) != nil {
+            let canonical = encodeGoKeyringValue(decoded)
+            _ = try validatedUpdateCommand(for: canonical)
+            return canonical
+        }
+        throw CLICredentialError.invalidPayload("Expected a go-keyring CLI credential")
     }
 
     public static func restoreKeychainSecret(_ secret: String?) throws {
@@ -336,8 +389,18 @@ public enum CLICredentialStore {
         _ account: ManagedAccount,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
+        if homeDirectory.standardizedFileURL.path != FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path {
+            try syncLocalFiles(account: account, homeDirectory: homeDirectory)
+            return
+        }
         try withKeychainLock {
-            let original = try snapshotKeychainSecret()
+            let original: String?
+            do {
+                original = try snapshotKeychainSecret()
+            } catch CLICredentialError.invalidPayload {
+                // Corrupt/unparseable pre-existing Keychain value: allow explicit switch to overwrite cleanly.
+                original = nil
+            }
             try syncLocalFiles(account: account, homeDirectory: homeDirectory) { payload in
                 let staged = encodeGoKeyringValue(payload)
                 do {

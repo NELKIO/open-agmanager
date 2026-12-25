@@ -67,7 +67,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         lock.unlock()
 
         let params = NWParameters.tcp
-        params.allowLocalEndpointReuse = true
+        params.allowLocalEndpointReuse = (requestedPort == 0)
         let nwPort: NWEndpoint.Port = requestedPort > 0
             ? (NWEndpoint.Port(rawValue: requestedPort) ?? .any)
             : .any
@@ -90,10 +90,10 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         let sem = DispatchSemaphore(value: 0)
         let box = StartBox()
 
-        newListener.stateUpdateHandler = { [weak self] state in
+        newListener.stateUpdateHandler = { [weak self, weak newListener] state in
             switch state {
             case .ready:
-                let p = newListener.port?.rawValue ?? 0
+                let p = newListener?.port?.rawValue ?? 0
                 box.lock.lock()
                 if !box.done {
                     box.done = true
@@ -155,7 +155,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         var v6: NWListener? = nil
         if redirectHost.lowercased() == "localhost", let v6Port = NWEndpoint.Port(rawValue: boundPort) {
             let v6Params = NWParameters.tcp
-            v6Params.allowLocalEndpointReuse = true
+            v6Params.allowLocalEndpointReuse = (requestedPort == 0)
             v6Params.requiredLocalEndpoint = .hostPort(host: .ipv6(.loopback), port: v6Port)
             if let l6 = try? NWListener(using: v6Params) {
                 l6.newConnectionHandler = { [weak self] conn in
@@ -167,6 +167,12 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         }
 
         lock.lock()
+        if stopped {
+            lock.unlock()
+            newListener.cancel()
+            v6?.cancel()
+            throw OAuthLoopbackError.cancelled
+        }
         self.listener = newListener
         self.ipv6Listener = v6
         self.port = boundPort
@@ -267,10 +273,13 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
                 if let data, !data.isEmpty {
                     self.received.append(data)
                 }
+                let hasFirstLine = self.received.range(of: Data([0x0D, 0x0A])) != nil
                 let hasHeaders = self.received.range(of: Data([0x0D, 0x0A, 0x0D, 0x0A])) != nil
-                if hasHeaders || isComplete || error != nil || self.received.count >= 16384 {
+                if hasHeaders || hasFirstLine || isComplete || error != nil || self.received.count >= 16384 {
                     self.readTimeout.cancel()
-                    guard !self.received.isEmpty, let requestText = String(data: self.received, encoding: .utf8) else {
+                    guard !self.received.isEmpty,
+                          let requestText = String(data: self.received, encoding: .utf8)
+                              ?? String(data: self.received, encoding: .isoLatin1) else {
                         // Ignore speculative empty preconnects without aborting sign-in
                         self.conn.cancel()
                         return
@@ -289,6 +298,18 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
     }
 
     private func processRequest(_ requestText: String, on conn: NWConnection) {
+        lock.lock()
+        let alreadyStopped = stopped
+        lock.unlock()
+        if alreadyStopped {
+            let body = "Sign-in session expired or cancelled"
+            let resp = "HTTP/1.1 410 Gone\r\nContent-Type: text/plain; charset=utf-8\r\nContent-Length: \(body.utf8.count)\r\nConnection: close\r\n\r\n\(body)"
+            conn.send(content: Data(resp.utf8), contentContext: .finalMessage, isComplete: true, completion: .contentProcessed { _ in
+                conn.cancel()
+            })
+            return
+        }
+
         let firstLine = requestText.components(separatedBy: "\r\n").first ?? ""
         let parts = firstLine.split(separator: " ")
         let rawPath = parts.count >= 2 ? String(parts[1]) : ""

@@ -143,7 +143,7 @@ public enum GoogleAPIClient {
         var foundID: String? = nil
         for off in idOffsets {
             let end = min(data.count, off + 96)
-            if let slice = String(data: data[off..<end], encoding: .ascii),
+            if let slice = String(data: data[off..<end], encoding: .isoLatin1),
                let suffixRange = slice.range(of: idSuffix) {
                 let candidate = String(slice[..<suffixRange.upperBound])
                 if candidate.count >= 40 && candidate.count <= 90,
@@ -194,12 +194,14 @@ public enum GoogleAPIClient {
 
     private static let fetchModelsEndpoints: [URL] = [
         URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels")!,
-        URL(string: "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels")!
+        URL(string: "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:fetchAvailableModels")!,
+        URL(string: "https://cloudcode-pa.googleapis.com/v1internal:fetchAvailableModels")!
     ]
 
     private static let quotaSummaryEndpoints: [URL] = [
         URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")!,
-        URL(string: "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary")!
+        URL(string: "https://daily-cloudcode-pa.sandbox.googleapis.com/v1internal:retrieveUserQuotaSummary")!,
+        URL(string: "https://cloudcode-pa.googleapis.com/v1internal:retrieveUserQuotaSummary")!
     ]
 
     private static let session: URLSession = {
@@ -249,8 +251,7 @@ public enum GoogleAPIClient {
             throw GoogleAPIError.invalidResponse("No HTTP response")
         }
         guard (200..<300).contains(http.statusCode) else {
-            let text = String(data: data, encoding: .utf8) ?? ""
-            throw GoogleAPIError.httpError(status: http.statusCode, message: String(text.prefix(200)))
+            throw GoogleAPIError.httpError(status: http.statusCode, message: sanitizeHTTPErrorBody(data, status: http.statusCode))
         }
         return try parseTokenResponse(data, fallbackRefreshToken: nil)
     }
@@ -275,11 +276,11 @@ public enum GoogleAPIClient {
             throw GoogleAPIError.invalidResponse("No HTTP response")
         }
         guard (200..<300).contains(http.statusCode) else {
-            let text = String(data: data, encoding: .utf8) ?? ""
+            let clean = sanitizeHTTPErrorBody(data, status: http.statusCode)
             if http.statusCode == 400 || http.statusCode == 401 {
-                throw GoogleAPIError.unauthorized(String(text.prefix(200)))
+                throw GoogleAPIError.unauthorized(clean)
             }
-            throw GoogleAPIError.httpError(status: http.statusCode, message: String(text.prefix(200)))
+            throw GoogleAPIError.httpError(status: http.statusCode, message: clean)
         }
         return try parseTokenResponse(data, fallbackRefreshToken: refreshToken)
     }
@@ -301,24 +302,86 @@ public enum GoogleAPIClient {
         return (email, obj["name"] as? String)
     }
 
+    // MARK: - Error Classification & Sanitization
+
+    public static func isHTMLResponseBody(_ data: Data) -> Bool {
+        let prefix = data.prefix(512)
+        guard let text = String(data: prefix, encoding: .utf8) ?? String(data: prefix, encoding: .isoLatin1) else {
+            return false
+        }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        return trimmed.hasPrefix("<!doctype html")
+            || trimmed.hasPrefix("<html")
+            || trimmed.hasPrefix("<head")
+            || trimmed.hasPrefix("<body")
+            || trimmed.contains("<html")
+            || trimmed.contains("</html>")
+    }
+
+    public static func parseGoogleJSONError(_ data: Data) -> (status: String?, message: String)? {
+        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+            return nil
+        }
+        if let errObj = obj["error"] as? [String: Any] {
+            let status = (errObj["status"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let msg = (errObj["message"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let msg, !msg.isEmpty {
+                return (status, String(msg.prefix(200)))
+            }
+            if let status, !status.isEmpty {
+                return (status, status)
+            }
+        }
+        if let errStr = obj["error"] as? String, !errStr.isEmpty {
+            let desc = (obj["error_description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let combined = (desc?.isEmpty == false) ? "\(errStr): \(desc!)" : errStr
+            return (errStr, String(combined.prefix(200)))
+        }
+        return nil
+    }
+
+    public static func sanitizeHTTPErrorBody(_ data: Data, status: Int) -> String {
+        if let parsed = parseGoogleJSONError(data) {
+            return parsed.message
+        }
+        if isHTMLResponseBody(data) {
+            return "HTML error page (HTTP \(status)) — check VPN/network"
+        }
+        let raw = (String(data: data, encoding: .utf8) ?? "")
+            .replacingOccurrences(of: #"\s+"#, with: " ", options: .regularExpression)
+            .trimmingCharacters(in: .whitespacesAndNewlines)
+        if raw.isEmpty { return "Empty error response (HTTP \(status))" }
+        return String(raw.prefix(180))
+    }
+
     // MARK: - Quota Fetching
 
-    public static func fetchQuota(accessToken: String) async throws -> AccountQuota {
+    public static func fetchQuota(accessToken: String, preserving existing: AccountQuota? = nil) async throws -> AccountQuota {
         // 1. Project context & subscription tier (best-effort)
         let projectCtx = await fetchProjectContext(accessToken: accessToken)
+        let resolvedTier = projectCtx.subscriptionTier ?? existing?.subscriptionTier
+        let resolvedTierDisplay = projectCtx.subscriptionTier != nil
+            ? projectCtx.tierDisplayName
+            : (projectCtx.tierDisplayName ?? existing?.tierDisplayName)
+        let resolvedIsTrial: Bool? = projectCtx.subscriptionTier != nil
+            ? projectCtx.isTrial
+            : (existing?.isTrial ?? (projectCtx.isTrial ? true : nil))
+        let seedProjectId = projectCtx.projectId ?? existing?.projectId
 
         // 2. fetchAvailableModels
         var effectiveProjectId: String?
 
         var models: [ModelQuota] = []
         var lastError: Error?
+        var confirmedForbiddenReason: String?
         var succeeded = false
 
         for endpoint in fetchModelsEndpoints {
             var payloadDict: [String: Any] = [:]
-            if let pid = projectCtx.projectId, !pid.isEmpty { payloadDict["project"] = pid }
+            if let pid = seedProjectId, !pid.isEmpty { payloadDict["project"] = pid }
             var attempt = 0
-            while attempt < 2 {
+            var transientRetried = false
+            while attempt < 3 {
                 attempt += 1
                 do {
                     let (status, data) = try await postJSON(url: endpoint, body: payloadDict, accessToken: accessToken, userAgent: cliUserAgent)
@@ -327,10 +390,10 @@ public enum GoogleAPIClient {
                             return AccountQuota(
                                 models: [],
                                 quotaGroups: [],
-                                subscriptionTier: projectCtx.subscriptionTier,
-                                tierDisplayName: projectCtx.tierDisplayName,
-                                isTrial: projectCtx.isTrial,
-                                projectId: projectCtx.projectId,
+                                subscriptionTier: resolvedTier,
+                                tierDisplayName: resolvedTierDisplay,
+                                isTrial: resolvedIsTrial,
+                                projectId: seedProjectId,
                                 isForbidden: true,
                                 forbiddenReason: v.message,
                                 validationRequired: true,
@@ -343,32 +406,36 @@ public enum GoogleAPIClient {
                             payloadDict.removeValue(forKey: "project")
                             continue
                         }
-                        let reason = String((String(data: data, encoding: .utf8) ?? "Forbidden").prefix(200))
-                        return AccountQuota(
-                            models: [],
-                            quotaGroups: [],
-                            subscriptionTier: projectCtx.subscriptionTier,
-                            tierDisplayName: projectCtx.tierDisplayName,
-                            isTrial: projectCtx.isTrial,
-                            projectId: projectCtx.projectId,
-                            isForbidden: true,
-                            forbiddenReason: reason,
-                            validationRequired: projectCtx.validation != nil,
-                            validationURL: projectCtx.validation?.url,
-                            validationMessage: projectCtx.validation?.message,
-                            lastUpdated: Int64(Date().timeIntervalSince1970)
-                        )
+                        // Only treat structured Google API JSON 403s as account-level Forbidden;
+                        // HTML 403 pages (GFE geo/VPN/WAF/captive portal) are transient gateway errors
+                        // and must NEVER wipe cached quotas or permanently mark the account forbidden.
+                        if let jsonErr = parseGoogleJSONError(data) {
+                            confirmedForbiddenReason = jsonErr.message
+                        } else {
+                            lastError = GoogleAPIError.httpError(status: 403, message: sanitizeHTTPErrorBody(data, status: 403))
+                        }
+                        break
                     }
                     if status == 401 {
                         throw GoogleAPIError.unauthorized("Access token rejected by quota API")
                     }
                     if (200..<300).contains(status) {
-                        effectiveProjectId = payloadDict["project"] as? String
+                        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                              obj["models"] is [String: Any] else {
+                            lastError = GoogleAPIError.invalidResponse(sanitizeHTTPErrorBody(data, status: status))
+                            break
+                        }
+                        effectiveProjectId = (payloadDict["project"] as? String) ?? seedProjectId
                         models = parseFetchAvailableModels(data)
                         succeeded = true
                         break
                     }
-                    lastError = GoogleAPIError.httpError(status: status, message: String((String(data: data, encoding: .utf8) ?? "").prefix(180)))
+                    lastError = GoogleAPIError.httpError(status: status, message: sanitizeHTTPErrorBody(data, status: status))
+                    if (status == 429 || status >= 500) && !transientRetried {
+                        transientRetried = true
+                        try? await Task.sleep(nanoseconds: 350_000_000)
+                        continue
+                    }
                     break
                 } catch let e as GoogleAPIError {
                     if case .unauthorized = e { throw e }
@@ -382,21 +449,66 @@ public enum GoogleAPIClient {
             if succeeded { break }
         }
 
-        if !succeeded, let lastError {
-            throw lastError
+        if !succeeded {
+            if let forbiddenReason = confirmedForbiddenReason, lastError == nil {
+                return AccountQuota(
+                    models: [],
+                    quotaGroups: [],
+                    subscriptionTier: resolvedTier,
+                    tierDisplayName: resolvedTierDisplay,
+                    isTrial: resolvedIsTrial,
+                    projectId: seedProjectId,
+                    isForbidden: true,
+                    forbiddenReason: forbiddenReason,
+                    validationRequired: projectCtx.validation != nil,
+                    validationURL: projectCtx.validation?.url,
+                    validationMessage: projectCtx.validation?.message,
+                    lastUpdated: Int64(Date().timeIntervalSince1970)
+                )
+            }
+            if let lastError {
+                throw lastError
+            }
+            if let forbiddenReason = confirmedForbiddenReason {
+                return AccountQuota(
+                    models: [],
+                    quotaGroups: [],
+                    subscriptionTier: resolvedTier,
+                    tierDisplayName: resolvedTierDisplay,
+                    isTrial: resolvedIsTrial,
+                    projectId: seedProjectId,
+                    isForbidden: true,
+                    forbiddenReason: forbiddenReason,
+                    validationRequired: projectCtx.validation != nil,
+                    validationURL: projectCtx.validation?.url,
+                    validationMessage: projectCtx.validation?.message,
+                    lastUpdated: Int64(Date().timeIntervalSince1970)
+                )
+            }
+            throw GoogleAPIError.invalidResponse("All quota endpoints failed")
         }
 
         // 3. retrieveUserQuotaSummary (Hub UA — returns Gemini 4 / Claude groups AND detects VALIDATION_REQUIRED!)
-        let summaryResult = await fetchQuotaSummary(accessToken: accessToken, projectId: projectCtx.projectId)
+        let summaryResult = await fetchQuotaSummary(accessToken: accessToken, projectId: effectiveProjectId ?? seedProjectId)
         let validation = summaryResult.validation ?? projectCtx.validation
+        // If retrieveUserQuotaSummary transiently failed (groups == nil), preserve cached 5h/7d groups
+        // instead of dropping dual-window buckets back to flat per-model bars.
+        let resolvedGroups: [QuotaGroup]
+        if let freshGroups = summaryResult.groups {
+            resolvedGroups = freshGroups
+        } else if validation == nil, let existingGroups = existing?.quotaGroups, !existingGroups.isEmpty {
+            resolvedGroups = existingGroups
+        } else {
+            resolvedGroups = []
+        }
 
         return AccountQuota(
             models: models,
-            quotaGroups: summaryResult.groups,
-            subscriptionTier: projectCtx.subscriptionTier,
-            tierDisplayName: projectCtx.tierDisplayName,
-            isTrial: projectCtx.isTrial,
-            projectId: effectiveProjectId,
+            quotaGroups: resolvedGroups,
+            subscriptionTier: resolvedTier,
+            tierDisplayName: resolvedTierDisplay,
+            isTrial: resolvedIsTrial,
+            projectId: effectiveProjectId ?? seedProjectId,
             isForbidden: false,
             forbiddenReason: nil,
             validationRequired: validation != nil,
@@ -414,18 +526,21 @@ public enum GoogleAPIClient {
         ]
         for endpoint in loadProjectEndpoints {
             if let (status, data) = try? await postJSON(url: endpoint, body: body, accessToken: accessToken, userAgent: cliUserAgent),
-               (200..<300).contains(status) {
+               (200..<300).contains(status),
+               (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil {
                 return parseLoadCodeAssist(data)
             }
         }
         return ProjectContextResult(projectId: nil, subscriptionTier: nil)
     }
 
-    private static func fetchQuotaSummary(accessToken: String, projectId: String?) async -> (groups: [QuotaGroup], validation: ValidationInfo?) {
+    private static func fetchQuotaSummary(accessToken: String, projectId: String?) async -> (groups: [QuotaGroup]?, validation: ValidationInfo?) {
+        var sawValid2xxJSON = false
         for endpoint in quotaSummaryEndpoints {
             var body: [String: Any] = [:]
             if let projectId, !projectId.isEmpty { body["project"] = projectId }
-            for _ in 0..<2 {
+            var transientRetried = false
+            for _ in 0..<3 {
                 guard let (status, data) = try? await postJSON(url: endpoint, body: body, accessToken: accessToken, userAgent: hubUserAgent) else {
                     break
                 }
@@ -440,13 +555,22 @@ public enum GoogleAPIClient {
                     break
                 }
                 if (200..<300).contains(status) {
-                    let parsed = parseQuotaSummary(data)
-                    if !parsed.isEmpty { return (parsed, nil) }
+                    if (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil {
+                        sawValid2xxJSON = true
+                        let parsed = parseQuotaSummary(data)
+                        if !parsed.isEmpty { return (parsed, nil) }
+                    }
+                    break
+                }
+                if (status == 429 || status >= 500) && !transientRetried {
+                    transientRetried = true
+                    try? await Task.sleep(nanoseconds: 300_000_000)
+                    continue
                 }
                 break
             }
         }
-        return ([], nil)
+        return (sawValid2xxJSON ? [] : nil, nil)
     }
 
     private static func postJSON(
@@ -483,7 +607,8 @@ public enum GoogleAPIClient {
               let accessToken = obj["access_token"] as? String, !accessToken.isEmpty else {
             throw GoogleAPIError.invalidResponse("access_token missing")
         }
-        let refreshToken = (obj["refresh_token"] as? String) ?? fallbackRefreshToken ?? ""
+        let rawRefresh = (obj["refresh_token"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+        let refreshToken = (rawRefresh?.isEmpty == false ? rawRefresh : nil) ?? fallbackRefreshToken ?? ""
         guard !refreshToken.isEmpty else {
             throw GoogleAPIError.invalidResponse("refresh_token missing")
         }
@@ -570,26 +695,33 @@ public enum GoogleAPIClient {
         var isTrial = false
 
         if let paid = obj["paidTier"] as? [String: Any] {
-            if let id = paid["id"] as? String, !id.isEmpty {
-                tier = id
-            }
+            let id = (paid["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let name = (paid["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
             let desc = (paid["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let id, !id.isEmpty { tier = id }
             if let name, !name.isEmpty {
                 tierDisplayName = name
             } else if let desc, !desc.isEmpty {
                 tierDisplayName = desc
             }
-            let checkStr = "\(name ?? "") \(desc ?? "")".lowercased()
+            let checkStr = "\(id ?? "") \(name ?? "") \(desc ?? "")".lowercased()
             if checkStr.contains("trial") {
                 isTrial = true
             }
-        } else if let cur = obj["currentTier"] as? [String: Any] {
-            if let id = cur["id"] as? String, !id.isEmpty {
-                tier = id
-            }
-            if let name = cur["name"] as? String, !name.isEmpty {
+        }
+        if tier == nil && tierDisplayName == nil, let cur = obj["currentTier"] as? [String: Any] {
+            let id = (cur["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let name = (cur["name"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            let desc = (cur["description"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines)
+            if let id, !id.isEmpty { tier = id }
+            if let name, !name.isEmpty {
                 tierDisplayName = name
+            } else if let desc, !desc.isEmpty {
+                tierDisplayName = desc
+            }
+            let checkStr = "\(id ?? "") \(name ?? "") \(desc ?? "")".lowercased()
+            if checkStr.contains("trial") {
+                isTrial = true
             }
         }
 
@@ -676,8 +808,20 @@ public enum GoogleAPIClient {
             let lower = rawId.lowercased()
             if lower.hasSuffix("-disabled") || lower.contains("-disabled-") { continue }
             guard let info = modelsMap[rawId],
-                  let qInfo = info["quotaInfo"] as? [String: Any],
-                  let fraction = (qInfo["remainingFraction"] as? NSNumber)?.doubleValue else {
+                  let qInfo = info["quotaInfo"] as? [String: Any] else {
+                continue
+            }
+            let reset = (qInfo["resetTime"] as? String) ?? ""
+            let fraction: Double
+            if let rawFrac = qInfo["remainingFraction"] {
+                guard let num = rawFrac as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
+                    continue
+                }
+                fraction = num.doubleValue
+            } else if !reset.isEmpty {
+                // Proto3 JSON omits default scalar 0.0: a quotaInfo with resetTime but no remainingFraction means 0% remaining.
+                fraction = 0.0
+            } else {
                 continue
             }
 
@@ -693,7 +837,6 @@ public enum GoogleAPIClient {
             }
 
             let pct = Int(floor(max(0.0, min(1.0, fraction)) * 100.0))
-            let reset = (qInfo["resetTime"] as? String) ?? ""
 
             let canonicalId: String
             let canonicalName: String
@@ -770,10 +913,19 @@ public enum GoogleAPIClient {
             var buckets: [QuotaBucket] = []
             if let rawBuckets = g["buckets"] as? [[String: Any]] {
                 for b in rawBuckets {
-                    guard let frac = (b["remainingFraction"] as? NSNumber)?.doubleValue else { continue }
                     let bucketId = (b["bucketId"] as? String) ?? ""
                     let window = (b["window"] as? String) ?? ""
                     let resetTime = (b["resetTime"] as? String) ?? ""
+                    let frac: Double
+                    if let rawFrac = b["remainingFraction"] {
+                        guard let num = rawFrac as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { continue }
+                        frac = num.doubleValue
+                    } else if !bucketId.isEmpty || !window.isEmpty || !resetTime.isEmpty {
+                        // Proto3 JSON omits 0.0 scalar defaults; a depleted bucket still carries window/bucketId/resetTime.
+                        frac = 0.0
+                    } else {
+                        continue
+                    }
                     let bDisp = b["displayName"] as? String
                     buckets.append(QuotaBucket(
                         bucketId: bucketId,
@@ -837,7 +989,7 @@ public enum GoogleAPIClient {
     public static func warmUpTargets(for account: ManagedAccount, scope: WarmUpScope = .all) -> [WarmUpTarget] {
         let gemini = WarmUpTarget(
             groupLabel: "Gemini",
-            candidateModels: ["gemini-4-hydrogen-low", "gemini-4-carbon-low", "gemini-4-neon-low", "gemini-3-flash"]
+            candidateModels: ["gemini-4-hydrogen-low", "gemini-helium-low", "gemini-4-carbon-low", "gemini-4-neon-low", "gemini-3-flash"]
         )
         let claude = WarmUpTarget(
             groupLabel: "Claude",
@@ -914,10 +1066,25 @@ public enum GoogleAPIClient {
                             groupOK = true
                             break outer
                         }
-                        let snippet = (String(data: data, encoding: .utf8) ?? "").prefix(140)
-                        lastErr = "\(model) HTTP \(status)\(snippet.isEmpty ? "" : ": \(snippet)")"
-                        if status == 401 || status == 403 || status == 429 {
+                        let snippet = sanitizeHTTPErrorBody(data, status: status)
+                        lastErr = "\(model) HTTP \(status): \(snippet)"
+                        if status == 401 {
                             break outer
+                        }
+                        if status == 403 {
+                            if parseValidationError(data) != nil {
+                                break outer
+                            }
+                            if parseGoogleJSONError(data) != nil {
+                                // Structured model-level 403 -> try next candidate model
+                                break
+                            }
+                            // Non-JSON/HTML 403 -> try next endpoint
+                            continue
+                        }
+                        if status == 429 {
+                            // Try next candidate model instead of aborting the whole group
+                            break
                         }
                     } catch {
                         lastErr = "\(model): \(error.localizedDescription)"

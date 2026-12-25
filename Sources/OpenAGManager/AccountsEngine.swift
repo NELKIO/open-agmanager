@@ -6,6 +6,7 @@ import OpenAGCore
 final class AccountsEngine: ObservableObject {
     @Published var accounts: [ManagedAccount] = []
     @Published var activeCLIRefreshToken: String?
+    @Published var transientRefreshErrors: [String: String] = [:]
     @Published var refreshingIds: Set<String> = []
     @Published var warmingUpIds: Set<String> = []
     @Published var verifyingIds: Set<String> = []
@@ -113,13 +114,14 @@ final class AccountsEngine: ObservableObject {
         }
         defaultCenterTokens.append(activeToken)
 
-        // 3. Refresh after macOS wakes from sleep
+        // 3. Refresh after macOS wakes from sleep (allow brief settle delay for Wi-Fi / VPN reconnect)
         let wakeToken = NSWorkspace.shared.notificationCenter.addObserver(
             forName: NSWorkspace.didWakeNotification,
             object: nil,
             queue: .main
         ) { [weak self] _ in
             Task { @MainActor [weak self] in
+                try? await Task.sleep(nanoseconds: 3_500_000_000)
                 await self?.refreshAllQuotasIfStale(minInterval: 20, reason: "wake")
             }
         }
@@ -192,16 +194,21 @@ final class AccountsEngine: ObservableObject {
         guard autoRefreshEnabled else { return }
         await refreshActiveCLIDetectionAsync()
         guard !isRefreshingAll, !isWarmingUpAll, isSwitchingId == nil else { return }
-        guard let active = activeCLIAccount, !refreshingIds.contains(active.id) else { return }
-        if let lastUpdated = active.quota?.lastUpdated {
+        guard let active = activeCLIAccount,
+              !refreshingIds.contains(active.id),
+              !warmingUpIds.contains(active.id),
+              !verifyingIds.contains(active.id) else { return }
+        let hasErrorState = (active.lastError != nil || transientRefreshErrors[active.id] != nil)
+        if !hasErrorState, let lastUpdated = active.quota?.lastUpdated {
             let age = Date().timeIntervalSince1970 - TimeInterval(lastUpdated)
             if age < minInterval { return }
         }
         refreshingIds.insert(active.id)
         defer { refreshingIds.remove(active.id) }
 
-        let updated = await Self.fetchFreshAccountState(active)
-        if let db = try? store.mergeExisting([updated]) {
+        let outcome = await Self.fetchFreshAccountState(active)
+        applyTransientError(outcome)
+        if let db = try? store.mergeExisting([outcome.account], expectedRefreshTokens: [active.id: active.token.refreshToken]) {
             setSortedAccounts(db.accounts)
         }
     }
@@ -259,11 +266,27 @@ final class AccountsEngine: ObservableObject {
     func refreshActiveCLIDetectionAsync() async {
         activeCLIDetectionGeneration += 1
         let gen = activeCLIDetectionGeneration
-        let snap = await Task.detached(priority: .utility) {
-            CLICredentialStore.readCurrentCLICredentials()
+        let result = await Task.detached(priority: .utility) {
+            CLICredentialStore.readCurrentCLICredentialsResult()
         }.value
         guard self.activeCLIDetectionGeneration == gen else { return }
-        self.activeCLIRefreshToken = snap?.refreshToken
+        switch result {
+        case .found(let snap):
+            self.activeCLIRefreshToken = snap.refreshToken
+        case .notFound:
+            self.activeCLIRefreshToken = nil
+        case .readFailed:
+            // Keep previous detection on transient Keychain/lock read failures
+            break
+        }
+    }
+
+    private func applyTransientError(_ outcome: RefreshOutcome) {
+        if let err = outcome.transientError, !err.isEmpty {
+            transientRefreshErrors[outcome.account.id] = err
+        } else {
+            transientRefreshErrors.removeValue(forKey: outcome.account.id)
+        }
     }
 
     // MARK: - Refresh Quota
@@ -275,11 +298,13 @@ final class AccountsEngine: ObservableObject {
         defer { refreshingIds.remove(accountId) }
 
         logSink(.step, "Refreshing quota for \(account.email)…")
-        let updated = await Self.fetchFreshAccountState(account)
+        let outcome = await Self.fetchFreshAccountState(account)
+        let updated = outcome.account
+        applyTransientError(outcome)
         do {
-            let db = try store.mergeExisting([updated])
+            let db = try store.mergeExisting([updated], expectedRefreshTokens: [account.id: account.token.refreshToken])
             setSortedAccounts(db.accounts)
-            if let err = updated.lastError {
+            if let err = outcome.transientError ?? updated.lastError {
                 logSink(.warning, "\(account.email): \(err)")
             } else if updated.quota?.needsVerification == true {
                 let tier = updated.tierBadgeText ?? "—"
@@ -335,8 +360,11 @@ final class AccountsEngine: ObservableObject {
             }
             // Brief pause so Google updates the 5h window resetTime before we fetch fresh quota
             try? await Task.sleep(nanoseconds: 600_000_000)
-            let updated = await Self.fetchFreshAccountState(account)
-            if let db = try? store.mergeExisting([updated]) {
+            refreshingIds.insert(account.id)
+            defer { refreshingIds.remove(account.id) }
+            let outcome = await Self.fetchFreshAccountState(account)
+            applyTransientError(outcome)
+            if let db = try? store.mergeExisting([outcome.account], expectedRefreshTokens: [account.id: account.token.refreshToken]) {
                 setSortedAccounts(db.accounts)
             }
         } else {
@@ -426,37 +454,53 @@ final class AccountsEngine: ObservableObject {
         // Wait briefly so Google commits the new 5h resetTime before refreshing quotas
         try? await Task.sleep(nanoseconds: 800_000_000)
 
-        let refreshedAccounts: [ManagedAccount] = await withTaskGroup(of: ManagedAccount.self) { group in
+        for item in okOutcomes { refreshingIds.insert(item.account.id) }
+        defer {
+            for item in okOutcomes { refreshingIds.remove(item.account.id) }
+        }
+
+        let refreshedOutcomes: [RefreshOutcome] = await withTaskGroup(of: RefreshOutcome.self) { group in
             for item in okOutcomes {
                 let acc = item.account
                 group.addTask {
                     await Self.fetchFreshAccountState(acc)
                 }
             }
-            var out: [ManagedAccount] = []
-            for await acc in group {
-                out.append(acc)
+            var out: [RefreshOutcome] = []
+            for await res in group {
+                out.append(res)
             }
             return out
         }
 
+        for res in refreshedOutcomes { applyTransientError(res) }
+        let expectedTokens = Dictionary(uniqueKeysWithValues: okOutcomes.map { ($0.account.id, $0.account.token.refreshToken) })
         let savedDB: AccountsDatabase
-        do { savedDB = try store.mergeExisting(refreshedAccounts) }
+        do { savedDB = try store.mergeExisting(refreshedOutcomes.map(\.account), expectedRefreshTokens: expectedTokens) }
         catch { logSink(.error, "Warm-up save failed: \(error.localizedDescription)"); return }
-        lastRefreshCompletedAt = Date()
+        if refreshedOutcomes.contains(where: { $0.transientError == nil && $0.account.lastError == nil }) {
+            lastRefreshCompletedAt = Date()
+        }
         setSortedAccounts(savedDB.accounts)
         logSink(.success, "Warmed up \(okOutcomes.count)/\(eligible.count) account(s) — 5h quota windows active")
     }
 
     func refreshAllQuotas(reason: String? = nil) async {
-        guard !isRefreshingAll, !accounts.isEmpty else { return }
+        guard !isRefreshingAll, !isWarmingUpAll, !accounts.isEmpty else { return }
         isRefreshingAll = true
         defer { isRefreshingAll = false }
 
-        let snapshot = accounts.filter { !refreshingIds.contains($0.id) }
+        let snapshot = accounts.filter {
+            !refreshingIds.contains($0.id) && !warmingUpIds.contains($0.id) && !verifyingIds.contains($0.id)
+        }
         guard !snapshot.isEmpty else { return }
         for acc in snapshot {
             refreshingIds.insert(acc.id)
+        }
+        defer {
+            for acc in snapshot {
+                refreshingIds.remove(acc.id)
+            }
         }
         if let reason {
             logSink(.info, "Auto-refreshing quotas for \(snapshot.count) account(s) (\(reason))…")
@@ -464,66 +508,114 @@ final class AccountsEngine: ObservableObject {
             logSink(.step, "Refreshing quotas for \(snapshot.count) account(s)…")
         }
 
-        let results: [ManagedAccount] = await withTaskGroup(of: ManagedAccount.self) { group in
-            for acc in snapshot {
-                group.addTask {
-                    await Self.fetchFreshAccountState(acc)
-                }
+        // Bound concurrency to 3 accounts at once to avoid bursting Google GFE right after wake/focus
+        let maxConcurrent = 3
+        let outcomes: [RefreshOutcome] = await withTaskGroup(of: RefreshOutcome.self) { group in
+            var idx = 0
+            let initialCount = min(maxConcurrent, snapshot.count)
+            while idx < initialCount {
+                let acc = snapshot[idx]
+                idx += 1
+                group.addTask { await Self.fetchFreshAccountState(acc) }
             }
-            var out: [ManagedAccount] = []
+            var out: [RefreshOutcome] = []
+            out.reserveCapacity(snapshot.count)
             for await res in group {
                 out.append(res)
+                if idx < snapshot.count {
+                    let acc = snapshot[idx]
+                    idx += 1
+                    group.addTask { await Self.fetchFreshAccountState(acc) }
+                }
             }
             return out
         }
 
-        for acc in results {
-            refreshingIds.remove(acc.id)
+        for res in outcomes {
+            applyTransientError(res)
         }
+        let expectedTokens = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.id, $0.token.refreshToken) })
         let savedDB: AccountsDatabase
-        do { savedDB = try store.mergeExisting(results) }
+        do { savedDB = try store.mergeExisting(outcomes.map(\.account), expectedRefreshTokens: expectedTokens) }
         catch { logSink(.error, "Refresh save failed: \(error.localizedDescription)"); return }
-        lastRefreshCompletedAt = Date()
+        let okCount = outcomes.filter { $0.transientError == nil && $0.account.lastError == nil }.count
+        if okCount > 0 {
+            lastRefreshCompletedAt = Date()
+        }
         setSortedAccounts(savedDB.accounts)
         refreshActiveCLIDetection()
-        let okCount = results.filter { $0.lastError == nil }.count
-        logSink(.success, "Quota refresh complete: \(okCount)/\(results.count) OK")
+        if okCount < outcomes.count {
+            let firstErr = outcomes.compactMap { $0.transientError ?? $0.account.lastError }.first ?? "transient error"
+            logSink(.warning, "Quota refresh partial: \(okCount)/\(outcomes.count) OK (\(firstErr))")
+        } else {
+            logSink(.success, "Quota refresh complete: \(okCount)/\(outcomes.count) OK")
+        }
     }
 
-    nonisolated private static func fetchFreshAccountState(_ account: ManagedAccount) async -> ManagedAccount {
+    private struct RefreshOutcome: Sendable {
+        let account: ManagedAccount
+        let transientError: String?
+    }
+
+    nonisolated private static func isPermanentAuthError(_ error: Error) -> Bool {
+        let desc = error.localizedDescription.lowercased()
+        if case GoogleAPIError.unauthorized = error { return true }
+        return desc.contains("invalid_grant") || desc.contains("invalid_client") || desc.contains("token has been expired or revoked")
+    }
+
+    nonisolated private static func fetchFreshAccountState(_ account: ManagedAccount) async -> RefreshOutcome {
         var acc = account
-        do {
+
+        func attemptFetch() async throws -> AccountQuota {
             var token = acc.token
             if token.isExpiredOrExpiringSoon {
                 token = try await GoogleAPIClient.refreshAccessToken(refreshToken: token.refreshToken)
                 acc.token = token
             }
             do {
-                var quota = try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken)
-                if quota.subscriptionTier == nil {
-                    quota.subscriptionTier = acc.quota?.subscriptionTier
-                    quota.tierDisplayName = acc.quota?.tierDisplayName
-                    quota.isTrial = acc.quota?.isTrial
-                }
-                acc.quota = quota
-                acc.lastError = (quota.isForbidden && !quota.needsVerification) ? (quota.forbiddenReason ?? "Forbidden (403)") : nil
+                return try await GoogleAPIClient.fetchQuota(accessToken: token.accessToken, preserving: acc.quota)
             } catch GoogleAPIError.unauthorized {
                 // Retry once with a fresh token
                 let fresh = try await GoogleAPIClient.refreshAccessToken(refreshToken: token.refreshToken)
                 acc.token = fresh
-                var quota = try await GoogleAPIClient.fetchQuota(accessToken: fresh.accessToken)
+                return try await GoogleAPIClient.fetchQuota(accessToken: fresh.accessToken, preserving: acc.quota)
+            }
+        }
+
+        var lastError: Error? = nil
+        for attempt in 0..<2 {
+            do {
+                var quota = try await attemptFetch()
                 if quota.subscriptionTier == nil {
                     quota.subscriptionTier = acc.quota?.subscriptionTier
                     quota.tierDisplayName = acc.quota?.tierDisplayName
                     quota.isTrial = acc.quota?.isTrial
                 }
                 acc.quota = quota
-                acc.lastError = (quota.isForbidden && !quota.needsVerification) ? (quota.forbiddenReason ?? "Forbidden (403)") : nil
+                acc.lastError = (quota.isForbidden && !quota.needsVerification)
+                    ? (quota.forbiddenReason ?? "Forbidden (403)")
+                    : nil
+                return RefreshOutcome(account: acc, transientError: nil)
+            } catch {
+                lastError = error
+                if attempt == 0 && !isPermanentAuthError(error) && !Task.isCancelled {
+                    try? await Task.sleep(nanoseconds: 700_000_000)
+                    continue
+                }
+                break
             }
-        } catch {
-            acc.lastError = error.localizedDescription
         }
-        return acc
+
+        let errMsg = lastError?.localizedDescription ?? "Quota refresh failed"
+        // Preserve healthy cached quota on transient network/GFE/HTML-403 failures instead of wiping the card & pool
+        if let err = lastError, !isPermanentAuthError(err), acc.quota != nil {
+            if acc.lastError?.lowercased().contains("<html") == true || acc.lastError?.lowercased().contains("<!doctype") == true {
+                acc.lastError = nil
+            }
+            return RefreshOutcome(account: acc, transientError: errMsg)
+        }
+        acc.lastError = errMsg
+        return RefreshOutcome(account: acc, transientError: nil)
     }
 
     // MARK: - Switch Active CLI Account
@@ -686,7 +778,9 @@ final class AccountsEngine: ObservableObject {
             let info = try await GoogleAPIClient.fetchUserInfo(accessToken: token.accessToken)
             guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
             var acc = ManagedAccount(email: info.email, name: info.name, token: token)
-            acc = await Self.fetchFreshAccountState(acc)
+            let outcome = await Self.fetchFreshAccountState(acc)
+            acc = outcome.account
+            applyTransientError(outcome)
             guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
             let db = try store.upsert(acc)
             setSortedAccounts(db.accounts)
@@ -724,7 +818,9 @@ final class AccountsEngine: ObservableObject {
             let token = try await GoogleAPIClient.refreshAccessToken(refreshToken: rt)
             let info = try await GoogleAPIClient.fetchUserInfo(accessToken: token.accessToken)
             var acc = ManagedAccount(email: info.email, name: info.name, token: token)
-            acc = await Self.fetchFreshAccountState(acc)
+            let outcome = await Self.fetchFreshAccountState(acc)
+            acc = outcome.account
+            applyTransientError(outcome)
             let db = try store.upsert(acc)
             setSortedAccounts(db.accounts)
             logSink(.success, "Added account \(acc.email) [\(acc.tierBadgeText ?? "—")]")
@@ -885,8 +981,12 @@ final class AccountsEngine: ObservableObject {
         defer { verifyingIds.remove(accountId) }
 
         logSink(.step, "Fetching fresh verification link for \(account.email)…")
-        let updated = await Self.fetchFreshAccountState(account)
-        if let db = try? store.mergeExisting([updated]) {
+        refreshingIds.insert(accountId)
+        defer { refreshingIds.remove(accountId) }
+        let outcome = await Self.fetchFreshAccountState(account)
+        let updated = outcome.account
+        applyTransientError(outcome)
+        if let db = try? store.mergeExisting([updated], expectedRefreshTokens: [account.id: account.token.refreshToken]) {
             setSortedAccounts(db.accounts)
         }
 
