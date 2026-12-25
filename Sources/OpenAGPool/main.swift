@@ -16,6 +16,17 @@ private func installSignalForwarding() {
     signal(SIGTERM, handler)
     signal(SIGHUP, handler)
     signal(SIGPIPE, SIG_IGN)
+    // Ignore SIGTTOU/SIGTTIN in the wrapper so tcsetpgrp handoff/restore never stops agy-pool itself.
+    signal(SIGTTOU, SIG_IGN)
+    signal(SIGTTIN, SIG_IGN)
+}
+
+private func waitStatusIsStopped(_ status: Int32) -> Bool {
+    (status & 0x7F) == 0x7F
+}
+
+private func waitStatusStopSignal(_ status: Int32) -> Int32 {
+    (status >> 8) & 0xFF
 }
 
 private func isProcessAlive(_ pid: pid_t) -> Bool {
@@ -295,6 +306,22 @@ private func runIsolatedAgy(
     var childExitedEarly = false
     var setupError: (code: Int32, message: String)? = nil
 
+    // Detect if agy-pool currently owns the foreground controlling TTY so interactive `agy-pool run`
+    // can hand terminal control to the isolated child process group without freezing on SIGTTIN/SIGTTOU.
+    let myPgrp = getpgrp()
+    let hasControllingTTY = (isatty(STDIN_FILENO) == 1)
+    let origFgPgrp: pid_t = hasControllingTTY ? tcgetpgrp(STDIN_FILENO) : -1
+    let ownsForegroundTTY = hasControllingTTY && origFgPgrp > 0 && origFgPgrp == myPgrp
+    var transferredTTY = false
+
+    func restoreForegroundTTYIfNeeded() {
+        if transferredTTY && origFgPgrp > 0 {
+            _ = tcsetpgrp(STDIN_FILENO, origFgPgrp)
+            transferredTTY = false
+        }
+    }
+    defer { restoreForegroundTTYIfNeeded() }
+
     func launchLocked() throws {
         try checkLegacyBackupLocked()
 
@@ -344,6 +371,9 @@ private func runIsolatedAgy(
                 if setupError != nil, spawnedPID > 1, !childExitedEarly {
                     cancelAndReap(spawnedPID, signal: SIGTERM)
                     childExitedEarly = true
+                }
+                if setupError != nil {
+                    restoreForegroundTTYIfNeeded()
                 }
             }
             func restoreKeychain() throws {
@@ -406,6 +436,8 @@ private func runIsolatedAgy(
         sigaddset(&defSignals, SIGINT)
         sigaddset(&defSignals, SIGTERM)
         sigaddset(&defSignals, SIGHUP)
+        sigaddset(&defSignals, SIGTTOU)
+        sigaddset(&defSignals, SIGTTIN)
         guard posix_spawnattr_setsigdefault(&attr, &defSignals) == 0,
               posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF)) == 0,
               posix_spawnattr_setpgroup(&attr, 0) == 0 else {
@@ -427,6 +459,9 @@ private func runIsolatedAgy(
         }
 
         spawnedPID = pid
+        if ownsForegroundTTY && tcsetpgrp(STDIN_FILENO, spawnedPID) == 0 {
+            transferredTTY = true
+        }
         let handshakeDeadline = DispatchTime.now() + 6.0
         while DispatchTime.now() < handshakeDeadline {
             if let sig = logTailer?.poll() {
@@ -434,8 +469,20 @@ private func runIsolatedAgy(
                 if let c = sig.conversationId { conversationId = c }
             }
             if authenticatedEmail != nil || gReceivedSignal != 0 { break }
-            let w = waitpid(spawnedPID, &status, WNOHANG)
-            if w == spawnedPID || (w < 0 && errno == ECHILD) {
+            let w = waitpid(spawnedPID, &status, WNOHANG | WUNTRACED)
+            if w == spawnedPID {
+                if waitStatusIsStopped(status) {
+                    let stopSig = waitStatusStopSignal(status)
+                    setupError = (1, "agy-pool: child stopped with signal \(stopSig) waiting for terminal; pass -p for background runs")
+                    break
+                }
+                childExitedEarly = true
+                if let final = logTailer?.poll() {
+                    authenticatedEmail = final.authenticatedEmail
+                    conversationId = final.conversationId ?? conversationId
+                }
+                break
+            } else if w < 0 && errno == ECHILD {
                 childExitedEarly = true
                 if let final = logTailer?.poll() {
                     authenticatedEmail = final.authenticatedEmail
@@ -445,10 +492,12 @@ private func runIsolatedAgy(
             }
             usleep(20_000)
         }
-        if gReceivedSignal != 0 {
-            setupError = (128 + gReceivedSignal, "")
-        } else if authenticatedEmail?.caseInsensitiveCompare(selected.email) != .orderedSame {
-            setupError = (1, "agy-pool: failed to confirm authentication as the selected account")
+        if setupError == nil {
+            if gReceivedSignal != 0 {
+                setupError = (128 + gReceivedSignal, "")
+            } else if authenticatedEmail?.caseInsensitiveCompare(selected.email) != .orderedSame {
+                setupError = (1, "agy-pool: failed to confirm authentication as the selected account")
+            }
         }
     }
 
@@ -477,12 +526,33 @@ private func runIsolatedAgy(
                 cancelAndReap(spawnedPID, signal: gReceivedSignal)
                 break
             }
-            let w = waitpid(spawnedPID, &status, WNOHANG)
-            if w == spawnedPID || (w < 0 && errno == ECHILD) { break }
+            let w = waitpid(spawnedPID, &status, WNOHANG | WUNTRACED)
+            if w == spawnedPID {
+                if waitStatusIsStopped(status) {
+                    let stopSig = waitStatusStopSignal(status)
+                    if stopSig == SIGTSTP && transferredTTY {
+                        // Support Ctrl+Z suspend/resume cleanly while keeping terminal ownership consistent
+                        restoreForegroundTTYIfNeeded()
+                        raise(SIGSTOP)
+                        if ownsForegroundTTY && tcsetpgrp(STDIN_FILENO, spawnedPID) == 0 {
+                            transferredTTY = true
+                        }
+                        _ = kill(-spawnedPID, SIGCONT)
+                        continue
+                    }
+                    fputs("agy-pool: child stopped unexpectedly (signal \(stopSig)); terminating\n", stderr)
+                    cancelAndReap(spawnedPID, signal: SIGTERM)
+                    status = (128 + stopSig) << 8
+                    break
+                }
+                break
+            }
+            if w < 0 && errno == ECHILD { break }
             if conversationId == nil, let c = logTailer?.poll()?.conversationId { conversationId = c }
             usleep(80_000)
         }
     }
+    restoreForegroundTTYIfNeeded()
 
     do {
         try CLICredentialStore.withKeychainLock {
