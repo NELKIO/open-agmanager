@@ -2,6 +2,11 @@ import SwiftUI
 import AppKit
 import OpenAGCore
 
+private func trayError(_ error: String?) -> String? {
+    guard let error, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+    return error
+}
+
 struct MenuBarView: View {
     @ObservedObject var accounts: AccountsEngine
     @ObservedObject var proxy: ProxyEngine
@@ -115,10 +120,10 @@ struct MenuBarView: View {
             if let active = accounts.activeCLIAccount {
                 let needsVerif = active.quota?.needsVerification == true
                 let isForbidden = active.quota?.isForbidden == true
-                let transientErr = accounts.transientRefreshErrors[active.id]
-                let warningText = active.lastError ?? transientErr
+                let isHardForbidden = isForbidden && !needsVerif
+                let warningText = trayError(active.lastError) ?? trayError(accounts.transientRefreshErrors[active.id])
                 let statusDotColor: Color = {
-                    if isForbidden { return .red }
+                    if isHardForbidden { return .red }
                     if needsVerif || warningText != nil || active.isDisabled { return .orange }
                     return .green
                 }()
@@ -145,11 +150,11 @@ struct MenuBarView: View {
                             .foregroundStyle(.orange)
                             .lineLimit(1)
                     }
-                } else if let err = warningText, !err.isEmpty {
+                } else if let err = warningText {
                     HStack(spacing: 4) {
                         Image(systemName: "exclamationmark.triangle.fill")
                             .font(.system(size: 9.5))
-                            .foregroundStyle(isForbidden ? .red : .orange)
+                            .foregroundStyle(isHardForbidden ? .red : .orange)
                         Text(err)
                             .font(.system(size: 9.5))
                             .foregroundStyle(.secondary)
@@ -197,7 +202,7 @@ struct MenuBarView: View {
                                                 .lineLimit(1)
                                                 .truncationMode(.tail)
                                             Spacer(minLength: 2)
-                                            if let w7 = weeklyBucket {
+                                            if let w7 = weeklyBucket, w7.id != primaryBucket?.id {
                                                 let w7Pct = w7.effectivePercentage(now: ctx.date)
                                                 Text("7d \(w7Pct)%")
                                                     .font(.system(size: 8.5, weight: .medium, design: .monospaced))
@@ -211,26 +216,28 @@ struct MenuBarView: View {
                         }
                     }
                 } else if let models = active.quota?.models, !models.isEmpty {
-                    let pct = models.map { $0.effectivePercentage() }.max() ?? 0
-                    VStack(alignment: .leading, spacing: 3) {
-                        HStack(spacing: 4) {
-                            Text("Available Models (\(models.count))")
-                                .font(.system(size: 10, weight: .medium))
-                                .foregroundStyle(.secondary)
-                            Spacer()
-                            Text("\(pct)%")
-                                .font(.system(size: 10, weight: .bold, design: .monospaced))
-                                .foregroundStyle(quotaColor(pct))
-                        }
-                        GeometryReader { geo in
-                            ZStack(alignment: .leading) {
-                                Capsule().fill(Color.primary.opacity(0.1))
-                                Capsule()
-                                    .fill(quotaColor(pct))
-                                    .frame(width: max(0, geo.size.width * CGFloat(pct) / 100.0))
+                    TimelineView(.periodic(from: .now, by: 30)) { ctx in
+                        let pct = models.map { $0.effectivePercentage(now: ctx.date) }.max() ?? 0
+                        VStack(alignment: .leading, spacing: 3) {
+                            HStack(spacing: 4) {
+                                Text("Available Models (\(models.count))")
+                                    .font(.system(size: 10, weight: .medium))
+                                    .foregroundStyle(.secondary)
+                                Spacer()
+                                Text("\(pct)%")
+                                    .font(.system(size: 10, weight: .bold, design: .monospaced))
+                                    .foregroundStyle(quotaColor(pct))
                             }
+                            GeometryReader { geo in
+                                ZStack(alignment: .leading) {
+                                    Capsule().fill(Color.primary.opacity(0.1))
+                                    Capsule()
+                                        .fill(quotaColor(pct))
+                                        .frame(width: max(0, geo.size.width * CGFloat(pct) / 100.0))
+                                }
+                            }
+                            .frame(height: 4)
                         }
-                        .frame(height: 4)
                     }
                 }
             } else {
@@ -345,10 +352,17 @@ struct MenuBarView: View {
     }
 
     private var accountsListRows: some View {
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            accountRows(now: ctx.date)
+        }
+    }
+
+    private func accountRows(now: Date) -> some View {
         VStack(spacing: 2) {
             ForEach(accounts.accounts) { acc in
                 TrayAccountRow(
                     account: acc,
+                    now: now,
                     transientError: accounts.transientRefreshErrors[acc.id],
                     isActive: accounts.isActiveInCLI(acc),
                     isSwitching: accounts.isSwitchingId == acc.id,
@@ -453,6 +467,7 @@ struct MenuBarView: View {
 
 private struct TrayAccountRow: View {
     let account: ManagedAccount
+    let now: Date
     var transientError: String? = nil
     let isActive: Bool
     let isSwitching: Bool
@@ -461,10 +476,11 @@ private struct TrayAccountRow: View {
     @State private var isHovered = false
 
     var body: some View {
-        let pct = account.effectiveQuotaPercentage()
+        let pct = account.effectiveQuotaPercentage(now: now)
         let needsVerif = account.quota?.needsVerification == true
-        let hasPersistedError = (account.lastError != nil) || (account.quota?.isForbidden == true)
-        let hasTransientError = (transientError != nil)
+        let isHardForbidden = account.quota?.isForbidden == true && !needsVerif
+        let hasPersistedError = isHardForbidden || (!needsVerif && trayError(account.lastError) != nil)
+        let hasTransientError = trayError(transientError) != nil
 
         Button(action: onSelect) {
             HStack(spacing: 7) {

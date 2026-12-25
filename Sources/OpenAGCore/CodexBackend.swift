@@ -1,4 +1,5 @@
 import CryptoKit
+import Darwin
 import Foundation
 import Security
 
@@ -135,6 +136,7 @@ public struct CodexQuotaSnapshot: Codable, Equatable, Sendable {
         if resets.isEmpty && (limitReached || !allowed) && (primaryUsedPercent ?? 0) < 100 && (secondaryUsedPercent ?? 0) < 100 {
             if let r = primaryResetAt, r > now { resets.append(r) }
             if let r = secondaryResetAt, r > now { resets.append(r) }
+            return resets.min()
         }
         return resets.max()
     }
@@ -149,11 +151,9 @@ public struct CodexQuotaSnapshot: Codable, Equatable, Sendable {
         // A resolved 5h limit must not remain blocked until the unrelated weekly reset.
         if (primaryUsedPercent ?? 0) >= 100 || (secondaryUsedPercent ?? 0) >= 100 { return false }
         if limitReached || !allowed {
-            // If we have future reset timestamps, or no reset timestamp at all (and snapshot is < 5h old), treat as exhausted
-            let hasFutureReset = (primaryResetAt.map { $0 > now } ?? false) || (secondaryResetAt.map { $0 > now } ?? false)
-            let hasAnyReset = (primaryResetAt ?? 0) > 0 || (secondaryResetAt ?? 0) > 0
-            if hasFutureReset { return true }
-            if !hasAnyReset && (now - lastUpdated) < 18_000 { return true }
+            let earliest = [primaryResetAt, secondaryResetAt].compactMap { $0 }.filter { $0 > 0 }.min()
+            if let earliest { return earliest > now }
+            return now - lastUpdated < 18_000
         }
         return false
     }
@@ -246,12 +246,12 @@ public struct CodexAccount: Codable, Identifiable, Equatable, Sendable {
 
     public var isAuthRevoked: Bool {
         guard let err = lastError?.lowercased(), !err.isEmpty else { return false }
-        return err.contains("token_revoked")
+        return CodexAuthStore.permanentCodes.contains(where: { err.contains($0) })
             || err.contains("invalidated oauth")
             || err.contains("invalid_grant")
             || err.contains("refresh_token_reused")
-            || err.contains("account_deactivated")
             || err.contains("http 401")
+            || err.contains("http 403")
             || err.contains("token refresh failed")
     }
 
@@ -443,10 +443,15 @@ public final class CodexAuthStore: @unchecked Sendable {
 
     // MARK: - Multi-Account Pool Management
 
+    private func withStoreLock<T>(_ body: () throws -> T) throws -> T {
+        try lock.withLock {
+            let gate = try StoreLock(accountsFileURL)
+            return try withExtendedLifetime(gate, body)
+        }
+    }
+
     public func loadDatabase() -> CodexAccountsDatabase {
-        lock.lock()
-        defer { lock.unlock() }
-        return loadOrMigrateDatabaseLocked()
+        (try? withStoreLock { loadOrMigrateDatabaseLocked() }) ?? CodexAccountsDatabase()
     }
 
     public func loadAccounts() -> [CodexAccount] {
@@ -518,55 +523,55 @@ public final class CodexAuthStore: @unchecked Sendable {
         quota: CodexQuotaSnapshot? = nil,
         makeActive: Bool = false
     ) throws -> CodexAccount {
-        lock.lock()
-        defer { lock.unlock() }
-        var db = loadOrMigrateDatabaseLocked()
-        let saved = upsertLocked(auth: auth, quota: quota, makeActive: makeActive, into: &db)
-        try saveDatabaseLocked(db)
-        if db.activeAccountId == saved.id || db.accounts.count == 1 {
-            try? saveLegacyLocked(saved.auth)
+        try withStoreLock {
+            var db = loadOrMigrateDatabaseLocked()
+            let saved = upsertLocked(auth: auth, quota: quota, makeActive: makeActive, into: &db)
+            try saveDatabaseLocked(db)
+            if db.activeAccountId == saved.id || db.accounts.count == 1 {
+                try? saveLegacyLocked(saved.auth)
+            }
+            return saved
         }
-        return saved
     }
 
     public func removeAccount(id: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        var db = loadOrMigrateDatabaseLocked()
-        db.accounts.removeAll { $0.id == id }
-        if db.activeAccountId == id {
-            db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id ?? db.accounts.first?.id
-        }
-        try saveDatabaseLocked(db)
-        if let active = db.accounts.first(where: { $0.id == db.activeAccountId }) ?? db.accounts.first {
-            try? saveLegacyLocked(active.auth)
-        } else if !legacyAliasesPool {
-            try? FileManager.default.removeItem(at: fileURL)
+        try withStoreLock {
+            var db = loadOrMigrateDatabaseLocked()
+            db.accounts.removeAll { $0.id == id }
+            if db.activeAccountId == id {
+                db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id ?? db.accounts.first?.id
+            }
+            try saveDatabaseLocked(db)
+            if let active = db.accounts.first(where: { $0.id == db.activeAccountId }) ?? db.accounts.first {
+                try? saveLegacyLocked(active.auth)
+            } else if !legacyAliasesPool {
+                try? FileManager.default.removeItem(at: fileURL)
+            }
         }
     }
 
     public func setAccountDisabled(id: String, disabled: Bool) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        var db = loadOrMigrateDatabaseLocked()
-        guard let idx = db.accounts.firstIndex(where: { $0.id == id }) else { return }
-        db.accounts[idx].disabled = disabled
-        if disabled && db.activeAccountId == id {
-            db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id
-        } else if !disabled && db.activeAccountId == nil {
-            db.activeAccountId = id
+        try withStoreLock {
+            var db = loadOrMigrateDatabaseLocked()
+            guard let idx = db.accounts.firstIndex(where: { $0.id == id }) else { return }
+            db.accounts[idx].disabled = disabled
+            if disabled && db.activeAccountId == id {
+                db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id
+            } else if !disabled && db.activeAccountId == nil {
+                db.activeAccountId = id
+            }
+            try saveDatabaseLocked(db)
         }
-        try saveDatabaseLocked(db)
     }
 
     public func setActiveAccount(id: String) throws {
-        lock.lock()
-        defer { lock.unlock() }
-        var db = loadOrMigrateDatabaseLocked()
-        guard let acc = db.accounts.first(where: { $0.id == id }) else { return }
-        db.activeAccountId = acc.id
-        try saveDatabaseLocked(db)
-        try? saveLegacyLocked(acc.auth)
+        try withStoreLock {
+            var db = loadOrMigrateDatabaseLocked()
+            guard let acc = db.accounts.first(where: { $0.id == id }) else { return }
+            db.activeAccountId = acc.id
+            try saveDatabaseLocked(db)
+            try? saveLegacyLocked(acc.auth)
+        }
     }
 
     public func recordSuccess(
@@ -574,8 +579,12 @@ public final class CodexAuthStore: @unchecked Sendable {
         quotaUpdate: CodexQuotaSnapshot? = nil,
         now: Int64 = Int64(Date().timeIntervalSince1970)
     ) {
-        lock.lock()
-        defer { lock.unlock() }
+        try? withStoreLock {
+            try recordSuccessLocked(accountId: accountId, quotaUpdate: quotaUpdate, now: now)
+        }
+    }
+
+    private func recordSuccessLocked(accountId: String, quotaUpdate: CodexQuotaSnapshot?, now: Int64) throws {
         var db = loadOrMigrateDatabaseLocked()
         guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
         db.accounts[idx].lastUsed = max(now, db.accounts[idx].lastUsed ?? 0)
@@ -598,7 +607,7 @@ public final class CodexAuthStore: @unchecked Sendable {
            active?.isHealthyForUse(now: now) != true {
             db.activeAccountId = accountId
         }
-        try? saveDatabaseLocked(db)
+        try saveDatabaseLocked(db)
     }
 
     public func recordRateLimit(
@@ -608,8 +617,14 @@ public final class CodexAuthStore: @unchecked Sendable {
         quotaUpdate: CodexQuotaSnapshot? = nil,
         now: Int64 = Int64(Date().timeIntervalSince1970)
     ) {
-        lock.lock()
-        defer { lock.unlock() }
+        try? withStoreLock {
+            try recordRateLimitLocked(accountId: accountId, resetAt: resetAt, error: error, quotaUpdate: quotaUpdate, now: now)
+        }
+    }
+
+    private func recordRateLimitLocked(
+        accountId: String, resetAt: Int64?, error: String, quotaUpdate: CodexQuotaSnapshot?, now: Int64
+    ) throws {
         var db = loadOrMigrateDatabaseLocked()
         guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
         let fallbackCooldown = now + 300 // 5m fallback if server gave no reset timestamp
@@ -649,81 +664,82 @@ public final class CodexAuthStore: @unchecked Sendable {
                 db.activeAccountId = next.id
             }
         }
-        try? saveDatabaseLocked(db)
+        try saveDatabaseLocked(db)
     }
 
     public func recordUnsupportedModel(accountId: String, model: String) {
         let trimmed = model.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         guard !trimmed.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        var db = loadOrMigrateDatabaseLocked()
-        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
-        var list = db.accounts[idx].unsupportedModels ?? []
-        if !list.contains(where: { $0.lowercased() == trimmed }) {
+        try? withStoreLock {
+            var db = loadOrMigrateDatabaseLocked()
+            guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+            var list = db.accounts[idx].unsupportedModels ?? []
+            guard !list.contains(where: { $0.lowercased() == trimmed }) else { return }
             list.append(trimmed)
             db.accounts[idx].unsupportedModels = list
-            try? saveDatabaseLocked(db)
+            try saveDatabaseLocked(db)
         }
     }
 
     public func updateSupportedModels(accountId: String, modelSlugs: [String]) {
         guard !modelSlugs.isEmpty else { return }
-        lock.lock()
-        defer { lock.unlock() }
-        var db = loadOrMigrateDatabaseLocked()
-        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
-        db.accounts[idx].supportedModels = modelSlugs
-        if let unsupported = db.accounts[idx].unsupportedModels {
-            let slugSet = Set(modelSlugs.map { $0.lowercased() })
-            let remaining = unsupported.filter { !slugSet.contains($0.lowercased()) }
-            db.accounts[idx].unsupportedModels = remaining.isEmpty ? nil : remaining
+        try? withStoreLock {
+            var db = loadOrMigrateDatabaseLocked()
+            guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
+            db.accounts[idx].supportedModels = modelSlugs
+            if let unsupported = db.accounts[idx].unsupportedModels {
+                let slugSet = Set(modelSlugs.map { $0.lowercased() })
+                let remaining = unsupported.filter { !slugSet.contains($0.lowercased()) }
+                db.accounts[idx].unsupportedModels = remaining.isEmpty ? nil : remaining
+            }
+            try saveDatabaseLocked(db)
         }
-        try? saveDatabaseLocked(db)
     }
 
     public func recordAuthError(accountId: String, error: String, expectedAccessToken: String? = nil) {
-        lock.lock()
-        defer { lock.unlock() }
-        var db = loadOrMigrateDatabaseLocked()
-        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }),
-              expectedAccessToken == nil || db.accounts[idx].auth.accessToken == expectedAccessToken else { return }
-        db.accounts[idx].lastError = String(error.prefix(180))
-        // Immediately rotate sticky active pointer away from a revoked/broken account
-        if db.activeAccountId == accountId {
-            let now = Int64(Date().timeIntervalSince1970)
-            if let next = Self.rankAccounts(db.accounts, activeAccountId: nil, now: now)
-                .first(where: { $0.id != accountId && $0.isHealthyForUse(now: now) }) {
-                db.activeAccountId = next.id
+        try? withStoreLock {
+            var db = loadOrMigrateDatabaseLocked()
+            guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }),
+                  expectedAccessToken == nil || db.accounts[idx].auth.accessToken == expectedAccessToken else { return }
+            db.accounts[idx].lastError = String(error.prefix(180))
+            // Immediately rotate sticky active pointer away from a revoked/broken account
+            if db.activeAccountId == accountId {
+                let now = Int64(Date().timeIntervalSince1970)
+                if let next = Self.rankAccounts(db.accounts, activeAccountId: nil, now: now)
+                    .first(where: { $0.id != accountId && $0.isHealthyForUse(now: now) }) {
+                    db.activeAccountId = next.id
+                }
             }
+            try saveDatabaseLocked(db)
         }
-        try? saveDatabaseLocked(db)
     }
 
-    public func updateQuota(accountId: String, quota: CodexQuotaSnapshot, now: Int64 = Int64(Date().timeIntervalSince1970)) {
-        lock.lock()
-        defer { lock.unlock() }
-        var db = loadOrMigrateDatabaseLocked()
-        guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
-        guard quota.lastUpdated >= (db.accounts[idx].quota?.lastUpdated ?? 0) else { return }
-        db.accounts[idx].quota = quota
-        if quota.isExhausted(now: now) {
-            if let r = quota.nextBlockingResetAt(now: now) {
-                db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, r)
+    public func updateQuota(accountId: String, quota: CodexQuotaSnapshot, preserveCooldown: Bool = false) {
+        updateQuota(accountId: accountId, quota: quota, now: Int64(Date().timeIntervalSince1970), preserveCooldown: preserveCooldown)
+    }
+
+    public func updateQuota(accountId: String, quota: CodexQuotaSnapshot, now: Int64, preserveCooldown: Bool = false) {
+        try? withStoreLock {
+            var db = loadOrMigrateDatabaseLocked()
+            guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }),
+                  quota.lastUpdated >= (db.accounts[idx].quota?.lastUpdated ?? 0) else { return }
+            db.accounts[idx].quota = quota
+            if quota.isExhausted(now: now) {
+                if let r = quota.nextBlockingResetAt(now: now) {
+                    db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, r)
+                }
+            } else if !preserveCooldown && !db.accounts[idx].isInCooldown(now: now) {
+                db.accounts[idx].cooldownUntil = nil
+                if !db.accounts[idx].isAuthRevoked { db.accounts[idx].lastError = nil }
             }
-        } else {
-            db.accounts[idx].cooldownUntil = nil
-            if !db.accounts[idx].isAuthRevoked { db.accounts[idx].lastError = nil }
+            try saveDatabaseLocked(db)
         }
-        try? saveDatabaseLocked(db)
     }
 
     // MARK: - Backward-Compatible Single-Account APIs
 
     public func loadBestAvailable() -> CodexAuthData? {
-        lock.lock()
-        defer { lock.unlock() }
-        let db = loadOrMigrateDatabaseLocked()
+        let db = loadDatabase()
         if let activeId = db.activeAccountId,
            let acc = db.accounts.first(where: { $0.id == activeId }) {
             return acc.auth
@@ -733,9 +749,10 @@ public final class CodexAuthStore: @unchecked Sendable {
 
     @discardableResult
     public func importFromExternalSources() -> CodexAuthData? {
-        lock.lock()
-        defer { lock.unlock() }
+        try? withStoreLock { try importFromExternalSourcesLocked() }
+    }
 
+    private func importFromExternalSourcesLocked() throws -> CodexAuthData? {
         var external: [CodexAuthData] = []
         if let ccp = Self.parseCCPAuthFile(homeDirectory.appendingPathComponent(".config/claude-code-proxy/codex/auth.json")) {
             external.append(ccp)
@@ -752,7 +769,7 @@ public final class CodexAuthStore: @unchecked Sendable {
         for item in external {
             lastImported = upsertLocked(auth: item, quota: nil, makeActive: db.accounts.isEmpty, into: &db)
         }
-        do { try saveDatabaseLocked(db) } catch { return nil }
+        try saveDatabaseLocked(db)
         if let active = db.accounts.first(where: { $0.id == db.activeAccountId }) ?? lastImported {
             try? saveLegacyLocked(active.auth)
             return active.auth
@@ -775,34 +792,15 @@ public final class CodexAuthStore: @unchecked Sendable {
 
     /// Ensures a fresh Codex OAuth access token for a specific account using per-account single-flight coalescing
     /// so concurrent requests never race on OpenAI's single-use rotating refresh tokens.
-    public func ensureFreshAuth(forAccountId accountId: String, forceRefresh: Bool = false) async throws -> CodexAuthData {
-        if let existingTask = lock.withLock({ inFlightRefreshTasks[accountId] }) {
-            return try await existingTask.value
-        }
-
-        let currentAccount: CodexAccount? = lock.withLock {
-            let db = loadOrMigrateDatabaseLocked()
-            return db.accounts.first(where: { $0.id == accountId })
-        }
-        guard let account = currentAccount else {
-            throw CodexError.notAuthenticated
-        }
-        if !forceRefresh && !account.auth.isExpiredOrExpiringSoon {
-            return account.auth
-        }
-
-        // Before spending a rotating refresh token, check if Codex Desktop/CLI already refreshed this exact same account in ~/.codex/auth.json
-        if let fresherExternal = adoptNewerExternalTokenIfSameAccount(forAccountId: accountId),
-           !forceRefresh && !fresherExternal.isExpiredOrExpiringSoon {
-            return fresherExternal
-        }
-
+    public func ensureFreshAuth(
+        forAccountId accountId: String, forceRefresh: Bool = false, failedAccessToken: String? = nil
+    ) async throws -> CodexAuthData {
         enum Resolution {
             case immediate(CodexAuthData)
             case task(Task<CodexAuthData, Error>)
         }
 
-        let resolution: Resolution = try lock.withLock {
+        let resolution: Resolution = try withStoreLock {
             if let existingTask = inFlightRefreshTasks[accountId] {
                 return .task(existingTask)
             }
@@ -810,14 +808,25 @@ public final class CodexAuthStore: @unchecked Sendable {
             guard let latest = db.accounts.first(where: { $0.id == accountId })?.auth else {
                 throw CodexError.notAuthenticated
             }
-            if (!forceRefresh || latest.accessToken != account.auth.accessToken) && !latest.isExpiredOrExpiringSoon {
+            let alreadyReplaced = failedAccessToken.map { !$0.isEmpty && $0 != latest.accessToken } ?? false
+            if (!forceRefresh || alreadyReplaced) && !latest.isExpiredOrExpiringSoon {
                 return .immediate(latest)
             }
-            let seed = latest
             let newTask = Task<CodexAuthData, Error> {
-                defer {
-                    self.clearInFlightRefreshTask(for: accountId)
+                defer { self.clearInFlightRefreshTask(for: accountId) }
+                // Only the account gate spans network I/O. Re-read after waiting for another process.
+                let gate = try await self.acquireRefreshLock(for: accountId)
+                defer { withExtendedLifetime(gate) {} }
+                let seed = try self.withStoreLock {
+                    let db = self.loadOrMigrateDatabaseLocked()
+                    guard let current = db.accounts.first(where: { $0.id == accountId })?.auth else {
+                        throw CodexError.notAuthenticated
+                    }
+                    if current.accessToken != latest.accessToken && !current.isExpiredOrExpiringSoon { return current }
+                    return try self.adoptNewerExternalTokenLocked(forAccountId: accountId, in: db) ?? current
                 }
+                let rotated = seed.accessToken != latest.accessToken || seed.refreshToken != latest.refreshToken
+                if !seed.isExpiredOrExpiringSoon && (!forceRefresh || rotated) { return seed }
                 guard !seed.refreshToken.isEmpty else {
                     throw CodexError.refreshFailed("Missing refresh_token")
                 }
@@ -826,7 +835,9 @@ public final class CodexAuthStore: @unchecked Sendable {
                     return try self.commitRefresh(refreshed, replacing: seed, accountId: accountId)
                 } catch {
                     // Fallback: if Codex Desktop rotated the refresh token concurrently, adopt the newer ~/.codex/auth.json token
-                    if let adopted = self.adoptNewerExternalTokenIfSameAccount(forAccountId: accountId),
+                    if let adopted = try self.withStoreLock({
+                        try self.adoptNewerExternalTokenLocked(forAccountId: accountId, in: self.loadOrMigrateDatabaseLocked())
+                    }),
                        adopted.refreshToken != seed.refreshToken {
                         if !adopted.isExpiredOrExpiringSoon {
                             return adopted
@@ -853,8 +864,20 @@ public final class CodexAuthStore: @unchecked Sendable {
         }
     }
 
+    private func acquireRefreshLock(for accountId: String) async throws -> StoreLock {
+        let key = SHA256.hash(data: Data(accountId.utf8)).map { String(format: "%02x", $0) }.joined()
+        let url = accountsFileURL.deletingLastPathComponent().appendingPathComponent("codex_refresh_\(key)")
+        // Blocking flock must not occupy a cooperative executor thread.
+        return try await withCheckedThrowingContinuation { continuation in
+            DispatchQueue.global(qos: .utility).async {
+                do { continuation.resume(returning: try StoreLock(url)) }
+                catch { continuation.resume(throwing: error) }
+            }
+        }
+    }
+
     private func commitRefresh(_ fresh: CodexAuthData, replacing seed: CodexAuthData, accountId: String) throws -> CodexAuthData {
-        try lock.withLock {
+        try withStoreLock {
             var db = loadOrMigrateDatabaseLocked()
             guard let i = db.accounts.firstIndex(where: { $0.id == accountId }),
                   db.accounts[i].auth.accessToken == seed.accessToken,
@@ -876,10 +899,8 @@ public final class CodexAuthStore: @unchecked Sendable {
         }
     }
 
-    private func adoptNewerExternalTokenIfSameAccount(forAccountId accountId: String) -> CodexAuthData? {
-        lock.lock()
-        defer { lock.unlock() }
-        var db = loadOrMigrateDatabaseLocked()
+    private func adoptNewerExternalTokenLocked(forAccountId accountId: String, in database: CodexAccountsDatabase) throws -> CodexAuthData? {
+        var db = database
         guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return nil }
         let existing = db.accounts[idx]
 
@@ -898,7 +919,7 @@ public final class CodexAuthStore: @unchecked Sendable {
         if merged.accountId == nil { merged.accountId = existing.auth.accountId }
         db.accounts[idx].auth = merged
         if existing.isAuthRevoked { db.accounts[idx].lastError = nil }
-        do { try saveDatabaseLocked(db) } catch { return nil }
+        try saveDatabaseLocked(db)
         return merged
     }
 
@@ -906,14 +927,14 @@ public final class CodexAuthStore: @unchecked Sendable {
     /// preventing Codex Desktop from seeing a stale single-use refresh token while never switching its account.
     private func syncBackToCodexCLIIfSameAccount(_ refreshed: CodexAuthData, replacing seed: CodexAuthData) {
         let cliURL = homeDirectory.appendingPathComponent(".codex/auth.json")
-        guard let data = try? Data(contentsOf: cliURL),
+        guard let data = try? Self.readRegularFileData(at: cliURL),
               var obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
               var tokens = obj["tokens"] as? [String: Any],
               let cliAuth = Self.parseCodexCLIAuthData(data), cliAuth.refreshToken == seed.refreshToken,
               let a = cliAuth.accountId, !a.isEmpty,
               let b = refreshed.accountId, !b.isEmpty,
               a.caseInsensitiveCompare(b) == .orderedSame,
-              refreshed.expiresAt > cliAuth.expiresAt else {
+              (refreshed.expiresAt > cliAuth.expiresAt || (!refreshed.refreshToken.isEmpty && refreshed.refreshToken != cliAuth.refreshToken)) else {
             return
         }
         tokens["access_token"] = refreshed.accessToken
@@ -1024,7 +1045,7 @@ public final class CodexAuthStore: @unchecked Sendable {
             let (data, resp) = try await Self.session.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
-                auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true)
+                auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true, failedAccessToken: auth.accessToken)
                 continue
             }
             guard (200..<300).contains(status) else {
@@ -1037,12 +1058,12 @@ public final class CodexAuthStore: @unchecked Sendable {
             updateQuota(accountId: accountId, quota: parsed.quota)
             // Backfill missing email/accountId from wham/usage response if JWT lacked them
             if (auth.email == nil && parsed.email != nil) || (auth.accountId == nil && parsed.accountId != nil) {
-                lock.withLock {
+                try? withStoreLock {
                     var db = loadOrMigrateDatabaseLocked()
                     guard let i = db.accounts.firstIndex(where: { $0.id == accountId && $0.auth.accessToken == auth.accessToken }) else { return }
                     if db.accounts[i].auth.email == nil { db.accounts[i].auth.email = parsed.email }
                     if db.accounts[i].auth.accountId == nil { db.accounts[i].auth.accountId = parsed.accountId }
-                    try? saveDatabaseLocked(db)
+                    try saveDatabaseLocked(db)
                 }
             }
             return parsed.quota
@@ -1062,7 +1083,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                     && acc.auth.expiresAt <= now + 3 * 86_400
                 group.addTask {
                     if needsProactiveKeepAlive {
-                        _ = try? await self.ensureFreshAuth(forAccountId: accId, forceRefresh: true)
+                        _ = try? await self.ensureFreshAuth(forAccountId: accId, forceRefresh: true, failedAccessToken: acc.auth.accessToken)
                     }
                     _ = try? await self.fetchUsage(forAccountId: accId)
                     _ = try? await self.fetchSupportedModels(forAccountId: accId)
@@ -1089,7 +1110,7 @@ public final class CodexAuthStore: @unchecked Sendable {
             let (data, resp) = try await Self.session.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
-                auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true)
+                auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true, failedAccessToken: auth.accessToken)
                 continue
             }
             guard (200..<300).contains(status) else {
@@ -1124,12 +1145,12 @@ public final class CodexAuthStore: @unchecked Sendable {
 
         func parseWindow(_ obj: [String: Any]?) -> (used: Int?, resetAt: Int64?) {
             guard let obj else { return (nil, nil) }
-            let used = (obj["used_percent"] as? NSNumber)?.intValue
+            let used = (obj["used_percent"] as? NSNumber).map { Int(max(0.0, min(100.0, $0.doubleValue)).rounded()) }
             let resetAt: Int64?
             if let r = (obj["reset_at"] as? NSNumber)?.int64Value, r > 0 {
                 resetAt = r
             } else if let after = (obj["reset_after_seconds"] as? NSNumber)?.int64Value, after > 0 {
-                resetAt = now + after
+                resetAt = resetTimestamp(now: now, after: after)
             } else {
                 resetAt = nil
             }
@@ -1153,6 +1174,12 @@ public final class CodexAuthStore: @unchecked Sendable {
         return (snap, email, accountId)
     }
 
+    private static func resetTimestamp(now: Int64, after seconds: Int64) -> Int64? {
+        guard seconds > 0 else { return nil }
+        let (timestamp, overflow) = now.addingReportingOverflow(seconds)
+        return overflow ? nil : timestamp
+    }
+
     /// Extracts passive live Codex quota headers (`x-codex-primary-used-percent`, `x-codex-secondary-used-percent`, etc.)
     /// returned by `chatgpt.com/backend-api/codex/responses` without extra network calls.
     public static func parseRateLimitHeaders(
@@ -1163,17 +1190,22 @@ public final class CodexAuthStore: @unchecked Sendable {
         func parsePercent(_ raw: String?) -> Int? {
             guard let s = raw?.trimmingCharacters(in: .whitespaces), !s.isEmpty,
                   let d = Double(s), d.isFinite else { return nil }
-            return max(0, min(100, Int(d.rounded())))
+            return Int(max(0.0, min(100.0, d)).rounded())
         }
         let pUsed = parsePercent(headers["x-codex-primary-used-percent"])
         let sUsed = parsePercent(headers["x-codex-secondary-used-percent"])
         let plan = headers["x-codex-plan-type"]?.trimmingCharacters(in: .whitespacesAndNewlines)
         guard pUsed != nil || sUsed != nil || (plan?.isEmpty == false) else { return nil }
 
-        let headerPReset: Int64? = headers["x-codex-primary-reset-at"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }
-            ?? headers["x-codex-primary-reset-after-seconds"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }.map { now + $0 }
-        let headerSReset: Int64? = headers["x-codex-secondary-reset-at"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }
-            ?? headers["x-codex-secondary-reset-after-seconds"].flatMap { Int64($0.trimmingCharacters(in: .whitespaces)) }.map { now + $0 }
+        func parseReset(_ window: String) -> Int64? {
+            let prefix = "x-codex-\(window)-reset-"
+            if let raw = headers[prefix + "at"], let at = Int64(raw.trimmingCharacters(in: .whitespaces)), at > 0 { return at }
+            guard let raw = headers[prefix + "after-seconds"],
+                  let secs = Int64(raw.trimmingCharacters(in: .whitespaces)) else { return nil }
+            return resetTimestamp(now: now, after: secs)
+        }
+        let headerPReset = parseReset("primary")
+        let headerSReset = parseReset("secondary")
 
         let existingPrimaryAlive = existing.map { ($0.primaryResetAt ?? 0) > now } ?? false
         let existingSecondaryAlive = existing.map { ($0.secondaryResetAt ?? 0) > now } ?? false
@@ -1203,6 +1235,8 @@ public final class CodexAuthStore: @unchecked Sendable {
             ?? root
     }
 
+    private static let usageLimitCodes = ["usage_limit_reached", "usage_limit_exceeded", "insufficient_quota", "quota_exceeded"]
+
     /// Status, Retry-After and reset headers alone also occur on WAF and burst throttles.
     public static func isUsageLimit(status: Int, body: Data, headers: [String: String]) -> Bool {
         guard [402, 403, 429].contains(status),
@@ -1213,7 +1247,7 @@ public final class CodexAuthStore: @unchecked Sendable {
             let error = unwrapCodexErrorObject(root)
             for key in ["code", "type"] {
                 if let code = error[key] as? String,
-                   ["usage_limit_reached", "usage_limit_exceeded", "insufficient_quota", "quota_exceeded"].contains(code.lowercased()) {
+                   usageLimitCodes.contains(code.lowercased()) {
                     return true
                 }
             }
@@ -1221,6 +1255,11 @@ public final class CodexAuthStore: @unchecked Sendable {
         // Never infer a permission error's cause from incidental quota telemetry.
         return status == 429 && parseRateLimitHeaders(headers, existing: nil)?.limitReached == true
     }
+
+    fileprivate static let permanentCodes: Set<String> = [
+        "account_deactivated", "deactivated_workspace", "token_revoked",
+        "account_suspended", "invalid_token", "user_deactivated"
+    ]
 
     /// Detects permanent JSON account/auth revocation errors on HTTP 403 (never HTML/WAF challenges).
     public static func isPermanentAccountError(status: Int, body: Data, headers: [String: String]) -> Bool {
@@ -1230,10 +1269,6 @@ public final class CodexAuthStore: @unchecked Sendable {
               let root = try? JSONSerialization.jsonObject(with: body) as? [String: Any] else {
             return false
         }
-        let permanentCodes: Set<String> = [
-            "account_deactivated", "deactivated_workspace", "token_revoked",
-            "account_suspended", "invalid_token", "user_deactivated"
-        ]
         let error = unwrapCodexErrorObject(root)
         for key in ["code", "type"] {
             if let code = (error[key] as? String)?.lowercased(), permanentCodes.contains(code) {
@@ -1259,18 +1294,16 @@ public final class CodexAuthStore: @unchecked Sendable {
             if let r = (errObj["resets_at"] as? NSNumber)?.int64Value, r > now {
                 return r
             }
-            if let sec = (errObj["resets_in_seconds"] as? NSNumber)?.int64Value, sec > 0 {
-                return now + sec
-            }
+            if let sec = (errObj["resets_in_seconds"] as? NSNumber)?.int64Value,
+               let reset = resetTimestamp(now: now, after: sec) { return reset }
         }
-        if let ra = headers["retry-after"].flatMap({ Int64($0.trimmingCharacters(in: .whitespaces)) }), ra > 0 {
-            return now + ra
-        }
+        if let ra = headers["retry-after"].flatMap({ Int64($0.trimmingCharacters(in: .whitespaces)) }),
+           let reset = resetTimestamp(now: now, after: ra) { return reset }
         if let pReset = headers["x-codex-primary-reset-at"].flatMap({ Int64($0.trimmingCharacters(in: .whitespaces)) }), pReset > now {
             return pReset
         }
         if let pAfter = headers["x-codex-primary-reset-after-seconds"].flatMap({ Int64($0.trimmingCharacters(in: .whitespaces)) }), pAfter > 0 {
-            return now + pAfter
+            return resetTimestamp(now: now, after: pAfter)
         }
         return nil
     }
@@ -1278,7 +1311,7 @@ public final class CodexAuthStore: @unchecked Sendable {
     // MARK: - File Parsers (unit-tested)
 
     public static func parseCCPAuthFile(_ url: URL) -> CodexAuthData? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? readRegularFileData(at: url) else { return nil }
         return parseCCPAuthData(data)
     }
 
@@ -1303,7 +1336,7 @@ public final class CodexAuthStore: @unchecked Sendable {
     }
 
     public static func parseCodexCLIAuthFile(_ url: URL) -> CodexAuthData? {
-        guard let data = try? Data(contentsOf: url) else { return nil }
+        guard let data = try? readRegularFileData(at: url) else { return nil }
         return parseCodexCLIAuthData(data)
     }
 
@@ -1443,10 +1476,23 @@ public final class CodexAuthStore: @unchecked Sendable {
                 let headerQuota = Self.parseRateLimitHeaders(headers, existing: account.quota)
 
                 if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
-                    auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true)
+                    auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true, failedAccessToken: auth.accessToken)
                     continue
                 }
                 if (200..<300).contains(status) {
+                    let agg = CodexTranslators.CodexResponseAggregator()
+                    for line in String(decoding: data, as: UTF8.self).split(whereSeparator: \.isNewline) where line.hasPrefix("data:") {
+                        let event = Data(line.dropFirst(5).utf8)
+                        agg.processEvent(event)
+                        if let message = agg.failedErrorMessage {
+                            let code = agg.failedErrorCode?.lowercased() ?? ""
+                            if Self.usageLimitCodes.contains(code) || Self.usageLimitCodes.contains(where: { message.lowercased().contains($0) }) {
+                                let reset = Self.parseRateLimitErrorResetAt(body: agg.failureBody ?? event, headers: headers)
+                                recordRateLimit(accountId: accountId, resetAt: reset, error: message, quotaUpdate: headerQuota)
+                            }
+                            return WarmUpResult(accountId: accountId, email: account.displayEmail, model: model, success: false, statusCode: status, error: message)
+                        }
+                    }
                     if let headerQuota {
                         updateQuota(accountId: accountId, quota: headerQuota)
                     }
@@ -1604,8 +1650,10 @@ public final class CodexAuthStore: @unchecked Sendable {
                   let tokens = entry["tokens"] as? [String: Any], let access = tokens["access_token"] as? String else { continue }
             plans[access] = plan
         }
-        lock.lock()
-        defer { lock.unlock() }
+        return try withStoreLock { try importAccountsLocked(parsed, plans: plans) }
+    }
+
+    private func importAccountsLocked(_ parsed: [CodexAuthData], plans: [String: String]) throws -> [CodexAccount] {
         var db = loadOrMigrateDatabaseLocked()
         var ids = Set<String>()
         for auth in parsed {
@@ -1623,14 +1671,24 @@ public final class CodexAuthStore: @unchecked Sendable {
         return db.accounts.filter { ids.contains($0.id) }
     }
 
-    // MARK: - Persistence Internals (called under `lock`)
+    // MARK: - Persistence Internals (called under `withStoreLock`)
+
+    private static func readRegularFileData(at url: URL) throws -> Data {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { throw CocoaError(.fileReadNoSuchFile) }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
+        return try Data(contentsOf: url)
+    }
 
     private var backupAccountsFileURL: URL {
         accountsFileURL.deletingPathExtension().appendingPathExtension("backup.json")
     }
 
     private func loadOrMigrateDatabaseLocked() -> CodexAccountsDatabase {
-        if let data = try? Data(contentsOf: accountsFileURL),
+        if let data = try? Self.readRegularFileData(at: accountsFileURL),
            var db = try? JSONDecoder().decode(CodexAccountsDatabase.self, from: data) {
             if db.activeAccountId == nil || !db.accounts.contains(where: { $0.id == db.activeAccountId }) {
                 db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id ?? db.accounts.first?.id
@@ -1638,9 +1696,8 @@ public final class CodexAuthStore: @unchecked Sendable {
             return db
         }
         // Fallback to rolling backup if primary file was ever truncated/corrupted
-        if let data = try? Data(contentsOf: backupAccountsFileURL),
-           var db = try? JSONDecoder().decode(CodexAccountsDatabase.self, from: data),
-           !db.accounts.isEmpty {
+        if let data = try? Self.readRegularFileData(at: backupAccountsFileURL),
+           var db = try? JSONDecoder().decode(CodexAccountsDatabase.self, from: data) {
             if db.activeAccountId == nil || !db.accounts.contains(where: { $0.id == db.activeAccountId }) {
                 db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id ?? db.accounts.first?.id
             }
@@ -1680,9 +1737,7 @@ public final class CodexAuthStore: @unchecked Sendable {
     ) -> CodexAccount {
         if let idx = db.accounts.firstIndex(where: { $0.matchesIdentity(of: auth) }) {
             var existing = db.accounts[idx]
-            let isNewerOrFresh = auth.expiresAt >= existing.auth.expiresAt
-                || (existing.auth.refreshToken.isEmpty && !auth.refreshToken.isEmpty)
-            if isNewerOrFresh {
+            if auth.expiresAt >= existing.auth.expiresAt {
                 var merged = auth
                 if merged.refreshToken.isEmpty { merged.refreshToken = existing.auth.refreshToken }
                 if merged.email == nil { merged.email = existing.auth.email }
@@ -1717,7 +1772,7 @@ public final class CodexAuthStore: @unchecked Sendable {
     }
 
     private func readLegacyFileLocked() -> CodexAuthData? {
-        guard let data = try? Data(contentsOf: fileURL),
+        guard let data = try? Self.readRegularFileData(at: fileURL),
               let auth = try? JSONDecoder().decode(CodexAuthData.self, from: data),
               !auth.accessToken.isEmpty else {
             return nil
@@ -1746,15 +1801,21 @@ public final class CodexAuthStore: @unchecked Sendable {
         let data = try enc.encode(db)
         // Never copy a corrupt primary over the last good backup or overwrite it on read failure.
         let existing: Data?
-        do { existing = try Data(contentsOf: accountsFileURL) }
+        do { existing = try Self.readRegularFileData(at: accountsFileURL) }
         catch CocoaError.fileReadNoSuchFile { existing = nil }
+        let decoder = JSONDecoder()
         if let existing {
-            _ = try JSONDecoder().decode(CodexAccountsDatabase.self, from: existing)
-            if !db.accounts.isEmpty {
-                try SystemOps.atomicReplace(path: backupAccountsFileURL.path, data: existing, mode: 0o600)
+            do {
+                _ = try decoder.decode(CodexAccountsDatabase.self, from: existing)
+                if !db.accounts.isEmpty {
+                    try SystemOps.atomicReplace(path: backupAccountsFileURL.path, data: existing, mode: 0o600)
+                }
+            } catch is DecodingError {
+                // The transaction started from the backup. Keep it intact while healing the primary.
+                _ = try decoder.decode(CodexAccountsDatabase.self, from: Self.readRegularFileData(at: backupAccountsFileURL))
             }
         } else if FileManager.default.fileExists(atPath: backupAccountsFileURL.path) {
-            _ = try JSONDecoder().decode(CodexAccountsDatabase.self, from: Data(contentsOf: backupAccountsFileURL))
+            _ = try decoder.decode(CodexAccountsDatabase.self, from: Self.readRegularFileData(at: backupAccountsFileURL))
         }
         try SystemOps.atomicReplace(path: accountsFileURL.path, data: data, mode: 0o600)
     }
@@ -1783,9 +1844,10 @@ public final class CodexAuthStore: @unchecked Sendable {
     /// (even if in 5h responses cooldown, so a Free account never overwrites the paid catalog) and persists the response.
     public func fetchAvailableModels() async throws -> [CatalogModel] {
         let all = loadAccounts().filter { !$0.disabled && !$0.auth.accessToken.isEmpty }
+        let now = Int64(Date().timeIntervalSince1970)
         let pool = all.sorted { a, b in
             if a.tierScore != b.tierScore { return a.tierScore > b.tierScore }
-            if a.isHealthyForUse() != b.isHealthyForUse() { return a.isHealthyForUse() }
+            if a.isHealthyForUse(now: now) != b.isHealthyForUse(now: now) { return a.isHealthyForUse(now: now) }
             return a.displayEmail.localizedCaseInsensitiveCompare(b.displayEmail) == .orderedAscending
         }
         guard !pool.isEmpty else { throw CodexError.notAuthenticated }
@@ -1809,7 +1871,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                     let (data, resp) = try await Self.session.data(for: req)
                     let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                     if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
-                        auth = try await ensureFreshAuth(forAccountId: account.id, forceRefresh: true)
+                        auth = try await ensureFreshAuth(forAccountId: account.id, forceRefresh: true, failedAccessToken: auth.accessToken)
                         continue
                     }
                     guard (200..<300).contains(status) else {
@@ -1828,7 +1890,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                     if hasNonDisabledPaid && account.tierScore < 1000 {
                         let cached = loadCachedModels()
                         if !cached.isEmpty { return cached }
-                        continue
+                        break
                     }
                     if !parsed.isEmpty {
                         try? SystemOps.atomicReplace(path: modelsFileURL.path, data: data, mode: 0o600)
@@ -2095,6 +2157,60 @@ public enum CodexTranslators {
         return deterministicUUID(from: "codex-conv|\(resolvedModel)\0\(systemAnchor)\0\(firstTurnAnchor)")
     }
 
+    private static func normalizeCodexFunctionCallPairing(_ items: [[String: Any]]) -> [[String: Any]] {
+        // Match only preceding calls. Keep images and other messages outside each parallel call/result group.
+        var messages: [[String: Any]] = []
+        var pending: [String: Int] = [:]
+        var outputs: [Int: [String: Any]] = [:]
+        for var item in items {
+            let id = (item["call_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+            switch item["type"] as? String {
+            case "function_call":
+                let callID = id.isEmpty ? "call_idx_\(messages.count)" : id
+                item["call_id"] = callID
+                pending[callID] = messages.count
+                messages.append(item)
+            case "function_call_output":
+                if !id.isEmpty, let index = pending.removeValue(forKey: id) {
+                    item["call_id"] = id
+                    outputs[index] = item
+                    // Retain a boundary between sequential tool rounds until the second pass.
+                    messages.append(item)
+                } else if let text = item["output"] as? String, !text.isEmpty {
+                    messages.append(["type": "message", "role": "user", "content": [["type": "input_text", "text": text]]])
+                }
+            default:
+                messages.append(item)
+            }
+        }
+
+        var result: [[String: Any]] = []
+        var group: [[String: Any]] = []
+        for (index, item) in messages.enumerated() {
+            if item["type"] as? String == "function_call", let id = item["call_id"] as? String {
+                group.append(outputs[index] ?? ["type": "function_call_output", "call_id": id, "output": "Tool execution interrupted"])
+            } else if !group.isEmpty {
+                result.append(contentsOf: group)
+                group.removeAll()
+            }
+            if item["type"] as? String != "function_call_output" { result.append(item) }
+        }
+        result.append(contentsOf: group)
+        if result.isEmpty {
+            result.append(["type": "message", "role": "user", "content": [["type": "input_text", "text": " "]]])
+        }
+        return result
+    }
+
+    private static func normalizedToolSchema(_ raw: Any?) -> [String: Any] {
+        var schema = raw as? [String: Any] ?? [:]
+        if schema["type"] == nil || schema["type"] is NSNull { schema["type"] = "object" }
+        if schema["type"] as? String == "object", !(schema["properties"] is [String: Any]) {
+            schema["properties"] = [String: Any]()
+        }
+        return schema
+    }
+
     public static func anthropicToCodexResponses(
         _ body: [String: Any],
         resolvedModel: String,
@@ -2239,7 +2355,7 @@ public enum CodexTranslators {
                         "output": finalOutput
                     ])
                     if !toolImages.isEmpty {
-                        textBlocks.append(contentsOf: toolImages)
+                        inputItems.append(["type": "message", "role": "user", "content": toolImages])
                     }
                 default:
                     break
@@ -2247,9 +2363,7 @@ public enum CodexTranslators {
             }
             flushMessage()
         }
-        if inputItems.isEmpty {
-            inputItems.append(["type": "message", "role": "user", "content": [["type": "input_text", "text": " "]]])
-        }
+        inputItems = normalizeCodexFunctionCallPairing(inputItems)
 
         let cacheKey = promptCacheKey ?? derivePromptCacheKey(from: body, resolvedModel: resolvedModel)
         var payload: [String: Any] = [
@@ -2265,12 +2379,7 @@ public enum CodexTranslators {
         if let tools = body["tools"] as? [[String: Any]], !tools.isEmpty {
             let codexTools: [[String: Any]] = tools.compactMap { t in
                 guard let name = t["name"] as? String, !name.isEmpty else { return nil }
-                var params: Any = t["input_schema"] ?? ["type": "object", "properties": [String: Any]()]
-                if var schemaDict = params as? [String: Any], schemaDict["type"] == nil {
-                    schemaDict["type"] = "object"
-                    if schemaDict["properties"] == nil { schemaDict["properties"] = [String: Any]() }
-                    params = schemaDict
-                }
+                let params = normalizedToolSchema(t["input_schema"])
                 var out: [String: Any] = [
                     "type": "function",
                     "name": name,
@@ -2405,7 +2514,7 @@ public enum CodexTranslators {
                     let fn = (tc["function"] as? [String: Any]) ?? [:]
                     let argsStr: String
                     if let rawStr = fn["arguments"] as? String {
-                        argsStr = rawStr
+                        argsStr = rawStr.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : rawStr
                     } else if let argsDict = fn["arguments"] as? [String: Any],
                               let d = try? JSONSerialization.data(withJSONObject: argsDict, options: [.sortedKeys, .withoutEscapingSlashes]),
                               let s = String(data: d, encoding: .utf8) {
@@ -2422,9 +2531,7 @@ public enum CodexTranslators {
                 }
             }
         }
-        if inputItems.isEmpty {
-            inputItems.append(["type": "message", "role": "user", "content": [["type": "input_text", "text": " "]]])
-        }
+        inputItems = normalizeCodexFunctionCallPairing(inputItems)
 
         let cacheKey = promptCacheKey ?? derivePromptCacheKey(from: body, resolvedModel: resolvedModel)
         var payload: [String: Any] = [
@@ -2440,12 +2547,7 @@ public enum CodexTranslators {
             let codexTools: [[String: Any]] = tools.compactMap { t in
                 guard let fn = t["function"] as? [String: Any],
                       let name = fn["name"] as? String, !name.isEmpty else { return nil }
-                var params: Any = fn["parameters"] ?? ["type": "object", "properties": [String: Any]()]
-                if var schemaDict = params as? [String: Any], schemaDict["type"] == nil {
-                    schemaDict["type"] = "object"
-                    if schemaDict["properties"] == nil { schemaDict["properties"] = [String: Any]() }
-                    params = schemaDict
-                }
+                let params = normalizedToolSchema(fn["parameters"])
                 var out: [String: Any] = [
                     "type": "function",
                     "name": name,
@@ -2465,6 +2567,54 @@ public enum CodexTranslators {
         return payload
     }
 
+    // MARK: - Shared Codex stream metadata
+
+    private static func readUsage(_ root: [String: Any], input: inout Int, output: inout Int, cached: inout Int) {
+        let response = root["response"] as? [String: Any] ?? root
+        guard let usage = response["usage"] as? [String: Any] else { return }
+        input = (usage["input_tokens"] as? NSNumber)?.intValue ?? input
+        output = (usage["output_tokens"] as? NSNumber)?.intValue ?? output
+        if let details = usage["input_tokens_details"] as? [String: Any],
+           let count = (details["cached_tokens"] as? NSNumber)?.intValue {
+            cached = max(cached, count)
+        }
+    }
+
+    private static func streamFailure(_ root: [String: Any]) -> (message: String, code: String?, error: [String: Any]) {
+        let cancelled = root["type"] as? String == "response.cancelled"
+        let error = ((root["response"] as? [String: Any])?["error"] as? [String: Any])
+            ?? (root["error"] as? [String: Any]) ?? [:]
+        let message = (error["message"] as? String) ?? (root["message"] as? String)
+            ?? (cancelled ? "Codex response cancelled" : "Codex upstream error")
+        let code = (error["code"] as? String) ?? (error["type"] as? String) ?? (root["code"] as? String)
+        return (message, code ?? (cancelled ? "cancelled" : nil), error)
+    }
+
+    private struct ToolIndices {
+        private var itemIds: [String: Int] = [:]
+        private var outputIndices: [Int: Int] = [:]
+
+        mutating func register(_ index: Int, item: [String: Any], root: [String: Any]) {
+            for id in [item["id"], item["call_id"]].compactMap({ $0 as? String }) where !id.isEmpty {
+                itemIds[id] = index
+            }
+            if let output = root["output_index"] as? Int { outputIndices[output] = index }
+        }
+
+        func lookup(_ root: [String: Any], item: [String: Any]? = nil, fallback: Int? = nil) -> Int? {
+            for raw in [item?["id"], item?["call_id"], root["item_id"], root["call_id"]] {
+                if let id = raw as? String, let index = itemIds[id] { return index }
+            }
+            if let output = root["output_index"] as? Int { return outputIndices[output] }
+            return root["item_id"] == nil && root["call_id"] == nil ? fallback : nil
+        }
+    }
+
+    private static func nonblank(_ value: Any?) -> String? {
+        guard let s = value as? String, !s.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        return s
+    }
+
     // MARK: - Codex SSE -> Anthropic SSE
 
     public final class CodexToAnthropicSSEConverter {
@@ -2473,7 +2623,6 @@ public enum CodexTranslators {
             let callId: String
             let name: String
             var bufferedArgs: String = ""
-            var streamedStart: Bool = false
             var emittedArgDelta: Bool = false
             var done: Bool = false
         }
@@ -2490,6 +2639,7 @@ public enum CodexTranslators {
         private var activeTools: [String: ActiveTool] = [:]
         private var activeToolOrder: [String] = []
         private var outputIndexToToolKey: [Int: String] = [:]
+        private var trailingDeltas: [String: [(kind: String, delta: String)]] = [:]
         private var streamingToolKey: String? = nil
         private var stopReasonOverride: String? = nil
         public private(set) var failedErrorMessage: String? = nil
@@ -2505,46 +2655,22 @@ public enum CodexTranslators {
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = root["type"] as? String else { return [] }
             var events: [String] = []
+            readUsage(root, input: &inputTokens, output: &outputTokens, cached: &cachedInputTokens)
 
             switch type {
             case "response.created":
                 let rid = ((root["response"] as? [String: Any])?["id"] as? String) ?? messageId
                 ensureStarted(&events, id: rid)
-            case "response.reasoning_summary_text.delta":
+            case "response.reasoning_summary_text.delta", "response.output_text.delta":
                 if let delta = root["delta"] as? String, !delta.isEmpty {
                     ensureStarted(&events, id: nil)
-                    if openBlockType != "thinking" {
-                        closeCurrent(&events)
-                        openBlockType = "thinking"
-                        events.append(sse("content_block_start", [
-                            "type": "content_block_start",
-                            "index": blockIndex,
-                            "content_block": ["type": "thinking", "thinking": ""]
-                        ]))
+                    let kind = type == "response.output_text.delta" ? "text" : "thinking"
+                    if let key = activeToolOrder.last {
+                        // Anthropic requires contiguous JSON. Queue behind all tools already announced.
+                        trailingDeltas[key, default: []].append((kind, delta))
+                    } else {
+                        emitText(kind: kind, delta: delta, events: &events)
                     }
-                    events.append(sse("content_block_delta", [
-                        "type": "content_block_delta",
-                        "index": blockIndex,
-                        "delta": ["type": "thinking_delta", "thinking": delta]
-                    ]))
-                }
-            case "response.output_text.delta":
-                if let delta = root["delta"] as? String, !delta.isEmpty {
-                    ensureStarted(&events, id: nil)
-                    if openBlockType != "text" {
-                        closeCurrent(&events)
-                        openBlockType = "text"
-                        events.append(sse("content_block_start", [
-                            "type": "content_block_start",
-                            "index": blockIndex,
-                            "content_block": ["type": "text", "text": ""]
-                        ]))
-                    }
-                    events.append(sse("content_block_delta", [
-                        "type": "content_block_delta",
-                        "index": blockIndex,
-                        "delta": ["type": "text_delta", "text": delta]
-                    ]))
                 }
             case "response.output_item.added":
                 if let item = root["item"] as? [String: Any], (item["type"] as? String) == "function_call" {
@@ -2559,17 +2685,15 @@ public enum CodexTranslators {
                         activeToolOrder.append(key)
                     }
                     if let outIdx { outputIndexToToolKey[outIdx] = key }
-                    if streamingToolKey == nil {
-                        openToolStream(key: key, events: &events)
-                    }
+                    if streamingToolKey == nil { drainReadyTools(&events) }
                 }
             case "response.function_call_arguments.delta":
                 if let delta = root["delta"] as? String, !delta.isEmpty {
                     let outIdx = (root["output_index"] as? NSNumber)?.intValue
-                    let resolvedKey: String? = (root["item_id"] as? String).flatMap { activeTools[$0] != nil ? $0 : nil }
+                    let resolvedKey = (root["item_id"] as? String).flatMap(activeToolKey)
                         ?? outIdx.flatMap { outputIndexToToolKey[$0] }
-                        ?? streamingToolKey
-                    guard let key = resolvedKey, var tool = activeTools[key] else { return events }
+                        ?? (root["item_id"] == nil && root["output_index"] == nil ? streamingToolKey : nil)
+                    guard let key = resolvedKey, var tool = activeTools[key], !tool.done else { return events }
                     if streamingToolKey == key && openBlockType == "tool_use" {
                         tool.emittedArgDelta = true
                         activeTools[key] = tool
@@ -2588,8 +2712,8 @@ public enum CodexTranslators {
                     ensureStarted(&events, id: nil)
                     hasToolUse = true
                     let outIdx = (root["output_index"] as? NSNumber)?.intValue
-                    let itemKey = (item["id"] as? String).flatMap { activeTools[$0] != nil ? $0 : nil }
-                        ?? (item["call_id"] as? String).flatMap { activeTools[$0] != nil ? $0 : nil }
+                    let itemKey = (item["id"] as? String).flatMap(activeToolKey)
+                        ?? (item["call_id"] as? String).flatMap(activeToolKey)
                         ?? outIdx.flatMap { outputIndexToToolKey[$0] }
                     let key: String
                     if let existingKey = itemKey {
@@ -2605,7 +2729,7 @@ public enum CodexTranslators {
                     }
                     guard var tool = activeTools[key] else { return events }
                     tool.done = true
-                    let inlineArgs = (item["arguments"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "{}"
+                    let inlineArgs = nonblank(item["arguments"]) ?? "{}"
                     if streamingToolKey == key && openBlockType == "tool_use" {
                         if !tool.emittedArgDelta {
                             let payload = tool.bufferedArgs.isEmpty ? inlineArgs : tool.bufferedArgs
@@ -2620,6 +2744,7 @@ public enum CodexTranslators {
                         activeToolOrder.removeAll { $0 == key }
                         streamingToolKey = nil
                         closeCurrent(&events)
+                        flushTrailingDeltas(after: key, events: &events)
                         drainReadyTools(&events)
                     } else {
                         if tool.bufferedArgs.isEmpty {
@@ -2632,44 +2757,23 @@ public enum CodexTranslators {
                     }
                 }
             case "response.incomplete":
-                if let resp = root["response"] as? [String: Any] {
-                    if let details = resp["incomplete_details"] as? [String: Any],
-                       (details["reason"] as? String) == "max_output_tokens" {
-                        stopReasonOverride = "max_tokens"
-                    }
-                    if let usage = resp["usage"] as? [String: Any] {
-                        inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
-                        outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
-                        if let inDetails = usage["input_tokens_details"] as? [String: Any],
-                           let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
-                            cachedInputTokens = max(cachedInputTokens, ct)
-                        }
-                    }
+                if let resp = root["response"] as? [String: Any], let details = resp["incomplete_details"] as? [String: Any] {
+                    if details["reason"] as? String == "max_output_tokens" { stopReasonOverride = "max_tokens" }
+                    if details["reason"] as? String == "content_filter" { stopReasonOverride = "refusal" }
                 }
-            case "response.failed", "error":
-                let errObj = ((root["response"] as? [String: Any])?["error"] as? [String: Any])
-                    ?? (root["error"] as? [String: Any])
-                let msg = (errObj?["message"] as? String) ?? (root["message"] as? String) ?? "Codex upstream error"
-                failedErrorMessage = msg
-                failedErrorCode = (errObj?["code"] as? String) ?? (errObj?["type"] as? String)
+            case "response.cancelled", "response.failed", "error":
+                let failure = streamFailure(root)
+                failedErrorMessage = failure.message
+                failedErrorCode = failure.code
+                trailingDeltas.removeAll()
                 streamingToolKey = nil
                 activeTools.removeAll()
                 activeToolOrder.removeAll()
                 closeCurrent(&events)
                 events.append(sse("error", [
                     "type": "error",
-                    "error": ["type": "api_error", "message": msg]
+                    "error": ["type": "api_error", "message": failure.message]
                 ]))
-            case "response.completed":
-                if let resp = root["response"] as? [String: Any],
-                   let usage = resp["usage"] as? [String: Any] {
-                    inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
-                    outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
-                    if let inDetails = usage["input_tokens_details"] as? [String: Any],
-                       let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
-                        cachedInputTokens = max(cachedInputTokens, ct)
-                    }
-                }
             default:
                 break
             }
@@ -2693,13 +2797,13 @@ public enum CodexTranslators {
                 activeToolOrder.removeAll { $0 == activeKey }
                 streamingToolKey = nil
                 closeCurrent(&events)
-            } else {
-                closeCurrent(&events)
+                flushTrailingDeltas(after: activeKey, events: &events)
             }
             for key in activeToolOrder {
                 guard let tool = activeTools[key] else { continue }
                 emitBufferedTool(tool, events: &events)
             }
+            closeCurrent(&events)
             activeTools.removeAll()
             activeToolOrder.removeAll()
 
@@ -2720,12 +2824,37 @@ public enum CodexTranslators {
             return events
         }
 
+        private func activeToolKey(_ id: String) -> String? {
+            if activeTools[id] != nil { return id }
+            return activeToolOrder.first { activeTools[$0]?.callId == id }
+        }
+
+        private func emitText(kind: String, delta: String, events: inout [String]) {
+            if openBlockType != kind {
+                closeCurrent(&events)
+                openBlockType = kind
+                events.append(sse("content_block_start", [
+                    "type": "content_block_start", "index": blockIndex,
+                    "content_block": ["type": kind, kind: ""]
+                ]))
+            }
+            events.append(sse("content_block_delta", [
+                "type": "content_block_delta", "index": blockIndex,
+                "delta": ["type": "\(kind)_delta", kind: delta]
+            ]))
+        }
+
+        private func flushTrailingDeltas(after key: String, events: inout [String]) {
+            for part in trailingDeltas.removeValue(forKey: key) ?? [] {
+                emitText(kind: part.kind, delta: part.delta, events: &events)
+            }
+        }
+
         private func openToolStream(key: String, events: inout [String]) {
             guard var tool = activeTools[key] else { return }
             closeCurrent(&events)
             openBlockType = "tool_use"
             streamingToolKey = key
-            tool.streamedStart = true
             events.append(sse("content_block_start", [
                 "type": "content_block_start",
                 "index": blockIndex,
@@ -2758,6 +2887,7 @@ public enum CodexTranslators {
             ]))
             events.append(sse("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
             blockIndex += 1
+            flushTrailingDeltas(after: tool.key, events: &events)
         }
 
         private func drainReadyTools(_ events: inout [String]) {
@@ -2793,11 +2923,6 @@ public enum CodexTranslators {
 
         private func closeCurrent(_ events: inout [String]) {
             if openBlockType != nil {
-                if openBlockType == "tool_use", let activeKey = streamingToolKey {
-                    activeTools.removeValue(forKey: activeKey)
-                    activeToolOrder.removeAll { $0 == activeKey }
-                    streamingToolKey = nil
-                }
                 events.append(sse("content_block_stop", ["type": "content_block_stop", "index": blockIndex]))
                 blockIndex += 1
                 openBlockType = nil
@@ -2819,8 +2944,7 @@ public enum CodexTranslators {
         private var sentRole = false
         private var toolIndex = -1
         private var hasToolUse = false
-        private var itemIdToToolIndex: [String: Int] = [:]
-        private var outputIndexToToolIndex: [Int: Int] = [:]
+        private var toolIndices = ToolIndices()
         private var toolIndicesWithArgDelta: Set<Int> = []
         private var finishReasonOverride: String? = nil
         public private(set) var failedErrorMessage: String? = nil
@@ -2840,6 +2964,7 @@ public enum CodexTranslators {
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = root["type"] as? String else { return [] }
 
+            readUsage(root, input: &inputTokens, output: &outputTokens, cached: &cachedInputTokens)
             switch type {
             case "response.reasoning_summary_text.delta":
                 guard let delta = root["delta"] as? String, !delta.isEmpty else { return [] }
@@ -2851,87 +2976,45 @@ public enum CodexTranslators {
                 var d: [String: Any] = ["content": delta]
                 if !sentRole { d["role"] = "assistant"; sentRole = true }
                 return [chunk(delta: d, finishReason: nil)]
-            case "response.output_item.added":
+            case "response.output_item.added", "response.output_item.done":
                 guard let item = root["item"] as? [String: Any], (item["type"] as? String) == "function_call" else { return [] }
+                let done = type == "response.output_item.done"
+                let inlineArgs = nonblank(item["arguments"]) ?? "{}"
+                if let index = toolIndices.lookup(root, item: item) {
+                    toolIndices.register(index, item: item, root: root)
+                    guard done, toolIndicesWithArgDelta.insert(index).inserted else { return [] }
+                    return [argumentChunk(index: index, arguments: inlineArgs)]
+                }
                 hasToolUse = true
                 toolIndex += 1
-                if let itemId = (item["id"] as? String) ?? (item["call_id"] as? String) {
-                    itemIdToToolIndex[itemId] = toolIndex
-                }
-                if let outIdx = (root["output_index"] as? NSNumber)?.intValue {
-                    outputIndexToToolIndex[outIdx] = toolIndex
-                }
+                toolIndices.register(toolIndex, item: item, root: root)
+                if done { toolIndicesWithArgDelta.insert(toolIndex) }
                 var d: [String: Any] = [
                     "tool_calls": [[
                         "index": toolIndex,
-                        "id": (item["call_id"] as? String) ?? (item["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))",
+                        "id": nonblank(item["call_id"]) ?? nonblank(item["id"]) ?? "call_\(UUID().uuidString.prefix(12))",
                         "type": "function",
-                        "function": ["name": (item["name"] as? String) ?? "tool", "arguments": ""]
+                        "function": ["name": (item["name"] as? String) ?? "tool", "arguments": done ? inlineArgs : ""]
                     ]]
                 ]
                 if !sentRole { d["role"] = "assistant"; sentRole = true }
                 return [chunk(delta: d, finishReason: nil)]
             case "response.function_call_arguments.delta":
                 guard let delta = root["delta"] as? String, !delta.isEmpty else { return [] }
-                let resolvedIdx: Int
-                if let itemId = root["item_id"] as? String, let mapped = itemIdToToolIndex[itemId] {
-                    resolvedIdx = mapped
-                } else if let outIdx = (root["output_index"] as? NSNumber)?.intValue, let mapped = outputIndexToToolIndex[outIdx] {
-                    resolvedIdx = mapped
-                } else {
-                    resolvedIdx = toolIndex
-                }
-                guard resolvedIdx >= 0 else { return [] }
-                toolIndicesWithArgDelta.insert(resolvedIdx)
-                return [chunk(delta: ["tool_calls": [["index": resolvedIdx, "function": ["arguments": delta]]]], finishReason: nil)]
-            case "response.output_item.done":
-                guard let item = root["item"] as? [String: Any], (item["type"] as? String) == "function_call" else { return [] }
-                let resolvedIdx: Int
-                if let itemId = (item["id"] as? String) ?? (item["call_id"] as? String), let mapped = itemIdToToolIndex[itemId] {
-                    resolvedIdx = mapped
-                } else if let outIdx = (root["output_index"] as? NSNumber)?.intValue, let mapped = outputIndexToToolIndex[outIdx] {
-                    resolvedIdx = mapped
-                } else {
-                    resolvedIdx = toolIndex
-                }
-                guard resolvedIdx >= 0, !toolIndicesWithArgDelta.contains(resolvedIdx) else { return [] }
-                let inlineArgs = (item["arguments"] as? String).flatMap { $0.isEmpty ? nil : $0 } ?? "{}"
-                toolIndicesWithArgDelta.insert(resolvedIdx)
-                return [chunk(delta: ["tool_calls": [["index": resolvedIdx, "function": ["arguments": inlineArgs]]]], finishReason: nil)]
+                guard let index = toolIndices.lookup(root, fallback: toolIndex), index >= 0 else { return [] }
+                toolIndicesWithArgDelta.insert(index)
+                return [argumentChunk(index: index, arguments: delta)]
             case "response.incomplete":
-                if let resp = root["response"] as? [String: Any] {
-                    if let details = resp["incomplete_details"] as? [String: Any],
-                       (details["reason"] as? String) == "max_output_tokens" {
-                        finishReasonOverride = "length"
-                    }
-                    if let usage = resp["usage"] as? [String: Any] {
-                        inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
-                        outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
-                        if let inDetails = usage["input_tokens_details"] as? [String: Any],
-                           let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
-                            cachedInputTokens = max(cachedInputTokens, ct)
-                        }
-                    }
+                if let resp = root["response"] as? [String: Any], let details = resp["incomplete_details"] as? [String: Any] {
+                    if details["reason"] as? String == "max_output_tokens" { finishReasonOverride = "length" }
+                    if details["reason"] as? String == "content_filter" { finishReasonOverride = "content_filter" }
                 }
                 return []
-            case "response.completed":
-                if let resp = root["response"] as? [String: Any],
-                   let usage = resp["usage"] as? [String: Any] {
-                    inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
-                    outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
-                    if let inDetails = usage["input_tokens_details"] as? [String: Any],
-                       let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
-                        cachedInputTokens = max(cachedInputTokens, ct)
-                    }
-                }
-                return []
-            case "response.failed", "error":
-                let errObj = ((root["response"] as? [String: Any])?["error"] as? [String: Any])
-                    ?? (root["error"] as? [String: Any])
-                let msg = (errObj?["message"] as? String) ?? (root["message"] as? String) ?? "Codex upstream error"
-                failedErrorMessage = msg
-                failedErrorCode = (errObj?["code"] as? String) ?? (errObj?["type"] as? String)
-                let payload: [String: Any] = ["error": ["message": msg, "type": "proxy_error"]]
+            case "response.cancelled", "response.failed", "error":
+                let failure = streamFailure(root)
+                failedErrorMessage = failure.message
+                failedErrorCode = failure.code
+                let payload: [String: Any] = ["error": ["message": failure.message, "type": "proxy_error"]]
                 let d = (try? JSONSerialization.data(withJSONObject: payload)) ?? Data("{}".utf8)
                 return ["data: \(String(data: d, encoding: .utf8) ?? "{}")\n\n", "data: [DONE]\n\n"]
             default:
@@ -2944,7 +3027,13 @@ public enum CodexTranslators {
             let reason = finishReasonOverride ?? (hasToolUse ? "tool_calls" : "stop")
             var finishDelta: [String: Any] = [:]
             if !sentRole { finishDelta["role"] = "assistant"; sentRole = true }
-            var out = [chunk(delta: finishDelta, finishReason: reason)]
+            var out: [String] = []
+            if toolIndex >= 0 {
+                for index in 0...toolIndex where !toolIndicesWithArgDelta.contains(index) {
+                    out.append(argumentChunk(index: index, arguments: "{}"))
+                }
+            }
+            out.append(chunk(delta: finishDelta, finishReason: reason))
             if inputTokens > 0 || outputTokens > 0 {
                 var usageObj: [String: Any] = [
                     "prompt_tokens": inputTokens,
@@ -2969,6 +3058,10 @@ public enum CodexTranslators {
             return out
         }
 
+        private func argumentChunk(index: Int, arguments: String) -> String {
+            chunk(delta: ["tool_calls": [["index": index, "function": ["arguments": arguments]]]], finishReason: nil)
+        }
+
         private func chunk(delta: [String: Any], finishReason: String?) -> String {
             let frVal: Any = finishReason ?? NSNull()
             let payload: [String: Any] = [
@@ -2990,18 +3083,23 @@ public enum CodexTranslators {
         private var textParts: [String] = []
         private var thoughtParts: [String] = []
         private var toolCalls: [(id: String, name: String, arguments: String)] = []
+        private var toolIndices = ToolIndices()
+        private var finalizedTools = Set<Int>()
         private var inputTokens = 0
         private var outputTokens = 0
         private var cachedInputTokens = 0
-        private var hitMaxOutputTokens = false
+        private var incompleteReason: String?
+        fileprivate private(set) var failureBody: Data?
         public private(set) var failedErrorMessage: String? = nil
         public private(set) var failedErrorCode: String? = nil
 
         public init() {}
 
         public func processEvent(_ data: Data) {
+            if failedErrorMessage != nil { return }
             guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
                   let type = root["type"] as? String else { return }
+            readUsage(root, input: &inputTokens, output: &outputTokens, cached: &cachedInputTokens)
 
             switch type {
             case "response.created":
@@ -3012,37 +3110,31 @@ public enum CodexTranslators {
                 if let d = root["delta"] as? String { thoughtParts.append(d) }
             case "response.output_text.delta":
                 if let d = root["delta"] as? String { textParts.append(d) }
-            case "response.output_item.done":
-                if let item = root["item"] as? [String: Any], (item["type"] as? String) == "function_call" {
-                    let cid = (item["call_id"] as? String) ?? (item["id"] as? String) ?? "call_\(UUID().uuidString.prefix(12))"
-                    let name = (item["name"] as? String) ?? "tool"
-                    let rawArgs = (item["arguments"] as? String) ?? ""
-                    let args = rawArgs.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty ? "{}" : rawArgs
-                    toolCalls.append((cid, name, args))
+            case "response.output_item.added", "response.output_item.done":
+                guard let item = root["item"] as? [String: Any], item["type"] as? String == "function_call" else { return }
+                let index = toolIndices.lookup(root, item: item) ?? toolCalls.count
+                if index == toolCalls.count {
+                    let id = nonblank(item["call_id"]) ?? nonblank(item["id"]) ?? "call_\(UUID().uuidString.prefix(12))"
+                    toolCalls.append((id, "tool", ""))
                 }
-            case "response.completed", "response.incomplete":
-                if let resp = root["response"] as? [String: Any] {
-                    if type == "response.incomplete",
-                       let details = resp["incomplete_details"] as? [String: Any],
-                       (details["reason"] as? String) == "max_output_tokens" {
-                        hitMaxOutputTokens = true
-                    }
-                    if let usage = resp["usage"] as? [String: Any] {
-                        inputTokens = (usage["input_tokens"] as? NSNumber)?.intValue ?? inputTokens
-                        outputTokens = (usage["output_tokens"] as? NSNumber)?.intValue ?? outputTokens
-                        if let inDetails = usage["input_tokens_details"] as? [String: Any],
-                           let ct = (inDetails["cached_tokens"] as? NSNumber)?.intValue, ct > 0 {
-                            cachedInputTokens = max(cachedInputTokens, ct)
-                        }
-                    }
-                }
-            case "response.failed", "error":
-                let errObj = ((root["response"] as? [String: Any])?["error"] as? [String: Any])
-                    ?? (root["error"] as? [String: Any])
-                failedErrorMessage = (errObj?["message"] as? String)
-                    ?? (root["message"] as? String)
-                    ?? "Codex upstream error"
-                failedErrorCode = (errObj?["code"] as? String) ?? (errObj?["type"] as? String)
+                toolIndices.register(index, item: item, root: root)
+                if let id = nonblank(item["call_id"]) { toolCalls[index].id = id }
+                if let name = nonblank(item["name"]) { toolCalls[index].name = name }
+                if let args = nonblank(item["arguments"]) { toolCalls[index].arguments = args }
+                if type == "response.output_item.done" { finalizedTools.insert(index) }
+            case "response.function_call_arguments.delta":
+                guard let delta = root["delta"] as? String,
+                      let index = toolIndices.lookup(root, fallback: toolCalls.indices.last),
+                      !finalizedTools.contains(index) else { return }
+                toolCalls[index].arguments += delta
+            case "response.incomplete":
+                let response = root["response"] as? [String: Any]
+                incompleteReason = (response?["incomplete_details"] as? [String: Any])?["reason"] as? String
+            case "response.cancelled", "response.failed", "error":
+                let failure = streamFailure(root)
+                failedErrorMessage = failure.message
+                failedErrorCode = failure.code
+                failureBody = failure.error.isEmpty ? data : try? JSONSerialization.data(withJSONObject: failure.error)
             default:
                 break
             }
@@ -3072,7 +3164,8 @@ public enum CodexTranslators {
                 "role": "assistant",
                 "model": requestedModel,
                 "content": blocks,
-                "stop_reason": hitMaxOutputTokens ? "max_tokens" : (toolCalls.isEmpty ? "end_turn" : "tool_use"),
+                "stop_reason": incompleteReason == "content_filter" ? "refusal" :
+                    (incompleteReason == "max_output_tokens" ? "max_tokens" : (toolCalls.isEmpty ? "end_turn" : "tool_use")),
                 "stop_sequence": NSNull(),
                 "usage": usageDict
             ]
@@ -3090,7 +3183,7 @@ public enum CodexTranslators {
                     [
                         "id": tc.id,
                         "type": "function",
-                        "function": ["name": tc.name, "arguments": tc.arguments]
+                        "function": ["name": tc.name, "arguments": nonblank(tc.arguments) ?? "{}"]
                     ]
                 }
             }
@@ -3110,7 +3203,8 @@ public enum CodexTranslators {
                 "choices": [[
                     "index": 0,
                     "message": msg,
-                    "finish_reason": hitMaxOutputTokens ? "length" : (toolCalls.isEmpty ? "stop" : "tool_calls")
+                    "finish_reason": incompleteReason == "content_filter" ? "content_filter" :
+                        (incompleteReason == "max_output_tokens" ? "length" : (toolCalls.isEmpty ? "stop" : "tool_calls"))
                 ]],
                 "usage": usageObj
             ]

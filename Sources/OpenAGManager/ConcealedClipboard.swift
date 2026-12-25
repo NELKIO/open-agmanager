@@ -5,8 +5,14 @@ extension NSPasteboard {
     @MainActor func copyConcealed(_ value: String) {
         let item = NSPasteboardItem()
         item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.ConcealedType"))
+        item.setData(Data(), forType: NSPasteboard.PasteboardType("org.nspasteboard.TransientType"))
         item.setString(value, forType: .string)
-        clearContents()
-        writeObjects([item])
+        _ = prepareForNewContents(with: .currentHostOnly)
+        guard writeObjects([item]) else { return }
+        let writtenCount = changeCount
+        DispatchQueue.main.asyncAfter(deadline: .now() + 90) {
+            guard self.changeCount == writtenCount else { return }
+            _ = self.prepareForNewContents(with: .currentHostOnly)
+        }
     }
 }

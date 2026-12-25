@@ -119,6 +119,16 @@ private func restoreTokenFile(_ url: URL, original: Data?, selected: ManagedAcco
     }
 }
 
+private func credentialExpiry(_ json: String) -> Int64 {
+    guard let root = try? JSONSerialization.jsonObject(with: Data(json.utf8)) as? [String: Any] else { return 0 }
+    let token = root["token"] as? [String: Any] ?? root
+    if let expiry = token["expiry"] as? String, let date = QuotaFormatting.parseISO8601(expiry) {
+        return Int64(date.timeIntervalSince1970)
+    }
+    let expiry = token["expiry_date"] as? Int64 ?? 0
+    return expiry > 10_000_000_000 ? expiry / 1000 : expiry
+}
+
 private func resolveRealAgyPath() -> String? {
     let fm = FileManager.default
     if let envPath = ProcessInfo.processInfo.environment["OPENAG_AGY_PATH"],
@@ -291,14 +301,15 @@ private func runIsolatedAgy(
     }
 
     let monitorLogURL = tempLogURL ?? userProvidedLog.map { URL(fileURLWithPath: $0) }
-    let logTailer = monitorLogURL.map { CLILogFileTailer(url: $0, startAtEnd: userProvidedLog != nil) }
+    var logTailer: CLILogFileTailer?
     let myPID = getpid()
 
     // Only the handshake holds the global credential lock. Keep rollback data in memory.
     var targetAccount: ManagedAccount?
     var originalKeychain: String?
     var originalFile: Data?
-    var originalRefreshToken: String?
+    var launchGlobalOwner: CLICredentialStore.GlobalOwner?
+    var originalWasLeased = false
     var spawnedPID: pid_t = -1
     var authenticatedEmail: String? = nil
     var conversationId: String? = nil
@@ -309,14 +320,15 @@ private func runIsolatedAgy(
     // Detect if agy-pool currently owns the foreground controlling TTY so interactive `agy-pool run`
     // can hand terminal control to the isolated child process group without freezing on SIGTTIN/SIGTTOU.
     let myPgrp = getpgrp()
-    let hasControllingTTY = (isatty(STDIN_FILENO) == 1)
-    let origFgPgrp: pid_t = hasControllingTTY ? tcgetpgrp(STDIN_FILENO) : -1
-    let ownsForegroundTTY = hasControllingTTY && origFgPgrp > 0 && origFgPgrp == myPgrp
+    let interactive = !CLIWrapperArgBuilder.shouldPassthrough(args: agyArgs, isTTY: true, env: [:])
     var transferredTTY = false
 
     func restoreForegroundTTYIfNeeded() {
-        if transferredTTY && origFgPgrp > 0 {
-            _ = tcsetpgrp(STDIN_FILENO, origFgPgrp)
+        if transferredTTY {
+            let foreground = tcgetpgrp(STDIN_FILENO)
+            if foreground == spawnedPID || foreground == 0 {
+                _ = tcsetpgrp(STDIN_FILENO, myPgrp)
+            }
             transferredTTY = false
         }
     }
@@ -355,8 +367,14 @@ private func runIsolatedAgy(
         // nil means a verified missing item, never a read or validation failure.
         let original = try CLICredentialStore.snapshotKeychainSecret()
         originalKeychain = original
-        originalRefreshToken = try original.map { raw in
-            try CLICredentialStore.parseCredentialPayload(CLICredentialStore.decodeGoKeyringValue(raw)).refreshToken
+        launchGlobalOwner = try CLICredentialStore.readGlobalOwnerLocked()
+        if let original, let owner = launchGlobalOwner {
+            // A sibling may have refreshed its pooled token before we acquired the lock.
+            let json = try CLICredentialStore.decodeGoKeyringValue(original)
+            let token = try CLICredentialStore.parseCredentialPayload(json).refreshToken
+            originalWasLeased = token != owner.refreshToken && liveAccounts.contains {
+                $0.token.refreshToken == token && liveCounts[$0.id, default: 0] > 0
+            }
         }
         originalFile = try tokenFileData(tokenFileURL)
         let staged = CLICredentialStore.encodeGoKeyringValue(try CLICredentialStore.buildKeyringJSONPayload(token: selected.token))
@@ -438,8 +456,13 @@ private func runIsolatedAgy(
         sigaddset(&defSignals, SIGHUP)
         sigaddset(&defSignals, SIGTTOU)
         sigaddset(&defSignals, SIGTTIN)
+        sigaddset(&defSignals, SIGTSTP)
+        let ownsForegroundTTY = isatty(STDIN_FILENO) == 1 && tcgetpgrp(STDIN_FILENO) == myPgrp
+        let handOffTTY = interactive && ownsForegroundTTY
+        var flags = Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF)
+        if handOffTTY { flags |= Int16(POSIX_SPAWN_START_SUSPENDED) }
         guard posix_spawnattr_setsigdefault(&attr, &defSignals) == 0,
-              posix_spawnattr_setflags(&attr, Int16(POSIX_SPAWN_SETPGROUP | POSIX_SPAWN_SETSIGDEF)) == 0,
+              posix_spawnattr_setflags(&attr, flags) == 0,
               posix_spawnattr_setpgroup(&attr, 0) == 0 else {
             setupError = (127, "agy-pool: failed to configure an isolated process group")
             return
@@ -450,6 +473,7 @@ private func runIsolatedAgy(
         cArgs.append(nil)
 
         var pid: pid_t = -1
+        logTailer = monitorLogURL.map { CLILogFileTailer(url: $0, startAtEnd: true) }
         let rc = posix_spawn(&pid, realAgyPath, nil, &attr, &cArgs, environ)
         for ptr in cArgs { if let ptr { free(ptr) } }
 
@@ -459,8 +483,13 @@ private func runIsolatedAgy(
         }
 
         spawnedPID = pid
-        if ownsForegroundTTY && tcsetpgrp(STDIN_FILENO, spawnedPID) == 0 {
+        if handOffTTY {
+            guard tcgetpgrp(STDIN_FILENO) == myPgrp, tcsetpgrp(STDIN_FILENO, spawnedPID) == 0 else {
+                setupError = (1, "agy-pool: failed to transfer foreground terminal")
+                return
+            }
             transferredTTY = true
+            _ = kill(spawnedPID, SIGCONT)
         }
         let handshakeDeadline = DispatchTime.now() + 6.0
         while DispatchTime.now() < handshakeDeadline {
@@ -530,11 +559,15 @@ private func runIsolatedAgy(
             if w == spawnedPID {
                 if waitStatusIsStopped(status) {
                     let stopSig = waitStatusStopSignal(status)
-                    if stopSig == SIGTSTP && transferredTTY {
-                        // Support Ctrl+Z suspend/resume cleanly while keeping terminal ownership consistent
+                    if stopSig == SIGTSTP || stopSig == SIGTTIN || stopSig == SIGTTOU {
                         restoreForegroundTTYIfNeeded()
-                        raise(SIGSTOP)
-                        if ownsForegroundTTY && tcsetpgrp(STDIN_FILENO, spawnedPID) == 0 {
+                        signal(SIGTSTP, SIG_DFL)
+                        _ = kill(0, SIGTSTP)
+                        if gReceivedSignal != 0 {
+                            cancelAndReap(spawnedPID, signal: gReceivedSignal)
+                            break
+                        }
+                        if interactive && tcgetpgrp(STDIN_FILENO) == myPgrp && tcsetpgrp(STDIN_FILENO, spawnedPID) == 0 {
                             transferredTTY = true
                         }
                         _ = kill(-spawnedPID, SIGCONT)
@@ -557,21 +590,36 @@ private func runIsolatedAgy(
     do {
         try CLICredentialStore.withKeychainLock {
             AGYPoolLeaseStore.unregister(pid: myPID)
-            // Long runs may refresh the local token (and overwrite Keychain). Never undo a subsequent explicit global switch.
-            let decoded = try CLICredentialStore.snapshotKeychainSecret().map(CLICredentialStore.decodeGoKeyringValue)
-            let current = try decoded.map(CLICredentialStore.parseCredentialPayload)
-            if current?.refreshToken == chosenAccount.token.refreshToken
-                && chosenAccount.token.refreshToken != originalRefreshToken
-                && AGYPoolLeaseStore.activeCounts()[chosenAccount.id, default: 0] == 0 {
-                let latestLastUsed = store.load().accounts.first(where: { $0.id == chosenAccount.id })?.lastUsed ?? 0
-                if latestLastUsed <= launchLastUsed {
-                    try CLICredentialStore.restoreKeychainSecret(originalKeychain)
-                    try restoreTokenFile(tokenFileURL, original: originalFile, selected: chosenAccount)
-                }
-            } else if current?.refreshToken != chosenAccount.token.refreshToken {
-                let expected = current?.refreshToken == originalRefreshToken ? originalFile : decoded.map { Data($0.utf8) }
-                try restoreTokenFile(tokenFileURL, original: expected, selected: chosenAccount)
+            // A different Keychain identity may be an external login. Never touch either destination then.
+            let accounts = try store.loadChecked().accounts
+            let globalOwner = try CLICredentialStore.readGlobalOwnerLocked()
+            let selectedToken = chosenAccount.token.refreshToken
+            guard globalOwner?.refreshToken != selectedToken,
+                  AGYPoolLeaseStore.activeCounts()[chosenAccount.id, default: 0] == 0,
+                  let current = try CLICredentialStore.snapshotKeychainSecret(),
+                  try CLICredentialStore.parseCredentialPayload(CLICredentialStore.decodeGoKeyringValue(current)).refreshToken == selectedToken
+            else { return }
+
+            let restoreOwner = originalWasLeased || globalOwner?.generation != launchGlobalOwner?.generation
+            let originalJSON = try originalKeychain.map(CLICredentialStore.decodeGoKeyringValue)
+            let original = try originalJSON.map(CLICredentialStore.parseCredentialPayload)
+            let target = restoreOwner ? globalOwner?.refreshToken : original?.refreshToken
+            guard target != selectedToken else { return }
+            let freshest = accounts.lazy.map(\.token).filter { $0.refreshToken == target && !$0.accessToken.isEmpty }
+                .max { $0.normalizedExpiryTimestamp < $1.normalizedExpiryTimestamp }
+            var secret = originalKeychain
+            var file = originalFile
+            if let freshest, restoreOwner || original?.accessToken?.isEmpty != false
+                || freshest.normalizedExpiryTimestamp > (originalJSON.map(credentialExpiry) ?? 0) {
+                let json = try CLICredentialStore.buildKeyringJSONPayload(token: freshest)
+                secret = CLICredentialStore.encodeGoKeyringValue(json)
+                if restoreOwner || file != nil { file = Data(json.utf8) }
+            } else if restoreOwner {
+                // The new global account is missing or unreadable; never replay launch-time credentials.
+                throw CLICredentialError.securityFailed("Cannot resolve current CLI owner")
             }
+            try CLICredentialStore.restoreKeychainSecret(secret)
+            try restoreTokenFile(tokenFileURL, original: file, selected: chosenAccount)
         }
     } catch {
         fputs("agy-pool: post-exit credential check failed; verify the active CLI login\n", stderr)

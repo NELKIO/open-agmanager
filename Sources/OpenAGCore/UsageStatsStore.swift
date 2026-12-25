@@ -1,5 +1,11 @@
 import Foundation
 
+/// Usage counts and durations are nonnegative, including when decoded from disk.
+private func satAdd(_ a: Int, _ b: Int) -> Int {
+    let (sum, overflow) = a.addingReportingOverflow(b)
+    return overflow ? Int.max : sum
+}
+
 // MARK: - Usage Telemetry Event
 
 public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
@@ -90,8 +96,8 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
     }
 
-    public var totalTokens: Int { inputTokens + outputTokens }
-    public var uncachedInputTokens: Int { max(0, inputTokens - cacheReadTokens - cacheWriteTokens) }
+    public var totalTokens: Int { satAdd(inputTokens, outputTokens) }
+    public var uncachedInputTokens: Int { max(0, inputTokens - satAdd(cacheReadTokens, cacheWriteTokens)) }
     public var visibleOutputTokens: Int { max(0, outputTokens - reasoningTokens) }
     public var date: Date { Date(timeIntervalSince1970: TimeInterval(timestamp)) }
     public var isSuccess: Bool { (200..<300).contains(statusCode) }
@@ -204,6 +210,7 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
         }
 
         let cleaned = s.trimmingCharacters(in: .whitespacesAndNewlines)
+        if cleaned.lowercased() == "gemini-4-helium" { return ("gemini-helium", detectedEffort) }
         return (cleaned.isEmpty ? raw : cleaned, detectedEffort)
     }
 
@@ -543,7 +550,7 @@ public struct UsageTimeBucket: Identifiable, Equatable, Sendable {
         self.isPartial = isPartial
     }
 
-    public var totalTokens: Int { inputTokens + outputTokens }
+    public var totalTokens: Int { satAdd(inputTokens, outputTokens) }
 }
 
 public struct UsageCategoryStat: Identifiable, Equatable, Sendable {
@@ -603,7 +610,7 @@ public struct UsageCategoryStat: Identifiable, Equatable, Sendable {
         self.requestShare = requestShare
     }
 
-    public var totalTokens: Int { inputTokens + outputTokens }
+    public var totalTokens: Int { satAdd(inputTokens, outputTokens) }
     public var completedRequests: Int { max(0, requests - cancelledCount) }
     public var successRate: Double {
         completedRequests > 0
@@ -762,17 +769,17 @@ public enum UsageAnalytics {
                 statusBuckets[key] = cur
             }
 
-            sumIn += e.inputTokens
-            sumUncachedIn += e.uncachedInputTokens
-            sumOut += e.outputTokens
-            sumVisibleOut += e.visibleOutputTokens
-            sumReasoning += e.reasoningTokens
-            sumCacheRead += e.cacheReadTokens
-            sumCacheWrite += e.cacheWriteTokens
+            sumIn = satAdd(sumIn, e.inputTokens)
+            sumUncachedIn = satAdd(sumUncachedIn, e.uncachedInputTokens)
+            sumOut = satAdd(sumOut, e.outputTokens)
+            sumVisibleOut = satAdd(sumVisibleOut, e.visibleOutputTokens)
+            sumReasoning = satAdd(sumReasoning, e.reasoningTokens)
+            sumCacheRead = satAdd(sumCacheRead, e.cacheReadTokens)
+            sumCacheWrite = satAdd(sumCacheWrite, e.cacheWriteTokens)
 
             if let genMs = e.generationWindowMs {
-                tpsOutSum += e.outputTokens
-                tpsGenMsSum += genMs
+                tpsOutSum = satAdd(tpsOutSum, e.outputTokens)
+                tpsGenMsSum = satAdd(tpsGenMsSum, genMs)
             }
             if let t = e.ttftMs, t > 0 { ttfts.append(t) }
             if e.durationMs > 0 { durations.append(e.durationMs) }
@@ -784,7 +791,7 @@ public enum UsageAnalytics {
             else if e.endpoint == "agy-ide" { agyIDEReqs += 1 }
         }
 
-        let totalTokens = sumIn + sumOut
+        let totalTokens = satAdd(sumIn, sumOut)
         let completedDenominator = max(1, filtered.count - cancelCount)
         let successRate = (filtered.count - cancelCount) > 0
             ? min(1.0, max(0.0, Double(successCount) / Double(completedDenominator)))
@@ -793,7 +800,7 @@ public enum UsageAnalytics {
             ? min(1.0, max(0.0, Double(sumCacheRead) / Double(sumIn)))
             : 0.0
         let sortedTTFTs = ttfts.sorted()
-        let avgTTFT = ttfts.isEmpty ? nil : ttfts.reduce(0, +) / ttfts.count
+        let avgTTFT = ttfts.isEmpty ? nil : ttfts.reduce(0, satAdd) / ttfts.count
         let p50TTFT = percentile(sortedTTFTs, p: 0.50)
         let p95TTFT = percentile(sortedTTFTs, p: 0.95)
         let sortedDurations = durations.sorted()
@@ -811,7 +818,7 @@ public enum UsageAnalytics {
         // Provider breakdown shows all providers in range when unfiltered, or the selected provider when filtered
         let providers = buildCategoryBreakdown(
             events: rangeEvents,
-            totalTokens: rangeEvents.reduce(0) { $0 + $1.totalTokens },
+            totalTokens: rangeEvents.reduce(0) { satAdd($0, $1.totalTokens) },
             totalRequests: rangeEvents.count,
             keyFn: { $0.provider },
             nameFn: { $0.provider },
@@ -830,7 +837,7 @@ public enum UsageAnalytics {
         let accountEvents = filtered.filter { ($0.account ?? "").isEmpty == false }
         let accounts = buildCategoryBreakdown(
             events: accountEvents,
-            totalTokens: accountEvents.reduce(0) { $0 + $1.totalTokens },
+            totalTokens: accountEvents.reduce(0) { satAdd($0, $1.totalTokens) },
             totalRequests: accountEvents.count,
             keyFn: { "\($0.provider.lowercased())|\(($0.account ?? "").lowercased())" },
             nameFn: { $0.account ?? "" },
@@ -905,25 +912,23 @@ public enum UsageAnalytics {
         calendar: Calendar = .current
     ) -> [UsageEvent] {
         let nowSec = Int64(now.timeIntervalSince1970)
+        let start: Date
         switch range {
         case .day24h:
             let currentHourStart = calendar.dateInterval(of: .hour, for: now)?.start ?? now
-            let start = calendar.date(byAdding: .hour, value: -23, to: currentHourStart) ?? now.addingTimeInterval(-86_400)
-            let cutoff = Int64(start.timeIntervalSince1970)
-            return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
-        case .week7d:
-            let todayStart = calendar.startOfDay(for: now)
-            let start = calendar.date(byAdding: .day, value: -6, to: todayStart) ?? now.addingTimeInterval(-6 * 86_400)
-            let cutoff = Int64(start.timeIntervalSince1970)
-            return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
-        case .month30d:
-            let todayStart = calendar.startOfDay(for: now)
-            let start = calendar.date(byAdding: .day, value: -29, to: todayStart) ?? now.addingTimeInterval(-29 * 86_400)
-            let cutoff = Int64(start.timeIntervalSince1970)
-            return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
-        case .all:
-            return events
+            start = calendar.date(byAdding: .hour, value: -23, to: currentHourStart) ?? currentHourStart.addingTimeInterval(-23 * 3600)
+        case .week7d, .month30d, .all:
+            let days = range == .all ? UsageStatsStore.maxRetentionDays : (range == .week7d ? 6 : 29)
+            start = dayStart(offset: -days, from: calendar.startOfDay(for: now), calendar: calendar)
         }
+        let cutoff = Int64(start.timeIntervalSince1970)
+        return events.filter { $0.timestamp >= cutoff && $0.timestamp <= nowSec + 60 }
+    }
+
+    private static func dayStart(offset: Int, from date: Date, calendar: Calendar) -> Date {
+        let shifted = calendar.date(byAdding: .day, value: offset, to: date)
+            ?? date.addingTimeInterval(TimeInterval(offset * 86_400))
+        return calendar.startOfDay(for: shifted)
     }
 
     // MARK: - Time Bucketing
@@ -936,6 +941,8 @@ public enum UsageAnalytics {
     }
 
     private static func bucketIndex(for timestamp: Int64, in intervals: [BucketInterval]) -> Int? {
+        // The filter allows up to 60s of clock skew, even across an hour or day boundary.
+        if let last = intervals.last, timestamp >= last.endTs { return intervals.count - 1 }
         var lo = 0
         var hi = intervals.count - 1
         while lo <= hi {
@@ -965,10 +972,8 @@ public enum UsageAnalytics {
         func appendDailyIntervals(count: Int, endingAt todayStart: Date) {
             intervals.reserveCapacity(count)
             for offset in (-(count - 1))...0 {
-                let bStart = calendar.date(byAdding: .day, value: offset, to: todayStart)
-                    ?? todayStart.addingTimeInterval(TimeInterval(offset * 86_400))
-                let bEnd = calendar.date(byAdding: .day, value: offset + 1, to: todayStart)
-                    ?? bStart.addingTimeInterval(86_400)
+                let bStart = dayStart(offset: offset, from: todayStart, calendar: calendar)
+                let bEnd = dayStart(offset: offset + 1, from: todayStart, calendar: calendar)
                 intervals.append(BucketInterval(
                     start: bStart,
                     end: bEnd,
@@ -1008,7 +1013,13 @@ public enum UsageAnalytics {
             let todayStart = calendar.startOfDay(for: now)
             if let earliestTs = events.map(\.timestamp).min() {
                 let earliestDay = calendar.startOfDay(for: Date(timeIntervalSince1970: TimeInterval(earliestTs)))
-                let spanDays = max(1, (calendar.dateComponents([.day], from: earliestDay, to: todayStart).day ?? 0) + 1)
+                // Compare civil dates, not elapsed time from a possible 01:00 start of day.
+                let components: Set<Calendar.Component> = [.era, .year, .month, .day]
+                let first = calendar.dateComponents(components, from: earliestDay)
+                let last = calendar.dateComponents(components, from: todayStart)
+                var civil = calendar
+                civil.timeZone = .gmt
+                let spanDays = max(1, (civil.dateComponents([.day], from: first, to: last).day ?? 0) + 1)
                 if spanDays <= 45 {
                     isHourly = false
                     isDaily = true
@@ -1016,12 +1027,11 @@ public enum UsageAnalytics {
                 } else {
                     isHourly = false
                     isDaily = false
-                    let tomorrow = calendar.date(byAdding: .day, value: 1, to: todayStart)
-                        ?? todayStart.addingTimeInterval(86_400)
+                    let tomorrow = dayStart(offset: 1, from: todayStart, calendar: calendar)
                     var cursor = earliestDay
-                    while cursor < tomorrow {
-                        let next = calendar.date(byAdding: .day, value: 7, to: cursor)
-                            ?? cursor.addingTimeInterval(7 * 86_400)
+                    while cursor < tomorrow && intervals.count < 104 {
+                        let next = min(tomorrow, dayStart(offset: 7, from: cursor, calendar: calendar))
+                        guard next > cursor else { break }
                         intervals.append(BucketInterval(
                             start: cursor,
                             end: next,
@@ -1045,7 +1055,7 @@ public enum UsageAnalytics {
             guard bucketIndex(for: e.timestamp, in: intervals) != nil else { continue }
             let name = e.displayModelName
             var cur = modelTotals[name] ?? (0, 0)
-            cur.tokens += e.totalTokens
+            cur.tokens = satAdd(cur.tokens, e.totalTokens)
             cur.requests += 1
             modelTotals[name] = cur
         }
@@ -1057,7 +1067,7 @@ public enum UsageAnalytics {
             return a.localizedCaseInsensitiveCompare(b) == .orderedAscending
         }
         let maxTrackedModels = 6
-        let grandTotalBucketTokens = modelTotals.values.reduce(0) { $0 + $1.tokens }
+        let grandTotalBucketTokens = modelTotals.values.reduce(0) { satAdd($0, $1.tokens) }
         var topPrimaryNames: [String] = []
         for (rank, name) in sortedModelNames.enumerated() {
             guard topPrimaryNames.count < maxTrackedModels else { break }
@@ -1104,25 +1114,25 @@ public enum UsageAnalytics {
             } else if e.isError {
                 accs[idx].errorCount += 1
             }
-            accs[idx].inputTokens += e.inputTokens
-            accs[idx].outputTokens += e.outputTokens
-            accs[idx].cacheReadTokens += e.cacheReadTokens
-            accs[idx].cacheWriteTokens += e.cacheWriteTokens
-            accs[idx].reasoningTokens += e.reasoningTokens
+            accs[idx].inputTokens = satAdd(accs[idx].inputTokens, e.inputTokens)
+            accs[idx].outputTokens = satAdd(accs[idx].outputTokens, e.outputTokens)
+            accs[idx].cacheReadTokens = satAdd(accs[idx].cacheReadTokens, e.cacheReadTokens)
+            accs[idx].cacheWriteTokens = satAdd(accs[idx].cacheWriteTokens, e.cacheWriteTokens)
+            accs[idx].reasoningTokens = satAdd(accs[idx].reasoningTokens, e.reasoningTokens)
             let mKey = topPrimarySet.contains(e.displayModelName) ? e.displayModelName : "Other"
-            accs[idx].modelTokens[mKey, default: 0] += e.totalTokens
+            accs[idx].modelTokens[mKey] = satAdd(accs[idx].modelTokens[mKey, default: 0], e.totalTokens)
             accs[idx].modelRequests[mKey, default: 0] += 1
             if let t = e.ttftMs, t > 0 {
-                accs[idx].ttftSum += t
+                accs[idx].ttftSum = satAdd(accs[idx].ttftSum, t)
                 accs[idx].ttftCount += 1
             }
             if e.durationMs > 0 {
-                accs[idx].durSum += e.durationMs
+                accs[idx].durSum = satAdd(accs[idx].durSum, e.durationMs)
                 accs[idx].durCount += 1
             }
             if let genMs = e.generationWindowMs {
-                accs[idx].tpsOutSum += e.outputTokens
-                accs[idx].tpsGenMsSum += genMs
+                accs[idx].tpsOutSum = satAdd(accs[idx].tpsOutSum, e.outputTokens)
+                accs[idx].tpsGenMsSum = satAdd(accs[idx].tpsGenMsSum, genMs)
             }
         }
 
@@ -1213,29 +1223,29 @@ public enum UsageAnalytics {
             if e.isSuccess { a.successCount += 1 }
             else if e.isCancelled { a.cancelledCount += 1 }
             else if e.isError { a.errorCount += 1 }
-            a.inputTokens += e.inputTokens
-            a.outputTokens += e.outputTokens
-            a.cacheReadTokens += e.cacheReadTokens
-            a.cacheWriteTokens += e.cacheWriteTokens
-            a.reasoningTokens += e.reasoningTokens
+            a.inputTokens = satAdd(a.inputTokens, e.inputTokens)
+            a.outputTokens = satAdd(a.outputTokens, e.outputTokens)
+            a.cacheReadTokens = satAdd(a.cacheReadTokens, e.cacheReadTokens)
+            a.cacheWriteTokens = satAdd(a.cacheWriteTokens, e.cacheWriteTokens)
+            a.reasoningTokens = satAdd(a.reasoningTokens, e.reasoningTokens)
             if let t = e.ttftMs, t > 0 {
-                a.ttftSum += t
+                a.ttftSum = satAdd(a.ttftSum, t)
                 a.ttftCount += 1
             }
             if e.durationMs > 0 {
-                a.durSum += e.durationMs
+                a.durSum = satAdd(a.durSum, e.durationMs)
                 a.durCount += 1
             }
             if let genMs = e.generationWindowMs {
-                a.tpsOutSum += e.outputTokens
-                a.tpsGenMsSum += genMs
+                a.tpsOutSum = satAdd(a.tpsOutSum, e.outputTokens)
+                a.tpsGenMsSum = satAdd(a.tpsGenMsSum, genMs)
             }
             map[key] = a
         }
 
         return map.values
             .map { a in
-                let tok = a.inputTokens + a.outputTokens
+                let tok = satAdd(a.inputTokens, a.outputTokens)
                 let tokShare = totalTokens > 0
                     ? Double(tok) / Double(totalTokens)
                     : (totalRequests > 0 ? Double(a.requests) / Double(totalRequests) : 0)
@@ -1285,7 +1295,7 @@ public enum UsageAnalytics {
             guard let eff = e.effort?.lowercased(), !eff.isEmpty else { continue }
             var cur = counts[eff] ?? (0, 0)
             cur.req += 1
-            cur.tok += e.totalTokens
+            cur.tok = satAdd(cur.tok, e.totalTokens)
             counts[eff] = cur
             taggedTotal += 1
         }
@@ -1311,7 +1321,7 @@ public enum UsageAnalytics {
             let h = calendar.component(.hour, from: e.date)
             if (0..<24).contains(h) {
                 reqs[h] += 1
-                toks[h] += e.totalTokens
+                toks[h] = satAdd(toks[h], e.totalTokens)
             }
         }
         return (0..<24).map { h in
@@ -1321,7 +1331,7 @@ public enum UsageAnalytics {
 
     private static func percentile(_ sorted: [Int], p: Double) -> Int? {
         guard !sorted.isEmpty else { return nil }
-        let idx = min(sorted.count - 1, max(0, Int(Double(sorted.count - 1) * p)))
+        let idx = min(sorted.count - 1, max(0, Int(ceil(Double(sorted.count) * p)) - 1))
         return sorted[idx]
     }
 
@@ -1422,6 +1432,8 @@ public enum UsageAnalytics {
     }
 
     public static func formatTokensPerSec(_ tps: Double) -> String {
+        guard tps.isFinite else { return "—" }
+        let tps = min(1_000_000_000, max(0, tps))
         if tps >= 100 {
             return "\(Int(tps.rounded())) t/s"
         }
@@ -1464,8 +1476,9 @@ public enum UsageAnalytics {
         if !perfParts.isEmpty {
             lines.append("Performance: \(perfParts.joined(separator: " · "))")
         }
-        if !snapshot.providers.isEmpty {
-            let provs = snapshot.providers.prefix(5).map {
+        let providers = snapshot.providers.filter { snapshot.providerFilter == nil || $0.id == snapshot.providerFilter }
+        if !providers.isEmpty {
+            let provs = providers.prefix(5).map {
                 "\($0.name): \(formatCompactNumber($0.totalTokens)) tok (\($0.requests) req)"
             }.joined(separator: " | ")
             lines.append("Providers: \(provs)")

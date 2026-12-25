@@ -83,6 +83,8 @@ final class StatsEngine: ObservableObject {
     }
 
     deinit {
+        saveTask?.cancel()
+        nativeRefreshTask?.cancel()
         if let observer = terminationObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -114,21 +116,22 @@ final class StatsEngine: ObservableObject {
     func refreshNativeStats(force: Bool = true) {
         guard autoLoadEnabled else { return }
         if isRefreshingNative && !force { return }
-        nativeRefreshTask?.cancel()
+        let previous = nativeRefreshTask
+        previous?.cancel()
         isRefreshingNative = true
         let reader = cliReader
         nativeRefreshTask = Task { [weak self] in
+            // The detached SQLite read is synchronous; wait for it even after cancellation.
+            await previous?.value
+            guard !Task.isCancelled, self != nil else { return }
             let loaded = await Task.detached(priority: .utility) {
                 reader.loadEvents()
             }.value
-            guard !Task.isCancelled else { return }
-            await MainActor.run { [weak self] in
-                guard let self else { return }
-                self.nativeEvents = loaded
-                self.lastNativeRefreshAt = Date()
-                self.isRefreshingNative = false
-                self.rebuildMergedAndCompute()
-            }
+            guard !Task.isCancelled, let self else { return }
+            self.nativeEvents = loaded
+            self.lastNativeRefreshAt = Date()
+            self.isRefreshingNative = false
+            self.rebuildMergedAndCompute()
         }
     }
 
@@ -143,7 +146,7 @@ final class StatsEngine: ObservableObject {
     func reload() {
         guard autoLoadEnabled else { return }
         flushNow()
-        proxyEvents = store.load().events
+        if !hasPendingSave { proxyEvents = store.load().events }
         rebuildMergedAndCompute()
         refreshNativeStats(force: true)
     }
@@ -217,8 +220,8 @@ final class StatsEngine: ObservableObject {
     }
 
     func export(to url: URL, format: StatsExportFormat) {
-        var filtered = UsageAnalytics.filter(events: events, range: selectedRange, now: referenceDateOverride ?? Date())
-        if let pf = selectedProvider, !pf.isEmpty {
+        var filtered = UsageAnalytics.filter(events: events, range: snapshot.range, now: snapshot.generatedAt)
+        if let pf = snapshot.providerFilter, !pf.isEmpty {
             filtered = filtered.filter { $0.provider == pf }
         }
         guard !filtered.isEmpty else {
@@ -268,7 +271,7 @@ final class StatsEngine: ObservableObject {
         let storeRef = store
         saveTask = Task { [weak self] in
             try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard !Task.isCancelled else { return }
+            guard !Task.isCancelled, self != nil else { return }
             do {
                 // Structured child: cancellation reaches the writer before it acquires the store lock.
                 async let saved = Self.saveSnapshot(snapshotProxy, to: storeRef)

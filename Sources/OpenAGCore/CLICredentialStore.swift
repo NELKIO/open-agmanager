@@ -373,6 +373,35 @@ public enum CLICredentialStore {
         try writeKeychainOnly(encodedValue: encoded)
     }
 
+    /// Explicit switches only. Temporary pool handshakes must not advance this generation.
+    public struct GlobalOwner: Codable, Sendable {
+        public let generation: UInt64
+        public let email: String?
+        public let refreshToken: String
+        public let updatedAt: Int64
+    }
+
+    private static var globalOwnerURL: URL {
+        SystemOps.appSupportDirectory.appendingPathComponent("cli_global_owner.json")
+    }
+
+    /// Caller holds `withKeychainLock`. Only a missing file means no recorded owner.
+    public static func readGlobalOwnerLocked() throws -> GlobalOwner? {
+        do {
+            return try JSONDecoder().decode(GlobalOwner.self, from: Data(contentsOf: globalOwnerURL))
+        } catch CocoaError.fileReadNoSuchFile {
+            return nil
+        }
+    }
+
+    private static func recordGlobalOwnerLocked(_ account: ManagedAccount) throws {
+        let generation = try readGlobalOwnerLocked()?.generation ?? 0
+        guard generation < UInt64.max else { throw POSIXError(.EOVERFLOW) }
+        let owner = GlobalOwner(generation: generation + 1, email: account.email,
+                                refreshToken: account.token.refreshToken, updatedAt: Int64(Date().timeIntervalSince1970))
+        try SystemOps.atomicReplace(path: globalOwnerURL.path, data: JSONEncoder().encode(owner), mode: 0o600)
+    }
+
     public static var keychainLockFileURL: URL {
         SystemOps.appSupportDirectory.appendingPathComponent(".agy-pool-auth.lock")
     }
@@ -405,6 +434,7 @@ public enum CLICredentialStore {
                 let staged = encodeGoKeyringValue(payload)
                 do {
                     try writeKeychainOnly(encodedValue: staged)
+                    try recordGlobalOwnerLocked(account)
                 } catch {
                     do {
                         let current = try readKeychainValue()

@@ -328,17 +328,19 @@ public struct ANSIStreamStripper: Sendable {
         case oscEsc
         case stString
         case stStringEsc
-        case charset
+        case escIntermediate
     }
 
     private var state: State = .normal
-    private var pendingCR: Bool = false
+    private var pendingCR = false
+    private var atLineStart = true
 
     public init() {}
 
     public mutating func reset() {
         state = .normal
         pendingCR = false
+        atLineStart = true
     }
 
     public mutating func strip(_ input: String) -> String {
@@ -352,10 +354,9 @@ public struct ANSIStreamStripper: Sendable {
             let b = bytes[i]
             if pendingCR {
                 pendingCR = false
-                if b != 0x0A {
-                    if !result.hasSuffix("\n") {
-                        result.append("\n")
-                    }
+                if b != 0x0A && !atLineStart {
+                    result.append("\n")
+                    atLineStart = true
                 }
             }
 
@@ -367,23 +368,14 @@ public struct ANSIStreamStripper: Sendable {
                     continue
                 }
                 if b == 0x0D {
-                    if i + 1 < bytes.count {
-                        if bytes[i + 1] == 0x0A {
-                            i += 1
-                            continue
-                        }
-                        if !result.isEmpty && !result.hasSuffix("\n") {
-                            result.append("\n")
-                        }
-                    } else {
-                        pendingCR = true
-                    }
+                    pendingCR = true
                     i += 1
                     continue
                 }
                 if b < 0x80 {
                     if b >= 0x20 || b == 0x0A || b == 0x09 {
                         result.append(Character(UnicodeScalar(b)))
+                        atLineStart = b == 0x0A
                     }
                     i += 1
                 } else {
@@ -394,6 +386,7 @@ public struct ANSIStreamStripper: Sendable {
                     }
                     if let s = String(bytes: bytes[start..<i], encoding: .utf8) {
                         result.append(s)
+                        atLineStart = false
                     }
                 }
 
@@ -404,15 +397,19 @@ public struct ANSIStreamStripper: Sendable {
                     state = .osc
                 } else if b == 0x50 || b == 0x5F || b == 0x5E || b == 0x58 { // DCS/APC/PM/SOS
                     state = .stString
-                } else if b == 0x28 || b == 0x29 || b == 0x2A || b == 0x2B { // Charset: ESC ( / ) / * / + <final>
-                    state = .charset
-                } else {
+                } else if (0x20...0x2F).contains(b) {
+                    state = .escIntermediate
+                } else if b != 0x1B {
                     state = .normal
                 }
                 i += 1
 
-            case .charset:
-                state = .normal
+            case .escIntermediate:
+                if b == 0x1B {
+                    state = .esc
+                } else if (0x30...0x7E).contains(b) {
+                    state = .normal
+                }
                 i += 1
 
             case .csi:
@@ -421,8 +418,9 @@ public struct ANSIStreamStripper: Sendable {
                     // Cursor positioning / vertical movement / clear-screen separate TUI rows
                     if b == 0x48 || b == 0x66 || b == 0x41 || b == 0x42
                         || b == 0x45 || b == 0x46 || b == 0x4A {
-                        if !result.isEmpty && !result.hasSuffix("\n") {
+                        if !atLineStart {
                             result.append("\n")
+                            atLineStart = true
                         }
                     }
                 } else if b == 0x1B {
@@ -439,7 +437,7 @@ public struct ANSIStreamStripper: Sendable {
                 i += 1
 
             case .oscEsc:
-                if b == 0x5C { // ST (ESC \)
+                if b == 0x5C || b == 0x07 { // ST or BEL
                     state = .normal
                 } else if b == 0x1B {
                     state = .oscEsc
@@ -523,15 +521,10 @@ public enum CLIQuotaErrorClassifier {
             if line.contains("Open AGManager") || line.contains("\"") || line.contains("'") || line.contains("`") {
                 continue
             }
-            let lower = line.lowercased()
-
-            // Strip leading TUI error banner glyphs (`⚠`, `✖`, `✕`, `!`, `•`, `│`, `┃`, `⎿`)
-            let trimmedBanner = line
-                .drop(while: { ch in
-                    ch.isWhitespace || ch == "⚠" || ch == "\u{FE0F}" || ch == "✖" || ch == "✕"
-                        || ch == "!" || ch == "•" || ch == "│" || ch == "┃" || ch == "⎿"
-                })
-            let bannerLower = String(trimmedBanner).lowercased()
+            // Variation selectors can join the preceding glyph into a single Character.
+            let bannerLower = String(line.unicodeScalars.drop(while: { scalar in
+                scalar.properties.isWhitespace || "⚠\u{FE0F}✖✕❌!•│┃⎿".unicodeScalars.contains(scalar)
+            })).lowercased()
 
             // Combine up to 2 continuation lines (e.g. narrow terminal wrap) excluding quoted prose / our own notices
             let windowUpper = min(rawLines.count, idx + 3)
@@ -556,7 +549,7 @@ public enum CLIQuotaErrorClassifier {
             } else if bannerLower.hasPrefix("permission_denied (code 403)")
                         && wrappedLower.contains("verify your account to continue") {
                 matchedTrigger = .verificationRequired
-            } else if bannerLower.hasPrefix("verify your account to continue") && lower.contains("⚠") {
+            } else if bannerLower.hasPrefix("verify your account to continue") && line.unicodeScalars.contains("\u{26A0}") {
                 matchedTrigger = .verificationRequired
             } else {
                 matchedTrigger = nil
@@ -579,8 +572,7 @@ public enum CLIQuotaErrorClassifier {
     }
 
     public static func extractErrorId(from line: String) -> String? {
-        let lower = line.lowercased()
-        guard let range = lower.range(of: "error id:") else { return nil }
+        guard let range = line.range(of: "error id:", options: .caseInsensitive) else { return nil }
         let rest = line[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines)
         guard let token = rest.split(whereSeparator: \.isWhitespace).first else { return nil }
         let cleaned = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)\"'"))
@@ -589,8 +581,7 @@ public enum CLIQuotaErrorClassifier {
     }
 
     public static func extractResetHint(from text: String) -> String? {
-        let lower = text.lowercased()
-        guard let range = lower.range(of: "resets in ") else { return nil }
+        guard let range = text.range(of: "resets in ", options: .caseInsensitive) else { return nil }
         let suffix = text[range.upperBound...]
         var token = ""
         for ch in suffix {
@@ -625,7 +616,7 @@ public enum CLIQuotaErrorClassifier {
             let line = rawLine.trimmingCharacters(in: .whitespaces)
             guard line.contains("·") else { continue }
             // Reject code lines, quoted prose, and Open AGManager's own rotation notices
-            if line.contains("Open AGManager") || line.hasPrefix("↻") || line.hasPrefix("⚠")
+            if line.contains("Open AGManager") || line.hasPrefix("↻") || line.unicodeScalars.first == "\u{26A0}"
                 || line.contains("\"") || line.contains("'") || line.contains("`")
                 || line.contains("=") || line.contains(";") || line.contains("{") || line.contains("}") {
                 continue
@@ -803,31 +794,25 @@ public enum CLIConversationMonitor {
     }
 
     private static func blobMatchesWorkspacePath(_ blob: Data, cleanCwd: String) -> Bool {
-        // 1. Check extracted UTF-8 path/URI strings first (exact boundary match + percent-decoding)
-        let encodedCwd = cleanCwd.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? cleanCwd
-        let needles = encodedCwd == cleanCwd ? [cleanCwd] : [cleanCwd, encodedCwd]
-        let text = String(decoding: blob, as: UTF8.self)
-        let decodedText = text.removingPercentEncoding ?? text
-
-        for hay in [text, decodedText] {
-            for needle in needles {
-                var search = hay.startIndex..<hay.endIndex
-                while let r = hay.range(of: needle, range: search) {
-                    if r.upperBound == hay.endIndex {
-                        return true
-                    }
-                    let next = hay[r.upperBound]
-                    // Allow path separator `/`, quotes, whitespace, control/protobuf delimiters, or query/fragment;
-                    // reject sibling path prefix collisions like `/proj` matching `/proj-v2` or `/proj2`.
-                    if next == "/" || next == "\\" || next.isWhitespace || next == "\"" || next == "'"
-                        || next == "?" || next == "#" || (next.asciiValue.map { $0 < 0x20 || $0 == 0x7F } ?? false) {
-                        return true
-                    }
-                    search = r.upperBound..<hay.endIndex
+        func matches(_ payload: Data, depth: Int) -> Bool {
+            // Some older databases store a bare path/URI instead of a protobuf message.
+            if let text = String(data: payload, encoding: .utf8),
+               text.rangeOfCharacter(from: .controlCharacters) == nil {
+                let path: String
+                if text.hasPrefix("file://"), let url = URL(string: text), url.isFileURL {
+                    path = url.path
+                } else {
+                    path = text
                 }
+                if path == cleanCwd || path.hasPrefix(cleanCwd == "/" ? "/" : cleanCwd + "/") { return true }
             }
+            guard depth < 6 else { return false }
+            for field in AntigravityCLIStatsReader.parseProtobufFields(payload) where field.wireType == 2 {
+                if matches(field.bytes, depth: depth + 1) { return true }
+            }
+            return false
         }
-        return false
+        return matches(blob, depth: 0)
     }
 
     private static func queryWorkspaceMatch(_ dbURL: URL, cleanCwd: String, immutable: Bool) -> WorkspaceMatch? {
@@ -881,17 +866,22 @@ public enum CLIConversationMonitor {
         return sawWorkspaceMetadata ? .mismatches : .unknown
     }
 
-    /// Reads ONLY the newest row of `gen_metadata` from `dbURL` (read-only, WAL-aware).
-    /// Refuses `immutable=1` fallback when a non-empty `-wal` exists so stale pre-WAL rows are never observed.
+    public enum LatestGenResult: Sendable {
+        case row(CLILatestGenRow)
+        case empty
+        case busy
+    }
+
     public static func latestGenRow(in dbURL: URL) -> CLILatestGenRow? {
-        let walHasData = (statMeta(path: dbURL.path + "-wal")?.size ?? 0) > 0
-        let modes = walHasData ? [false] : [false, true]
-        for immutable in modes {
-            if let row = queryLatestGenRow(dbURL, immutable: immutable) {
-                return row
-            }
-        }
-        return nil
+        guard case .row(let row) = latestGenResult(in: dbURL) else { return nil }
+        return row
+    }
+
+    /// A failed read is not an empty baseline. Never bypass a SQLite lock with an immutable read.
+    public static func latestGenResult(in dbURL: URL) -> LatestGenResult {
+        var st = stat()
+        if stat(dbURL.path, &st) != 0 && errno == ENOENT { return .empty }
+        return queryLatestGenRow(dbURL)
     }
 
     /// Scans recently modified conversation DBs (e.g. subagent trajectories created/updated during an active turn)
@@ -925,31 +915,30 @@ public enum CLIConversationMonitor {
         return nil
     }
 
-    private static func queryLatestGenRow(_ dbURL: URL, immutable: Bool) -> CLILatestGenRow? {
+    private static func queryLatestGenRow(_ dbURL: URL) -> LatestGenResult {
         var db: OpaquePointer?
-        let escaped = dbURL.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dbURL.path
-        let uri = immutable ? "file:\(escaped)?mode=ro&immutable=1" : "file:\(escaped)?mode=ro"
-        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
               let handle = db else {
             if let db { sqlite3_close(db) }
-            return nil
+            return .busy
         }
         defer { sqlite3_close(handle) }
         sqlite3_busy_timeout(handle, 100)
 
         var stmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, "SELECT idx, data FROM gen_metadata ORDER BY idx DESC LIMIT 1", -1, &stmt, nil) == SQLITE_OK,
-              let s = stmt else { return nil }
+              let s = stmt else {
+            let message = sqlite3_errmsg(handle).map { String(cString: $0).lowercased() } ?? ""
+            return message.contains("no such table") ? .empty : .busy
+        }
         defer { sqlite3_finalize(s) }
 
-        guard sqlite3_step(s) == SQLITE_ROW else { return nil }
+        let rc = sqlite3_step(s)
+        guard rc == SQLITE_ROW else { return rc == SQLITE_DONE ? .empty : .busy }
         let idx = Int(sqlite3_column_int64(s, 0))
-        guard let ptr = sqlite3_column_blob(s, 1) else {
-            return CLILatestGenRow(rowIdx: idx, model: nil, effort: nil, error: nil)
-        }
         let len = Int(sqlite3_column_bytes(s, 1))
-        guard len > 0 else {
-            return CLILatestGenRow(rowIdx: idx, model: nil, effort: nil, error: nil)
+        guard len > 0, let ptr = sqlite3_column_blob(s, 1) else {
+            return .row(CLILatestGenRow(rowIdx: idx, model: nil, effort: nil, error: nil))
         }
         let blob = Data(bytes: ptr, count: len)
         let extracted = AntigravityCLIStatsReader.extractGenRowInfo(from: blob)
@@ -975,13 +964,13 @@ public enum CLIConversationMonitor {
                 }
             }
         }
-        return CLILatestGenRow(
+        return .row(CLILatestGenRow(
             rowIdx: idx,
             model: extracted.baseModel,
             effort: extracted.effort,
             error: extracted.error,
             timestamp: rowTs
-        )
+        ))
     }
 }
 
@@ -1271,6 +1260,7 @@ public enum CLILogMonitor {
                 || line.contains("Reverted conversation ") {
                 out.didCancelOrRewind = true
                 out.didSendUserMessage = false
+                out.resumedActiveCascade = false
             }
             if line.contains("(RerenderAll)") {
                 out.didRedraw = true
@@ -1299,14 +1289,15 @@ public enum CLILogMonitor {
 public final class CLILogFileTailer {
     public let url: URL
     private var offset: UInt64 = 0
+    private var identity: (device: dev_t, inode: ino_t)?
     private var remainder = Data()
 
     public init(url: URL, startAtEnd: Bool = false) {
         self.url = url
-        if startAtEnd,
-           let attrs = try? FileManager.default.attributesOfItem(atPath: url.path),
-           let size = (attrs[.size] as? NSNumber)?.uint64Value {
-            self.offset = size
+        var st = stat()
+        if startAtEnd, stat(url.path, &st) == 0 {
+            identity = (st.st_dev, st.st_ino)
+            offset = UInt64(max(0, st.st_size))
         }
     }
 
@@ -1314,13 +1305,12 @@ public final class CLILogFileTailer {
         guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
         defer { try? fh.close() }
 
-        let fileSize: UInt64
-        do {
-            fileSize = try fh.seekToEnd()
-        } catch {
-            return nil
-        }
-        if fileSize < offset {
+        var st = stat()
+        guard fstat(fh.fileDescriptor, &st) == 0 else { return nil }
+        let fileSize = UInt64(max(0, st.st_size))
+        let rotated = identity.map { $0.device != st.st_dev || $0.inode != st.st_ino } ?? false
+        identity = (st.st_dev, st.st_ino)
+        if rotated || fileSize < offset {
             // File was truncated/rotated
             offset = 0
             remainder.removeAll(keepingCapacity: false)
@@ -1439,7 +1429,7 @@ public enum CLIShellWrapperInstaller {
             try fm.createSymbolicLink(atPath: link, withDestinationPath: helperPath)
         }
         if updated != rc.text {
-            try SystemOps.atomicReplace(path: rcFile.path, data: Data(updated.utf8), mode: rc.mode)
+            try SystemOps.atomicReplace(path: rcFile.path, data: Data(updated.utf8), mode: rc.mode, followSymlinks: true)
         }
     }
 
@@ -1451,7 +1441,7 @@ public enum CLIShellWrapperInstaller {
         if let range = try markerRange(in: rc.text) {
             var cleaned = rc.text
             cleaned.removeSubrange(range)
-            try SystemOps.atomicReplace(path: rcFile.path, data: Data(cleaned.utf8), mode: rc.mode)
+            try SystemOps.atomicReplace(path: rcFile.path, data: Data(cleaned.utf8), mode: rc.mode, followSymlinks: true)
         }
         let link = localBinDir.appendingPathComponent("agy-auto").path
         if let info = try linkInfo(link), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK), unlink(link) != 0 {

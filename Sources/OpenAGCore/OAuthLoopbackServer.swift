@@ -25,6 +25,8 @@ public enum OAuthLoopbackError: LocalizedError, Sendable {
 public final class OAuthLoopbackServer: @unchecked Sendable {
     private let lock = NSLock()
     private let queue = DispatchQueue(label: "com.nelkio.openagmanager.oauth", qos: .userInitiated)
+    private let queueKey = DispatchSpecificKey<Void>()
+    private var listenerClosures: DispatchGroup?
     private var listener: NWListener?
     private var ipv6Listener: NWListener?
     private var continuation: CheckedContinuation<String, Error>?
@@ -50,6 +52,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         self.requestedPort = port
         self.callbackPath = callbackPath.hasPrefix("/") ? callbackPath : "/\(callbackPath)"
         self.redirectHost = redirectHost
+        queue.setSpecific(key: queueKey, value: ())
     }
 
     deinit {
@@ -89,6 +92,8 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
 
         let sem = DispatchSemaphore(value: 0)
         let box = StartBox()
+        let closures = DispatchGroup()
+        closures.enter()
 
         newListener.stateUpdateHandler = { [weak self, weak newListener] state in
             switch state {
@@ -115,6 +120,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
                     self?.complete(with: .failure(.cancelled))
                 }
             case .cancelled:
+                closures.leave()
                 box.lock.lock()
                 if !box.done {
                     box.done = true
@@ -123,7 +129,6 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
                     sem.signal()
                 } else {
                     box.lock.unlock()
-                    self?.complete(with: .failure(.cancelled))
                 }
             default:
                 break
@@ -158,6 +163,10 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
             v6Params.allowLocalEndpointReuse = (requestedPort == 0)
             v6Params.requiredLocalEndpoint = .hostPort(host: .ipv6(.loopback), port: v6Port)
             if let l6 = try? NWListener(using: v6Params) {
+                closures.enter()
+                l6.stateUpdateHandler = { state in
+                    if case .cancelled = state { closures.leave() }
+                }
                 l6.newConnectionHandler = { [weak self] conn in
                     self?.handleConnection(conn)
                 }
@@ -173,6 +182,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
             v6?.cancel()
             throw OAuthLoopbackError.cancelled
         }
+        self.listenerClosures = closures
         self.listener = newListener
         self.ipv6Listener = v6
         self.port = boundPort
@@ -180,7 +190,7 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
     }
 
     public func stop() {
-        complete(with: .failure(.cancelled))
+        complete(with: .failure(.cancelled), waitForClose: true)
     }
 
     public func waitForCode(timeoutSeconds: Int = 180) async throws -> String {
@@ -214,8 +224,9 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
         }
     }
 
-    private func complete(with result: Result<String, OAuthLoopbackError>) {
+    private func complete(with result: Result<String, OAuthLoopbackError>, waitForClose: Bool = false) {
         lock.lock()
+        let closures = listenerClosures
         let cont = continuation
         continuation = nil
         timeoutWorkItem?.cancel()
@@ -232,6 +243,11 @@ public final class OAuthLoopbackServer: @unchecked Sendable {
 
         activeListener?.cancel()
         activeV6?.cancel()
+        // Wait for both sockets before resuming the sign-in task, but never block
+        // the serial queue that delivers the cancellation callbacks.
+        if waitForClose, DispatchQueue.getSpecific(key: queueKey) == nil {
+            _ = closures?.wait(timeout: .now() + 1.5)
+        }
 
         if let cont {
             switch result {

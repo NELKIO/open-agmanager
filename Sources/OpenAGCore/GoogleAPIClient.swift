@@ -277,7 +277,9 @@ public enum GoogleAPIClient {
         }
         guard (200..<300).contains(http.statusCode) else {
             let clean = sanitizeHTTPErrorBody(data, status: http.statusCode)
-            if http.statusCode == 400 || http.statusCode == 401 {
+            if !isHTMLResponseBody(data),
+               (http.statusCode == 401 && parseGoogleJSONError(data) != nil)
+                || (http.statusCode == 400 && isOAuthPermanentGrantError(data)) {
                 throw GoogleAPIError.unauthorized(clean)
             }
             throw GoogleAPIError.httpError(status: http.statusCode, message: clean)
@@ -340,6 +342,11 @@ public enum GoogleAPIClient {
         return nil
     }
 
+    private static func isOAuthPermanentGrantError(_ data: Data) -> Bool {
+        guard let code = parseGoogleJSONError(data)?.status?.lowercased() else { return false }
+        return ["invalid_grant", "invalid_client", "unauthorized_client"].contains(code)
+    }
+
     public static func sanitizeHTTPErrorBody(_ data: Data, status: Int) -> String {
         if let parsed = parseGoogleJSONError(data) {
             return parsed.message
@@ -372,28 +379,32 @@ public enum GoogleAPIClient {
         var effectiveProjectId: String?
 
         var models: [ModelQuota] = []
-        var lastError: Error?
-        var confirmedForbiddenReason: String?
+        var productionForbiddenReason: String?
+        var productionTransientError: Error?
+        var sandboxError: Error?
         var succeeded = false
 
         for endpoint in fetchModelsEndpoints {
+            let isSandbox = endpoint.host?.hasSuffix(".sandbox.googleapis.com") == true
+            var lastError: Error?
             var payloadDict: [String: Any] = [:]
             if let pid = seedProjectId, !pid.isEmpty { payloadDict["project"] = pid }
             var attempt = 0
             var transientRetried = false
             while attempt < 3 {
                 attempt += 1
+                lastError = nil
                 do {
                     let (status, data) = try await postJSON(url: endpoint, body: payloadDict, accessToken: accessToken, userAgent: cliUserAgent)
                     if status == 403 {
-                        if let v = parseValidationError(data) {
+                        if !isSandbox, let v = parseValidationError(data) {
                             return AccountQuota(
                                 models: [],
                                 quotaGroups: [],
                                 subscriptionTier: resolvedTier,
                                 tierDisplayName: resolvedTierDisplay,
                                 isTrial: resolvedIsTrial,
-                                projectId: seedProjectId,
+                                projectId: payloadDict["project"] as? String,
                                 isForbidden: true,
                                 forbiddenReason: v.message,
                                 validationRequired: true,
@@ -409,14 +420,18 @@ public enum GoogleAPIClient {
                         // Only treat structured Google API JSON 403s as account-level Forbidden;
                         // HTML 403 pages (GFE geo/VPN/WAF/captive portal) are transient gateway errors
                         // and must NEVER wipe cached quotas or permanently mark the account forbidden.
-                        if let jsonErr = parseGoogleJSONError(data) {
-                            confirmedForbiddenReason = jsonErr.message
+                        if !isSandbox, !isHTMLResponseBody(data), let jsonErr = parseGoogleJSONError(data) {
+                            productionForbiddenReason = jsonErr.message
                         } else {
                             lastError = GoogleAPIError.httpError(status: 403, message: sanitizeHTTPErrorBody(data, status: 403))
                         }
                         break
                     }
                     if status == 401 {
+                        if isSandbox || isHTMLResponseBody(data) || parseGoogleJSONError(data) == nil {
+                            lastError = GoogleAPIError.httpError(status: 401, message: sanitizeHTTPErrorBody(data, status: 401))
+                            break
+                        }
                         throw GoogleAPIError.unauthorized("Access token rejected by quota API")
                     }
                     if (200..<300).contains(status) {
@@ -425,7 +440,7 @@ public enum GoogleAPIClient {
                             lastError = GoogleAPIError.invalidResponse(sanitizeHTTPErrorBody(data, status: status))
                             break
                         }
-                        effectiveProjectId = (payloadDict["project"] as? String) ?? seedProjectId
+                        effectiveProjectId = payloadDict["project"] as? String
                         models = parseFetchAvailableModels(data)
                         succeeded = true
                         break
@@ -447,17 +462,21 @@ public enum GoogleAPIClient {
                 }
             }
             if succeeded { break }
+            if let lastError {
+                if isSandbox { sandboxError = lastError }
+                else { productionTransientError = lastError }
+            }
         }
 
         if !succeeded {
-            if let forbiddenReason = confirmedForbiddenReason, lastError == nil {
+            if let forbiddenReason = productionForbiddenReason, productionTransientError == nil {
                 return AccountQuota(
                     models: [],
                     quotaGroups: [],
                     subscriptionTier: resolvedTier,
                     tierDisplayName: resolvedTierDisplay,
                     isTrial: resolvedIsTrial,
-                    projectId: seedProjectId,
+                    projectId: effectiveProjectId,
                     isForbidden: true,
                     forbiddenReason: forbiddenReason,
                     validationRequired: projectCtx.validation != nil,
@@ -466,30 +485,12 @@ public enum GoogleAPIClient {
                     lastUpdated: Int64(Date().timeIntervalSince1970)
                 )
             }
-            if let lastError {
-                throw lastError
-            }
-            if let forbiddenReason = confirmedForbiddenReason {
-                return AccountQuota(
-                    models: [],
-                    quotaGroups: [],
-                    subscriptionTier: resolvedTier,
-                    tierDisplayName: resolvedTierDisplay,
-                    isTrial: resolvedIsTrial,
-                    projectId: seedProjectId,
-                    isForbidden: true,
-                    forbiddenReason: forbiddenReason,
-                    validationRequired: projectCtx.validation != nil,
-                    validationURL: projectCtx.validation?.url,
-                    validationMessage: projectCtx.validation?.message,
-                    lastUpdated: Int64(Date().timeIntervalSince1970)
-                )
-            }
+            if let error = productionTransientError ?? sandboxError { throw error }
             throw GoogleAPIError.invalidResponse("All quota endpoints failed")
         }
 
         // 3. retrieveUserQuotaSummary (Hub UA — returns Gemini 4 / Claude groups AND detects VALIDATION_REQUIRED!)
-        let summaryResult = await fetchQuotaSummary(accessToken: accessToken, projectId: effectiveProjectId ?? seedProjectId)
+        let summaryResult = await fetchQuotaSummary(accessToken: accessToken, projectId: effectiveProjectId)
         let validation = summaryResult.validation ?? projectCtx.validation
         // If retrieveUserQuotaSummary transiently failed (groups == nil), preserve cached 5h/7d groups
         // instead of dropping dual-window buckets back to flat per-model bars.
@@ -508,7 +509,7 @@ public enum GoogleAPIClient {
             subscriptionTier: resolvedTier,
             tierDisplayName: resolvedTierDisplay,
             isTrial: resolvedIsTrial,
-            projectId: effectiveProjectId ?? seedProjectId,
+            projectId: effectiveProjectId,
             isForbidden: false,
             forbiddenReason: nil,
             validationRequired: validation != nil,
@@ -661,14 +662,12 @@ public enum GoogleAPIClient {
                 let reason = (detail["reason"] as? String)?.uppercased() ?? ""
                 let meta = detail["metadata"] as? [String: Any]
                 let rawURL = (meta?["validation_url"] as? String) ?? (meta?["validationUrl"] as? String)
-                if reason == "VALIDATION_REQUIRED" || rawURL != nil {
+                let trustedURL = normalizeTrustedGoogleValidationURL(rawURL)
+                if reason == "VALIDATION_REQUIRED" || trustedURL != nil {
                     let msg = (meta?["validation_error_message"] as? String)
                         ?? topMessage
                         ?? "Verify your account to continue."
-                    return ValidationInfo(
-                        message: msg,
-                        url: normalizeTrustedGoogleValidationURL(rawURL)
-                    )
+                    return ValidationInfo(message: msg, url: trustedURL)
                 }
             }
         }
@@ -730,12 +729,10 @@ public enum GoogleAPIClient {
             for item in ineligible {
                 let code = (item["reasonCode"] as? String)?.uppercased() ?? ""
                 let rawURL = (item["validationUrl"] as? String) ?? (item["validation_url"] as? String)
-                if code == "VALIDATION_REQUIRED" || rawURL != nil {
+                let trustedURL = normalizeTrustedGoogleValidationURL(rawURL)
+                if code == "VALIDATION_REQUIRED" || trustedURL != nil {
                     let msg = (item["reasonMessage"] as? String) ?? "Verification required"
-                    validation = ValidationInfo(
-                        message: msg,
-                        url: normalizeTrustedGoogleValidationURL(rawURL)
-                    )
+                    validation = ValidationInfo(message: msg, url: trustedURL)
                     break
                 }
             }
@@ -752,15 +749,17 @@ public enum GoogleAPIClient {
 
     public static func parseFetchAvailableModels(_ data: Data) -> [ModelQuota] {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let modelsMap = obj["models"] as? [String: [String: Any]] else {
+              let modelsMap = obj["models"] as? [String: Any] else {
             return []
         }
 
         // 1. Build variant -> (familyId, cleanDisplayName) map from groupedModels if available
         var variantToFamily: [String: (id: String, displayName: String)] = [:]
-        if let grouped = obj["groupedModels"] as? [String: [String: Any]] {
-            for (familyId, gInfo) in grouped {
-                let gName = (gInfo["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? familyId
+        if let grouped = obj["groupedModels"] as? [String: Any] {
+            for (familyId, value) in grouped {
+                guard let gInfo = value as? [String: Any] else { continue }
+                let displayName = (gInfo["displayName"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+                let gName = displayName.isEmpty ? familyId : displayName
                 variantToFamily[familyId.lowercased()] = (familyId, gName)
                 if let levels = gInfo["supportedThinkingLevels"] as? [[String: Any]] {
                     for lvl in levels {
@@ -807,7 +806,7 @@ public enum GoogleAPIClient {
         for rawId in candidateIds {
             let lower = rawId.lowercased()
             if lower.hasSuffix("-disabled") || lower.contains("-disabled-") { continue }
-            guard let info = modelsMap[rawId],
+            guard let info = modelsMap[rawId] as? [String: Any],
                   let qInfo = info["quotaInfo"] as? [String: Any] else {
                 continue
             }
@@ -836,7 +835,7 @@ public enum GoogleAPIClient {
                 }
             }
 
-            let pct = Int(floor(max(0.0, min(1.0, fraction)) * 100.0))
+            let pct = Int(floor(max(0.0, min(1.0, fraction)) * 100.0 + 1e-9))
 
             let canonicalId: String
             let canonicalName: String
@@ -852,8 +851,12 @@ public enum GoogleAPIClient {
             let dispKey = canonicalName.lowercased()
             let familyKey = displayNameToFamilyKey[dispKey] ?? canonicalId.lowercased()
             if var existing = byFamily[familyKey] {
-                existing.percentage = min(existing.percentage, pct)
-                existing.resetTime = earlierResetTime(existing.resetTime, reset)
+                if pct < existing.percentage {
+                    existing.percentage = pct
+                    existing.resetTime = reset
+                } else if pct == existing.percentage {
+                    existing.resetTime = earlierResetTime(existing.resetTime, reset)
+                }
                 byFamily[familyKey] = existing
             } else {
                 displayNameToFamilyKey[dispKey] = familyKey

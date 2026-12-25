@@ -79,11 +79,20 @@ public struct AccountStore: Sendable {
             } else {
                 var cleanAccount = account
                 cleanAccount.email = trimmedEmail
+                cleanAccount.id = Self.uniqueID(cleanAccount.id, in: db)
                 db.accounts.append(cleanAccount)
             }
         }
         try saveUnlocked(db)
         return db
+    }
+
+    private static func uniqueID(_ raw: String, in db: AccountsDatabase) -> String {
+        let id = raw.trimmingCharacters(in: .whitespacesAndNewlines)
+        if id.isEmpty || db.accounts.contains(where: { $0.id == id }) {
+            return UUID().uuidString.lowercased()
+        }
+        return id
     }
 
     /// Background updates must still refer to the same account and credential on disk.
@@ -98,7 +107,20 @@ public struct AccountStore: Sendable {
     private static func newerToken(_ incoming: OAuthTokenData, than stored: OAuthTokenData) -> OAuthTokenData {
         guard !incoming.accessToken.isEmpty,
               stored.accessToken.isEmpty || incoming.normalizedExpiryTimestamp > stored.normalizedExpiryTimestamp else { return stored }
-        return incoming
+        var token = incoming
+        let trimmed = incoming.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        token.refreshToken = trimmed.isEmpty ? stored.refreshToken : trimmed
+        return token
+    }
+
+    private static func mergedToken(_ incoming: OAuthTokenData, over stored: OAuthTokenData) -> OAuthTokenData {
+        let trimmed = incoming.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty, trimmed != stored.refreshToken else {
+            return newerToken(incoming, than: stored)
+        }
+        var rotated = incoming
+        rotated.refreshToken = trimmed
+        return rotated
     }
 
     private static func mergeQuota(_ incoming: AccountQuota?, over existing: AccountQuota?, incomingHasError: Bool) -> AccountQuota? {
@@ -109,14 +131,16 @@ public struct AccountStore: Sendable {
             return prev
         }
         // If an errored refresh carried empty quota shells, keep cached quota bars intact.
-        if incomingHasError && next.models.isEmpty && next.quotaGroups.isEmpty && (!prev.models.isEmpty || !prev.quotaGroups.isEmpty) {
+        if incomingHasError && !next.isForbidden && !next.needsVerification && next.models.isEmpty
+            && next.quotaGroups.isEmpty && (!prev.models.isEmpty || !prev.quotaGroups.isEmpty) {
             return prev
         }
         if !next.isForbidden && !next.needsVerification {
             if next.quotaGroups.isEmpty && !prev.quotaGroups.isEmpty {
                 next.quotaGroups = prev.quotaGroups
             }
-            if next.projectId == nil { next.projectId = prev.projectId }
+            // A successful projectless retry deliberately clears a rejected project ID.
+            if incomingHasError && next.projectId == nil { next.projectId = prev.projectId }
             if next.subscriptionTier == nil {
                 next.subscriptionTier = prev.subscriptionTier
                 next.tierDisplayName = prev.tierDisplayName
@@ -134,7 +158,7 @@ public struct AccountStore: Sendable {
         var db = try loadOrThrowUnlocked()
         var changed = false
         for account in accounts {
-            let expectedRT = expectedRefreshTokens[account.id] ?? account.token.refreshToken
+            let expectedRT = expectedRefreshTokens[account.id] ?? account.token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
             guard let idx = Self.matchingIndex(
                 in: db, id: account.id, email: account.email, refreshToken: expectedRT
             ) else { continue }
@@ -144,18 +168,17 @@ public struct AccountStore: Sendable {
             merged.createdAt = existing.createdAt
             merged.disabled = existing.disabled
             merged.lastUsed = max(existing.lastUsed, account.lastUsed)
-            if account.token.refreshToken != existing.token.refreshToken && !account.token.refreshToken.isEmpty {
-                merged.token = account.token
-            } else {
-                merged.token = Self.newerToken(account.token, than: existing.token)
-            }
+            merged.token = Self.mergedToken(account.token, over: existing.token)
             let existingTs = existing.quota?.lastUpdated ?? 0
             let incomingTs = account.quota?.lastUpdated ?? 0
             let incomingHasError = (account.lastError?.isEmpty == false)
             merged.quota = Self.mergeQuota(account.quota, over: existing.quota, incomingHasError: incomingHasError)
-            // Do not let a stale failed refresh overwrite a newer healthy snapshot on disk.
-            if incomingHasError && existing.lastError == nil && existingTs > incomingTs {
-                merged.lastError = nil
+            // Older snapshots can neither clear nor introduce errors without a newer explicit failure.
+            if existingTs > incomingTs && (!incomingHasError || (account.lastErrorAt ?? 0) < existingTs) {
+                merged.lastError = existing.lastError
+                merged.lastErrorAt = existing.lastErrorAt
+            } else if !incomingHasError {
+                merged.lastErrorAt = nil
             }
             db.accounts[idx] = merged
             changed = true
@@ -178,13 +201,9 @@ public struct AccountStore: Sendable {
         let lock = try StoreLock(fileURL)
         defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
-        let matchRT = expectedRefreshToken ?? token.refreshToken
+        let matchRT = expectedRefreshToken ?? token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
         if let idx = Self.matchingIndex(in: db, id: accountId, email: email, refreshToken: matchRT) {
-            if token.refreshToken != db.accounts[idx].token.refreshToken && !token.refreshToken.isEmpty {
-                db.accounts[idx].token = token
-            } else {
-                db.accounts[idx].token = Self.newerToken(token, than: db.accounts[idx].token)
-            }
+            db.accounts[idx].token = Self.mergedToken(token, over: db.accounts[idx].token)
             if let lastUsed {
                 db.accounts[idx].lastUsed = max(db.accounts[idx].lastUsed, lastUsed)
             }
@@ -304,7 +323,7 @@ public struct AccountStore: Sendable {
                             buckets.append(QuotaBucket(bucketId: bId, window: win, remainingFraction: frac, resetTime: reset, displayName: bDisp))
                         }
                     }
-                    if !gName.isEmpty {
+                    if !gName.isEmpty && !buckets.isEmpty {
                         groups.append(QuotaGroup(displayName: gName, description: gDesc, buckets: buckets))
                     }
                 }
@@ -329,13 +348,13 @@ public struct AccountStore: Sendable {
             )
         }
 
-        let id = (obj["id"] as? String) ?? UUID().uuidString.lowercased()
+        let id = (obj["id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         let name = obj["name"] as? String
         let createdRaw = (obj["created_at"] as? NSNumber)?.int64Value ?? Int64(Date().timeIntervalSince1970)
         let lastUsedRaw = (obj["last_used"] as? NSNumber)?.int64Value ?? createdRaw
 
         return ManagedAccount(
-            id: id,
+            id: id.isEmpty ? UUID().uuidString.lowercased() : id,
             email: email,
             name: name,
             token: token,
@@ -377,7 +396,7 @@ public struct AccountStore: Sendable {
         var updated = 0
 
         for (key, acc) in bestByEmail.sorted(by: { $0.key < $1.key }) {
-            if let idx = db.accounts.firstIndex(where: { $0.email.lowercased() == key }) {
+            if let idx = db.accounts.firstIndex(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }) {
                 var merged = db.accounts[idx]
                 guard merged.token.refreshToken == acc.token.refreshToken else { continue }
                 merged.token = Self.newerToken(acc.token, than: merged.token)
@@ -386,7 +405,9 @@ public struct AccountStore: Sendable {
                 db.accounts[idx] = merged
                 updated += 1
             } else {
-                db.accounts.append(acc)
+                var clean = acc
+                clean.id = Self.uniqueID(acc.id, in: db)
+                db.accounts.append(clean)
                 imported += 1
             }
         }
@@ -572,6 +593,7 @@ public struct AccountStore: Sendable {
                     existing.token = token
                     existing.quota = nil
                     existing.lastError = nil
+                    existing.lastErrorAt = nil
                 }
                 if existing.name == nil { existing.name = entry.name }
                 db.accounts[idx] = existing

@@ -169,7 +169,7 @@ struct AccountsTabView: View {
             .buttonStyle(.bordered)
             .controlSize(.small)
             .help("Warm up 5h quota windows for all eligible accounts with a minimal 'hi' ping")
-            .disabled(engine.accounts.isEmpty || engine.isWarmingUpAll || engine.isRefreshingAll)
+            .disabled(engine.accounts.isEmpty || engine.isWarmingUpAll || engine.isRefreshingAll || !engine.warmingUpIds.isEmpty)
 
             Button {
                 Task { await engine.refreshAllQuotas() }
@@ -724,15 +724,7 @@ struct AccountCardView: View {
                 } else if !sortedModels.isEmpty {
                     let visible = showAllModels ? sortedModels : Array(sortedModels.prefix(6))
                     VStack(alignment: .leading, spacing: 8) {
-                        LazyVGrid(columns: columns, spacing: 8) {
-                            ForEach(visible) { model in
-                                QuotaBarRow(
-                                    label: model.label,
-                                    percentage: model.effectivePercentage(),
-                                    resetText: QuotaFormatting.formatResetCountdown(model.resetTime)
-                                )
-                            }
-                        }
+                        modelGrid(visible, spacing: 8)
                         if sortedModels.count > 6 {
                             Button(showAllModels ? "Show less" : "Show all \(sortedModels.count) models") {
                                 withAnimation(.easeInOut(duration: 0.15)) { showAllModels.toggle() }
@@ -774,14 +766,20 @@ struct AccountCardView: View {
             .buttonStyle(.plain)
 
             if showAllModels {
-                LazyVGrid(columns: columns, spacing: 6) {
-                    ForEach(models) { model in
-                        QuotaBarRow(
-                            label: model.label,
-                            percentage: model.percentage,
-                            resetText: QuotaFormatting.formatResetCountdown(model.resetTime)
-                        )
-                    }
+                modelGrid(models, spacing: 6)
+            }
+        }
+    }
+
+    private func modelGrid(_ models: [ModelQuota], spacing: CGFloat) -> some View {
+        TimelineView(.periodic(from: .now, by: 30)) { ctx in
+            LazyVGrid(columns: columns, spacing: spacing) {
+                ForEach(models) { model in
+                    QuotaBarRow(
+                        label: model.label,
+                        percentage: model.effectivePercentage(now: ctx.date),
+                        resetText: QuotaFormatting.formatResetCountdown(model.resetTime, now: ctx.date)
+                    )
                 }
             }
         }

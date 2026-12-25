@@ -29,6 +29,7 @@ final class AccountsEngine: ObservableObject {
     private nonisolated(unsafe) var workspaceCenterTokens: [NSObjectProtocol] = []
     private nonisolated(unsafe) var darwinObserverRegistered: Bool = false
     private var lastRefreshCompletedAt: Date?
+    private var pendingImportRefreshes: Set<String> = []
     var onAccountsChanged: (([ManagedAccount]) -> Void)?
 
     /// Background periodic quota refresh interval for all accounts (10 minutes).
@@ -204,17 +205,20 @@ final class AccountsEngine: ObservableObject {
             if age < minInterval { return }
         }
         refreshingIds.insert(active.id)
-        defer { refreshingIds.remove(active.id) }
+        defer {
+            refreshingIds.remove(active.id)
+            retryPendingImport(for: active.id)
+        }
 
         let outcome = await Self.fetchFreshAccountState(active)
-        applyTransientError(outcome)
-        if let db = try? store.mergeExisting([outcome.account], expectedRefreshTokens: [active.id: active.token.refreshToken]) {
-            setSortedAccounts(db.accounts)
-        }
+        try? mergeRefreshes([outcome], expectedTokens: [active.id: active.token.refreshToken])
     }
 
     private func setSortedAccounts(_ list: [ManagedAccount]) {
         let sorted = ManagedAccount.sortedForDisplay(list)
+        let ids = Set(sorted.map(\.id))
+        transientRefreshErrors = transientRefreshErrors.filter { ids.contains($0.key) }
+        pendingImportRefreshes.formIntersection(ids)
         self.accounts = sorted
         onAccountsChanged?(sorted)
     }
@@ -281,11 +285,41 @@ final class AccountsEngine: ObservableObject {
         }
     }
 
-    private func applyTransientError(_ outcome: RefreshOutcome) {
-        if let err = outcome.transientError, !err.isEmpty {
-            transientRefreshErrors[outcome.account.id] = err
+    private func mergeRefreshes(_ outcomes: [RefreshOutcome], expectedTokens: [String: String]) throws {
+        let savedDB = try store.mergeExisting(outcomes.map(\.account), expectedRefreshTokens: expectedTokens)
+        let savedByID = Dictionary(uniqueKeysWithValues: savedDB.accounts.map { ($0.id, $0) })
+        for outcome in outcomes {
+            let fetched = outcome.account
+            guard let saved = savedByID[fetched.id], saved.token.refreshToken == fetched.token.refreshToken,
+                  (saved.quota?.lastUpdated ?? 0) <= (fetched.quota?.lastUpdated ?? 0) else { continue }
+            transientRefreshErrors[saved.id] = outcome.transientError
+        }
+        setSortedAccounts(savedDB.accounts)
+    }
+
+    private func upsertSignIn(_ outcome: RefreshOutcome) throws {
+        let db = try store.upsert(outcome.account)
+        let key = outcome.account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+        if let saved = db.accounts.first(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }) {
+            transientRefreshErrors[saved.id] = outcome.transientError
+        }
+        setSortedAccounts(db.accounts)
+    }
+
+    private func isBusy(_ id: String) -> Bool {
+        refreshingIds.contains(id) || warmingUpIds.contains(id) || verifyingIds.contains(id)
+    }
+
+    private func retryPendingImport(for id: String) {
+        guard pendingImportRefreshes.remove(id) != nil else { return }
+        Task { [weak self] in await self?.refreshAfterImport(for: id) }
+    }
+
+    private func refreshAfterImport(for id: String) async {
+        if isBusy(id) {
+            pendingImportRefreshes.insert(id)
         } else {
-            transientRefreshErrors.removeValue(forKey: outcome.account.id)
+            await refreshQuota(for: id)
         }
     }
 
@@ -293,17 +327,18 @@ final class AccountsEngine: ObservableObject {
 
     func refreshQuota(for accountId: String) async {
         guard let account = accounts.first(where: { $0.id == accountId }) else { return }
-        guard !refreshingIds.contains(accountId) else { return }
+        guard !isBusy(accountId) else { return }
         refreshingIds.insert(accountId)
-        defer { refreshingIds.remove(accountId) }
+        defer {
+            refreshingIds.remove(accountId)
+            retryPendingImport(for: accountId)
+        }
 
         logSink(.step, "Refreshing quota for \(account.email)…")
         let outcome = await Self.fetchFreshAccountState(account)
         let updated = outcome.account
-        applyTransientError(outcome)
         do {
-            let db = try store.mergeExisting([updated], expectedRefreshTokens: [account.id: account.token.refreshToken])
-            setSortedAccounts(db.accounts)
+            try mergeRefreshes([outcome], expectedTokens: [account.id: account.token.refreshToken])
             if let err = outcome.transientError ?? updated.lastError {
                 logSink(.warning, "\(account.email): \(err)")
             } else if updated.quota?.needsVerification == true {
@@ -322,9 +357,13 @@ final class AccountsEngine: ObservableObject {
 
     func warmUpAccount(for accountId: String, scope: GoogleAPIClient.WarmUpScope = .all) async {
         guard var account = accounts.first(where: { $0.id == accountId }) else { return }
-        guard !warmingUpIds.contains(accountId) else { return }
+        guard !isBusy(accountId) else { return }
         warmingUpIds.insert(accountId)
-        defer { warmingUpIds.remove(accountId) }
+        defer {
+            warmingUpIds.remove(accountId)
+            retryPendingImport(for: accountId)
+        }
+        let originalRT = account.token.refreshToken
 
         let targets = GoogleAPIClient.warmUpTargets(for: account, scope: scope)
         let targetDesc = targets.map(\.groupLabel).joined(separator: " + ")
@@ -332,9 +371,7 @@ final class AccountsEngine: ObservableObject {
 
         do {
             if account.token.isExpiredOrExpiringSoon {
-                let fresh = try await GoogleAPIClient.refreshAccessToken(refreshToken: account.token.refreshToken)
-                account.token = fresh
-                _ = try? store.updateToken(accountId: account.id, email: account.email, token: fresh)
+                account.token = try await GoogleAPIClient.refreshAccessToken(refreshToken: originalRT)
             }
         } catch {
             logSink(.error, "Warm-up token refresh failed for \(account.email): \(error.localizedDescription)")
@@ -363,26 +400,28 @@ final class AccountsEngine: ObservableObject {
             refreshingIds.insert(account.id)
             defer { refreshingIds.remove(account.id) }
             let outcome = await Self.fetchFreshAccountState(account)
-            applyTransientError(outcome)
-            if let db = try? store.mergeExisting([outcome.account], expectedRefreshTokens: [account.id: account.token.refreshToken]) {
+            // Commit the token and quota together: an earlier token write would invalidate originalRT.
+            try? mergeRefreshes([outcome], expectedTokens: [account.id: originalRT])
+        } else {
+            if let db = try? store.updateToken(accountId: account.id, email: account.email, token: account.token, expectedRefreshToken: originalRT) {
                 setSortedAccounts(db.accounts)
             }
-        } else {
             let errText = result.errors.joined(separator: "; ")
             logSink(.error, "Warm-up failed for \(account.email): \(errText)")
         }
     }
 
     func warmUpAllAccounts() async {
-        guard !isWarmingUpAll, warmingUpIds.isEmpty, !accounts.isEmpty else { return }
+        guard !isRefreshingAll, !isWarmingUpAll, warmingUpIds.isEmpty, !accounts.isEmpty else { return }
         let eligible = accounts.filter { acc in
-            !acc.isDisabled && !(acc.quota?.needsVerification ?? false) && !(acc.quota?.isForbidden ?? false)
+            !isBusy(acc.id) && !acc.isDisabled && !(acc.quota?.needsVerification ?? false) && !(acc.quota?.isForbidden ?? false)
         }
         guard !eligible.isEmpty else {
-            logSink(.warning, "Warm Up All: no eligible enabled accounts (all are disabled, forbidden, or require verification)")
+            logSink(.warning, "Warm Up All: no eligible accounts (busy, disabled, forbidden, or require verification)")
             return
         }
 
+        let expectedTokens = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, $0.token.refreshToken) })
         isWarmingUpAll = true
         for acc in eligible {
             warmingUpIds.insert(acc.id)
@@ -390,6 +429,7 @@ final class AccountsEngine: ObservableObject {
         defer {
             for acc in eligible {
                 warmingUpIds.remove(acc.id)
+                retryPendingImport(for: acc.id)
             }
             isWarmingUpAll = false
         }
@@ -443,6 +483,11 @@ final class AccountsEngine: ObservableObject {
 
         let okOutcomes = outcomes.filter(\.succeeded)
         for item in outcomes where !item.succeeded {
+            let acc = item.account
+            if let originalRT = expectedTokens[acc.id], acc.token.refreshToken != originalRT,
+               let db = try? store.updateToken(accountId: acc.id, email: acc.email, token: acc.token, expectedRefreshToken: originalRT) {
+                setSortedAccounts(db.accounts)
+            }
             logSink(.warning, "Warm-up failed for \(item.account.email): \(item.errors.joined(separator: "; "))")
         }
 
@@ -473,15 +518,11 @@ final class AccountsEngine: ObservableObject {
             return out
         }
 
-        for res in refreshedOutcomes { applyTransientError(res) }
-        let expectedTokens = Dictionary(uniqueKeysWithValues: okOutcomes.map { ($0.account.id, $0.account.token.refreshToken) })
-        let savedDB: AccountsDatabase
-        do { savedDB = try store.mergeExisting(refreshedOutcomes.map(\.account), expectedRefreshTokens: expectedTokens) }
+        do { try mergeRefreshes(refreshedOutcomes, expectedTokens: expectedTokens) }
         catch { logSink(.error, "Warm-up save failed: \(error.localizedDescription)"); return }
         if refreshedOutcomes.contains(where: { $0.transientError == nil && $0.account.lastError == nil }) {
             lastRefreshCompletedAt = Date()
         }
-        setSortedAccounts(savedDB.accounts)
         logSink(.success, "Warmed up \(okOutcomes.count)/\(eligible.count) account(s) — 5h quota windows active")
     }
 
@@ -490,9 +531,7 @@ final class AccountsEngine: ObservableObject {
         isRefreshingAll = true
         defer { isRefreshingAll = false }
 
-        let snapshot = accounts.filter {
-            !refreshingIds.contains($0.id) && !warmingUpIds.contains($0.id) && !verifyingIds.contains($0.id)
-        }
+        let snapshot = accounts.filter { !isBusy($0.id) }
         guard !snapshot.isEmpty else { return }
         for acc in snapshot {
             refreshingIds.insert(acc.id)
@@ -500,6 +539,7 @@ final class AccountsEngine: ObservableObject {
         defer {
             for acc in snapshot {
                 refreshingIds.remove(acc.id)
+                retryPendingImport(for: acc.id)
             }
         }
         if let reason {
@@ -531,18 +571,13 @@ final class AccountsEngine: ObservableObject {
             return out
         }
 
-        for res in outcomes {
-            applyTransientError(res)
-        }
         let expectedTokens = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.id, $0.token.refreshToken) })
-        let savedDB: AccountsDatabase
-        do { savedDB = try store.mergeExisting(outcomes.map(\.account), expectedRefreshTokens: expectedTokens) }
+        do { try mergeRefreshes(outcomes, expectedTokens: expectedTokens) }
         catch { logSink(.error, "Refresh save failed: \(error.localizedDescription)"); return }
         let okCount = outcomes.filter { $0.transientError == nil && $0.account.lastError == nil }.count
         if okCount > 0 {
             lastRefreshCompletedAt = Date()
         }
-        setSortedAccounts(savedDB.accounts)
         refreshActiveCLIDetection()
         if okCount < outcomes.count {
             let firstErr = outcomes.compactMap { $0.transientError ?? $0.account.lastError }.first ?? "transient error"
@@ -557,7 +592,7 @@ final class AccountsEngine: ObservableObject {
         let transientError: String?
     }
 
-    nonisolated private static func isPermanentAuthError(_ error: Error) -> Bool {
+    nonisolated static func isPermanentAuthError(_ error: Error) -> Bool {
         let desc = error.localizedDescription.lowercased()
         if case GoogleAPIError.unauthorized = error { return true }
         return desc.contains("invalid_grant") || desc.contains("invalid_client") || desc.contains("token has been expired or revoked")
@@ -595,6 +630,7 @@ final class AccountsEngine: ObservableObject {
                 acc.lastError = (quota.isForbidden && !quota.needsVerification)
                     ? (quota.forbiddenReason ?? "Forbidden (403)")
                     : nil
+                acc.lastErrorAt = acc.lastError == nil ? nil : Int64(Date().timeIntervalSince1970)
                 return RefreshOutcome(account: acc, transientError: nil)
             } catch {
                 lastError = error
@@ -608,13 +644,16 @@ final class AccountsEngine: ObservableObject {
 
         let errMsg = lastError?.localizedDescription ?? "Quota refresh failed"
         // Preserve healthy cached quota on transient network/GFE/HTML-403 failures instead of wiping the card & pool
-        if let err = lastError, !isPermanentAuthError(err), acc.quota != nil {
+        let permanent = lastError.map(isPermanentAuthError) ?? false
+        if !permanent, acc.quota != nil {
             if acc.lastError?.lowercased().contains("<html") == true || acc.lastError?.lowercased().contains("<!doctype") == true {
                 acc.lastError = nil
+                acc.lastErrorAt = nil
             }
             return RefreshOutcome(account: acc, transientError: errMsg)
         }
         acc.lastError = errMsg
+        acc.lastErrorAt = permanent ? Int64(Date().timeIntervalSince1970) : nil
         return RefreshOutcome(account: acc, transientError: nil)
     }
 
@@ -625,6 +664,7 @@ final class AccountsEngine: ObservableObject {
         isSwitchingId = accountId
         defer { isSwitchingId = nil }
 
+        let originalRT = account.token.refreshToken
         logSink(.step, "Switching agy CLI to \(account.email)…")
         do {
             if account.token.isExpiredOrExpiringSoon {
@@ -643,10 +683,11 @@ final class AccountsEngine: ObservableObject {
             let db: AccountsDatabase
             do {
                 db = try store.updateToken(
-                accountId: account.id,
-                email: account.email,
-                token: account.token,
-                lastUsed: account.lastUsed
+                    accountId: account.id,
+                    email: account.email,
+                    token: account.token,
+                    lastUsed: account.lastUsed,
+                    expectedRefreshToken: originalRT
                 )
             } catch {
                 logSink(.error, "CLI switched, but accounts.json update failed: \(error.localizedDescription)")
@@ -780,10 +821,8 @@ final class AccountsEngine: ObservableObject {
             var acc = ManagedAccount(email: info.email, name: info.name, token: token)
             let outcome = await Self.fetchFreshAccountState(acc)
             acc = outcome.account
-            applyTransientError(outcome)
             guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
-            let db = try store.upsert(acc)
-            setSortedAccounts(db.accounts)
+            try upsertSignIn(outcome)
             logSink(.success, "Added account \(acc.email) [\(acc.tierBadgeText ?? "—")]")
         } catch OAuthLoopbackError.cancelled {
             // Already logged by cancelOAuthSignIn()
@@ -820,9 +859,7 @@ final class AccountsEngine: ObservableObject {
             var acc = ManagedAccount(email: info.email, name: info.name, token: token)
             let outcome = await Self.fetchFreshAccountState(acc)
             acc = outcome.account
-            applyTransientError(outcome)
-            let db = try store.upsert(acc)
-            setSortedAccounts(db.accounts)
+            try upsertSignIn(outcome)
             logSink(.success, "Added account \(acc.email) [\(acc.tierBadgeText ?? "—")]")
         } catch {
             logSink(.error, "Import refresh token failed: \(error.localizedDescription)")
@@ -919,10 +956,10 @@ final class AccountsEngine: ObservableObject {
         }
 
         logSink(.success, "Batch import from \(sourceLabel): \(addedCount) added, \(updatedCount) updated — refreshing quotas…")
-        if isRefreshingAll {
-            let targets = accounts.filter { touchedEmails.contains($0.email.lowercased()) }
+        let targets = accounts.filter { touchedEmails.contains($0.email.lowercased()) }
+        if isRefreshingAll || isWarmingUpAll || targets.contains(where: { isBusy($0.id) }) {
             for acc in targets {
-                await refreshQuota(for: acc.id)
+                await refreshAfterImport(for: acc.id)
             }
         } else {
             await refreshAllQuotas()
@@ -976,29 +1013,32 @@ final class AccountsEngine: ObservableObject {
     /// Fetches a brand-new short-lived `plt=` verification URL live from Google before opening or copying.
     func handleFreshVerification(for accountId: String, openInBrowser: Bool) async {
         guard let account = accounts.first(where: { $0.id == accountId }) else { return }
-        guard !verifyingIds.contains(accountId) else { return }
+        guard !isBusy(accountId) else { return }
         verifyingIds.insert(accountId)
-        defer { verifyingIds.remove(accountId) }
+        defer {
+            verifyingIds.remove(accountId)
+            retryPendingImport(for: accountId)
+        }
 
         logSink(.step, "Fetching fresh verification link for \(account.email)…")
         refreshingIds.insert(accountId)
         defer { refreshingIds.remove(accountId) }
         let outcome = await Self.fetchFreshAccountState(account)
         let updated = outcome.account
-        applyTransientError(outcome)
-        if let db = try? store.mergeExisting([updated], expectedRefreshTokens: [account.id: account.token.refreshToken]) {
-            setSortedAccounts(db.accounts)
-        }
+        try? mergeRefreshes([outcome], expectedTokens: [account.id: account.token.refreshToken])
 
-        if let freshURL = updated.quota?.validationURL {
+        if outcome.transientError == nil, let freshURL = updated.quota?.validationURL {
             if openInBrowser {
                 openVerificationURL(freshURL)
             } else {
                 copyVerificationURL(freshURL)
             }
-        } else if updated.quota?.needsVerification == false && updated.lastError == nil {
+        } else if outcome.transientError == nil, updated.quota?.needsVerification == false && updated.lastError == nil {
             logSink(.success, "\(account.email) is already verified!")
         } else if let cached = account.quota?.validationURL {
+            if let error = outcome.transientError {
+                logSink(.warning, "Could not refresh verification link for \(account.email): \(error). Using cached link; it may have expired.")
+            }
             if openInBrowser {
                 openVerificationURL(cached)
             } else {

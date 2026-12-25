@@ -338,12 +338,14 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
             } else if s.hasPrefix("antigravity/") {
                 s = String(s.dropFirst("antigravity/".count))
             }
+            if s.hasSuffix("-disabled") { s.removeLast("-disabled".count) }
             for suffix in ["-xhigh", "-high", "-medium", "-low"] {
                 if s.hasSuffix(suffix) {
                     s = String(s.dropLast(suffix.count))
                     break
                 }
             }
+            if s == "gemini-4-helium" || s == "helium" { return "gemini-helium" }
             return s
         }
 
@@ -356,7 +358,16 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
                 seenAntigravityFamilies.insert(fam)
             }
             seenIds.insert(key)
-            list.append(item)
+            // Catalog insertion order must not override explicit rules or exact provider matches.
+            let target = resolveRoute(for: item.id, codexModels: codexModels).targetId
+            let label: String
+            switch target {
+            case Self.antigravityTargetId: label = "Antigravity"
+            case Self.codexTargetId: label = "Codex"
+            default: label = provider(for: target)?.name ?? item.providerLabel
+            }
+            list.append(CatalogModel(id: item.id, name: item.name, providerLabel: label,
+                                     reasoning: item.reasoning, behavesAs: item.behavesAs))
         }
 
         if antigravityEnabled {
@@ -679,14 +690,12 @@ public enum ClientConfigHelper {
         try FileManager.default.createDirectory(at: claudeDir, withIntermediateDirectories: true)
         let settingsURL = claudeDir.appendingPathComponent("settings.json")
 
-        var root: [String: Any] = [:]
-        if let (existing, parsed) = try existingConfig(settingsURL) {
-            root = parsed
-            let backupURL = claudeDir.appendingPathComponent("settings.openag.bak")
-            if !FileManager.default.fileExists(atPath: backupURL.path) {
-                try? SystemOps.atomicReplace(path: backupURL.path, data: existing, mode: 0o600)
-            }
-        }
+        let switchEnvURL = claudeDir.appendingPathComponent("provider-switch/env.sh")
+        let locks = try claudeLocks(settingsURL, switchEnvURL)
+        defer { withExtendedLifetime(locks) {} }
+        let settings = try existingConfig(settingsURL)
+        try saveBackup(settings?.0, for: settingsURL)
+        var root = settings?.1 ?? [:]
 
         var env = (root["env"] as? [String: Any]) ?? [:]
         for k in managedClaudeEnvKeys {
@@ -730,7 +739,6 @@ public enum ClientConfigHelper {
         try writeJSONAtomic(root, to: settingsURL)
 
         // Sync ~/.claude/provider-switch/env.sh if user has Claude Switch sourced from .zshrc
-        let switchEnvURL = claudeDir.appendingPathComponent("provider-switch/env.sh")
         if FileManager.default.fileExists(atPath: switchEnvURL.path) {
             let lines = [
                 "# Managed by Open AGManager Proxy",
@@ -740,7 +748,9 @@ public enum ClientConfigHelper {
                 "export ANTHROPIC_MODEL=\(shellQuote(effectiveModel))",
                 "export CLAUDE_CODE_DISABLE_NONESSENTIAL_TRAFFIC='1'"
             ]
-            try writeDataAtomic(Data((lines.joined(separator: "\n") + "\n").utf8), to: switchEnvURL)
+            try withRollback(of: settingsURL, snapshot: settings?.0) {
+                try writeDataAtomic(Data((lines.joined(separator: "\n") + "\n").utf8), to: switchEnvURL)
+            }
         }
     }
 
@@ -749,23 +759,26 @@ public enum ClientConfigHelper {
     ) throws {
         let claudeDir = homeDirectory.appendingPathComponent(".claude", isDirectory: true)
         let settingsURL = claudeDir.appendingPathComponent("settings.json")
-        if let existing = try? Data(contentsOf: settingsURL),
-           var root = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] {
-            if var env = root["env"] as? [String: Any] {
-                for k in managedClaudeEnvKeys {
-                    env.removeValue(forKey: k)
-                }
-                root["env"] = env
-            }
-            root.removeValue(forKey: "model")
-            root.removeValue(forKey: "modelPicker")
+        let switchEnvURL = claudeDir.appendingPathComponent("provider-switch/env.sh")
+        let locks = try claudeLocks(settingsURL, switchEnvURL)
+        defer { withExtendedLifetime(locks) {} }
+        let settings = try existingConfig(settingsURL)
+        if var root = settings?.1 {
+            let backup = backupConfig(for: settingsURL)
+            var env = root["env"] as? [String: Any] ?? [:]
+            let original = backup["env"] as? [String: Any]
+            for key in managedClaudeEnvKeys { env[key] = original?[key] }
+            root["env"] = env.isEmpty && original == nil ? nil : env
+            root["model"] = backup["model"]
+            root["modelPicker"] = backup["modelPicker"]
             try writeJSONAtomic(root, to: settingsURL)
         }
 
-        let switchEnvURL = claudeDir.appendingPathComponent("provider-switch/env.sh")
         if FileManager.default.fileExists(atPath: switchEnvURL.path) {
             let content = "# Cleared by Open AGManager (Claude Pro default)\nunset " + managedClaudeEnvKeys.joined(separator: " ") + "\n"
-            try writeDataAtomic(Data(content.utf8), to: switchEnvURL)
+            try withRollback(of: settingsURL, snapshot: settings?.0) {
+                try writeDataAtomic(Data(content.utf8), to: switchEnvURL)
+            }
         }
     }
 
@@ -800,14 +813,11 @@ public enum ClientConfigHelper {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let configURL = dir.appendingPathComponent("opencode.json")
 
-        var root: [String: Any] = ["$schema": "https://opencode.ai/config.json"]
-        if let (existing, parsed) = try existingConfig(configURL) {
-            root = parsed
-            let backupURL = dir.appendingPathComponent("opencode.openag.bak")
-            if !FileManager.default.fileExists(atPath: backupURL.path) {
-                try? SystemOps.atomicReplace(path: backupURL.path, data: existing, mode: 0o600)
-            }
-        }
+        let lock = try StoreLock(configURL)
+        defer { withExtendedLifetime(lock) {} }
+        let config = try existingConfig(configURL)
+        try saveBackup(config?.0, for: configURL)
+        var root = config?.1 ?? ["$schema": "https://opencode.ai/config.json"]
 
         let cleanBase = baseURL.trimmingCharacters(in: CharacterSet(charactersIn: "/"))
         let effectiveKey = apiKey.isEmpty ? "sk-openag-local" : apiKey
@@ -858,28 +868,25 @@ public enum ClientConfigHelper {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         let configURL = homeDirectory.appendingPathComponent(".config/opencode/opencode.json")
-        guard let existing = try? Data(contentsOf: configURL),
-              var root = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] else {
-            return
-        }
+        let lock = try StoreLock(configURL)
+        defer { withExtendedLifetime(lock) {} }
+        guard var root = try existingConfig(configURL)?.1 else { return }
+        let backup = backupConfig(for: configURL)
         if var providers = root["provider"] as? [String: Any] {
-            providers.removeValue(forKey: "openag")
+            providers["openag"] = (backup["provider"] as? [String: Any])?["openag"]
             if providers.isEmpty {
                 root.removeValue(forKey: "provider")
             } else {
                 root["provider"] = providers
             }
         }
-        if let enabled = root["enabled_providers"] as? [String] {
+        if let enabled = root["enabled_providers"] as? [String],
+           (backup["enabled_providers"] as? [String])?.contains("openag") != true {
             let remaining = enabled.filter { $0 != "openag" }
-            if remaining.isEmpty {
-                root.removeValue(forKey: "enabled_providers")
-            } else {
-                root["enabled_providers"] = remaining
-            }
+            root["enabled_providers"] = remaining.isEmpty ? backup["enabled_providers"] : remaining
         }
         if let model = root["model"] as? String, model.hasPrefix("openag/") {
-            root.removeValue(forKey: "model")
+            root["model"] = backup["model"]
         }
         try writeJSONAtomic(root, to: configURL)
     }
@@ -917,15 +924,15 @@ public enum ClientConfigHelper {
         let effectiveKey = apiKey.isEmpty ? "sk-openag-local" : apiKey
         var effectiveModel = defaultModel.isEmpty ? "claude-sonnet-5-5-high" : defaultModel
 
+        let modelsURL = dir.appendingPathComponent("models.json")
         let settingsURL = dir.appendingPathComponent("settings.json")
-        var settingsRoot: [String: Any] = [:]
-        if let (existing, parsed) = try existingConfig(settingsURL) {
-            settingsRoot = parsed
-            let bak = dir.appendingPathComponent("settings.openag.bak")
-            if !FileManager.default.fileExists(atPath: bak.path) {
-                try? SystemOps.atomicReplace(path: bak.path, data: existing, mode: 0o600)
-            }
-        }
+        let locks = try [StoreLock(modelsURL), StoreLock(settingsURL)]
+        defer { withExtendedLifetime(locks) {} }
+        let previousModels = try existingConfig(modelsURL)
+        let settings = try existingConfig(settingsURL)
+        try saveBackup(previousModels?.0, for: modelsURL)
+        try saveBackup(settings?.0, for: settingsURL)
+        var settingsRoot = settings?.1 ?? [:]
         if preserveExistingModel,
            (settingsRoot["defaultProvider"] as? String) == "openag",
            let existingModel = (settingsRoot["defaultModel"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
@@ -935,15 +942,7 @@ public enum ClientConfigHelper {
         }
 
         // 1. Update ~/.pi/agent/models.json
-        let modelsURL = dir.appendingPathComponent("models.json")
-        var modelsRoot: [String: Any] = [:]
-        if let (existing, parsed) = try existingConfig(modelsURL) {
-            modelsRoot = parsed
-            let bak = dir.appendingPathComponent("models.openag.bak")
-            if !FileManager.default.fileExists(atPath: bak.path) {
-                try? SystemOps.atomicReplace(path: bak.path, data: existing, mode: 0o600)
-            }
-        }
+        var modelsRoot = previousModels?.1 ?? [:]
 
         // Pi uses this budget for compaction, not as a wire parameter. Larger Codex
         // windows also replay more cached input per turn; keep the conservative default.
@@ -987,7 +986,9 @@ public enum ClientConfigHelper {
         } else {
             settingsRoot["enabledModels"] = ["openag/*"]
         }
-        try writeJSONAtomic(settingsRoot, to: settingsURL)
+        try withRollback(of: modelsURL, snapshot: previousModels?.0) {
+            try writeJSONAtomic(settingsRoot, to: settingsURL)
+        }
     }
 
     public static func resetPi(
@@ -995,11 +996,17 @@ public enum ClientConfigHelper {
     ) throws {
         let dir = homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
         let modelsURL = dir.appendingPathComponent("models.json")
-        if let existing = try? Data(contentsOf: modelsURL),
-           var root = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any],
-           var providers = root["providers"] as? [String: Any] {
-            providers.removeValue(forKey: "openag")
-            if providers.isEmpty && root.count == 1 {
+        let settingsURL = dir.appendingPathComponent("settings.json")
+        let locks = try [StoreLock(modelsURL), StoreLock(settingsURL)]
+        defer { withExtendedLifetime(locks) {} }
+        let models = try existingConfig(modelsURL)
+        let settings = try existingConfig(settingsURL)
+        var changedModels = false
+        if var root = models?.1, var providers = root["providers"] as? [String: Any], providers["openag"] != nil {
+            let backup = backupConfig(for: modelsURL)
+            providers["openag"] = (backup["providers"] as? [String: Any])?["openag"]
+            changedModels = true
+            if providers.isEmpty && root.count == 1 && backup.isEmpty {
                 try FileManager.default.removeItem(at: modelsURL)
             } else {
                 root["providers"] = providers
@@ -1007,22 +1014,20 @@ public enum ClientConfigHelper {
             }
         }
 
-        let settingsURL = dir.appendingPathComponent("settings.json")
-        if let existing = try? Data(contentsOf: settingsURL),
-           var root = (try? JSONSerialization.jsonObject(with: existing)) as? [String: Any] {
+        if var root = settings?.1 {
+            let backup = backupConfig(for: settingsURL)
             if (root["defaultProvider"] as? String) == "openag" {
-                root.removeValue(forKey: "defaultProvider")
-                root.removeValue(forKey: "defaultModel")
+                root["defaultProvider"] = backup["defaultProvider"]
+                root["defaultModel"] = backup["defaultModel"]
             }
             if let enabled = root["enabledModels"] as? [String] {
-                let remaining = enabled.filter { $0 != "openag/*" && !$0.hasPrefix("openag/") }
-                if remaining.isEmpty {
-                    root.removeValue(forKey: "enabledModels")
-                } else {
-                    root["enabledModels"] = remaining
-                }
+                let original = backup["enabledModels"] as? [String] ?? []
+                let remaining = enabled.filter { !$0.hasPrefix("openag/") || original.contains($0) }
+                root["enabledModels"] = remaining.isEmpty ? backup["enabledModels"] : remaining
             }
-            try writeJSONAtomic(root, to: settingsURL)
+            try withRollback(of: modelsURL, snapshot: models?.0, changed: changedModels) {
+                try writeJSONAtomic(root, to: settingsURL)
+            }
         }
     }
 
@@ -1146,6 +1151,42 @@ public enum ClientConfigHelper {
             meta["variants"] = variants
         }
         return meta
+    }
+
+    private static func claudeLocks(_ settings: URL, _ switchEnv: URL) throws -> [StoreLock] {
+        var locks = [try StoreLock(settings)]
+        if FileManager.default.fileExists(atPath: switchEnv.path) {
+            locks.append(try StoreLock(switchEnv))
+        }
+        return locks
+    }
+
+    private static func backupURL(for url: URL) -> URL {
+        url.deletingPathExtension().appendingPathExtension("openag.bak")
+    }
+
+    private static func saveBackup(_ data: Data?, for url: URL) throws {
+        let backup = backupURL(for: url)
+        guard !FileManager.default.fileExists(atPath: backup.path) else { return }
+        // Record an absent config too, so a second apply never backs up our own proxy values.
+        try writeDataAtomic(data ?? Data("{}".utf8), to: backup)
+    }
+
+    private static func backupConfig(for url: URL) -> [String: Any] {
+        (try? existingConfig(backupURL(for: url))?.1) ?? [:]
+    }
+
+    private static func withRollback(of url: URL, snapshot: Data?, changed: Bool = true, _ writeSecond: () throws -> Void) throws {
+        do {
+            try writeSecond()
+        } catch {
+            if changed, let snapshot {
+                try writeDataAtomic(snapshot, to: url)
+            } else if changed && FileManager.default.fileExists(atPath: url.path) {
+                try FileManager.default.removeItem(at: url)
+            }
+            throw error
+        }
     }
 
     private static func existingConfig(_ url: URL) throws -> (Data, [String: Any])? {

@@ -107,6 +107,7 @@ struct StatsTabView: View {
     }
     @State private var recentErrorsOnly: Bool = false
     @State private var showAllModels: Bool = false
+    @State private var showAllAccounts = false
     @State private var showAllRecent: Bool = false
     @State private var hoveredBucketId: Int64? = nil
     @State private var showClearConfirm: Bool = false
@@ -179,7 +180,7 @@ struct StatsTabView: View {
             .labelsHidden()
             .frame(width: 186)
 
-            if snapshot.availableProviders.count > 1 {
+            if snapshot.availableProviders.count > 1 || engine.selectedProvider != nil {
                 Menu {
                     Button {
                         engine.selectedProvider = nil
@@ -1083,12 +1084,9 @@ struct StatsTabView: View {
         let curveData = isCurvesMode ? buildCurveSeriesData(from: buckets, palette: palette) : (series: [], peaks: [], yCeiling: 100.0)
         let terraceData = isTerracesMode ? buildTerraceData(from: buckets) : (rects: [], totals: [], yCeiling: 100.0)
 
-        let curveXDomain = isCurvesMode ? paddedCurveXDomain(for: buckets) : nil
+        let curveXDomain = paddedCurveXDomain(for: buckets)
         let terraceXDomain: ClosedRange<Date>? = (isTerracesMode && !buckets.isEmpty)
             ? (buckets.first!.bucketStart...buckets.last!.bucketEnd)
-            : nil
-        let genericXDomain: ClosedRange<Date>? = (!buckets.isEmpty)
-            ? (buckets.first!.bucketStart...buckets.last!.bucketStart)
             : nil
         let latencyValid = (metric == .latency) ? buckets.filter { $0.avgTTFTMs != nil } : []
         let speedValid = (metric == .speed) ? buckets.filter { $0.avgTokensPerSec != nil } : []
@@ -1570,13 +1568,13 @@ struct StatsTabView: View {
                 baseChart
                     .chartXScale(domain: terraceXDomain)
                     .chartYScale(domain: 0...terraceData.yCeiling)
-            } else if metric == .latency, let genericXDomain {
+            } else if metric == .latency, let curveXDomain {
                 baseChart
-                    .chartXScale(domain: genericXDomain)
+                    .chartXScale(domain: curveXDomain)
                     .chartYScale(domain: 0...latencyCeiling)
-            } else if metric == .speed, let genericXDomain {
+            } else if metric == .speed, let curveXDomain {
                 baseChart
-                    .chartXScale(domain: genericXDomain)
+                    .chartXScale(domain: curveXDomain)
                     .chartYScale(domain: 0...speedCeiling)
             } else {
                 baseChart
@@ -1619,8 +1617,15 @@ struct StatsTabView: View {
     }
 
     private var providerMixCard: some View {
-        let items = Array(snapshot.providers.prefix(6))
-        let totalRangeTokens = items.reduce(0) { $0 + $1.totalTokens }
+        let providers = snapshot.providers
+        let items = Array(providers.prefix(6)) + providers.dropFirst(6).filter { $0.name == engine.selectedProvider }
+        let totalRangeTokens = providers.reduce(0) { total, provider in
+            let (sum, overflow) = total.addingReportingOverflow(provider.totalTokens)
+            return overflow ? Int.max : sum
+        }
+        let useTokens = totalRangeTokens > 0
+        let displayedTokens = engine.selectedProvider == nil ? totalRangeTokens : summary.totalTokens
+        let centerValue = useTokens ? displayedTokens : summary.totalRequests
 
         return VStack(alignment: .leading, spacing: 12) {
             HStack {
@@ -1652,11 +1657,11 @@ struct StatsTabView: View {
             if #available(macOS 14.0, *) {
                 HStack(spacing: 14) {
                     ZStack {
-                        Chart(items) { item in
+                        Chart(providers) { item in
                             let isDimmed = engine.selectedProvider != nil && engine.selectedProvider != item.name
-                            let sliceValue = totalRangeTokens > 0 ? item.totalTokens : item.requests
+                            let sliceValue = useTokens ? item.totalTokens : item.requests
                             SectorMark(
-                                angle: .value("Tokens", max(0, sliceValue)),
+                                angle: .value(useTokens ? "Tokens" : "Requests", max(0, sliceValue)),
                                 innerRadius: .ratio(0.64),
                                 angularInset: 2.0
                             )
@@ -1667,16 +1672,16 @@ struct StatsTabView: View {
                         .frame(width: 124, height: 124)
 
                         VStack(spacing: 1) {
-                            Text(UsageAnalytics.formatCompactNumber(engine.selectedProvider == nil ? totalRangeTokens : summary.totalTokens))
+                            Text(UsageAnalytics.formatCompactNumber(centerValue))
                                 .font(.system(size: 14, weight: .bold, design: .rounded))
                                 .monospacedDigit()
-                            Text("tokens")
+                            Text(useTokens ? "tokens" : "req")
                                 .font(.system(size: 9.5))
                                 .foregroundStyle(.secondary)
                         }
                     }
 
-                    providerLegendList(items)
+                    providerLegendList(items, useTokens: useTokens)
                 }
                 .frame(maxHeight: .infinity, alignment: .center)
             } else {
@@ -1693,7 +1698,7 @@ struct StatsTabView: View {
                     }
                     .frame(height: 12)
 
-                    providerLegendList(items)
+                    providerLegendList(items, useTokens: useTokens)
                 }
             }
         }
@@ -1709,7 +1714,7 @@ struct StatsTabView: View {
         )
     }
 
-    private func providerLegendList(_ items: [UsageCategoryStat]) -> some View {
+    private func providerLegendList(_ items: [UsageCategoryStat], useTokens: Bool) -> some View {
         VStack(alignment: .leading, spacing: 6) {
             ForEach(items) { item in
                 let isSelected = engine.selectedProvider == item.name
@@ -1727,7 +1732,7 @@ struct StatsTabView: View {
                             .lineLimit(1)
                             .truncationMode(.tail)
                         Spacer(minLength: 4)
-                        Text(UsageAnalytics.formatCompactNumber(item.totalTokens))
+                        Text(UsageAnalytics.formatCompactNumber(useTokens ? item.totalTokens : item.requests))
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                         Text(UsageAnalytics.formatPercent(item.tokenShare))
@@ -1750,9 +1755,16 @@ struct StatsTabView: View {
         .frame(maxWidth: .infinity, alignment: .leading)
     }
 
+    private func barScale(for items: [UsageCategoryStat]) -> (UsageCategoryStat) -> Double {
+        let hasAnyTokens = items.contains { $0.totalTokens > 0 }
+        let value: (UsageCategoryStat) -> Int = { hasAnyTokens ? $0.totalTokens : $0.requests }
+        let maximum = Double(max(1, items.map(value).max() ?? 1))
+        return { Double(value($0)) / maximum }
+    }
+
     private var topModelsCard: some View {
         let items = Array(snapshot.models.prefix(5))
-        let maxTokens = max(1, items.map(\.totalTokens).max() ?? 1)
+        let scale = barScale(for: items)
 
         return VStack(alignment: .leading, spacing: 10) {
             HStack {
@@ -1768,9 +1780,7 @@ struct StatsTabView: View {
                 ForEach(items) { item in
                     let prov = item.subtitle ?? ""
                     let tint = colorForProvider(prov)
-                    let ratio = item.totalTokens > 0
-                        ? Double(item.totalTokens) / Double(maxTokens)
-                        : Double(item.requests) / Double(max(1, items.map(\.requests).max() ?? 1))
+                    let ratio = scale(item)
 
                     VStack(alignment: .leading, spacing: 4) {
                         HStack(spacing: 5) {
@@ -1814,7 +1824,7 @@ struct StatsTabView: View {
                                             endPoint: .trailing
                                         )
                                     )
-                                    .frame(width: max(6, geo.size.width * ratio))
+                                    .frame(width: geo.size.width * ratio)
                             }
                         }
                         .frame(height: 5.5)
@@ -2046,7 +2056,7 @@ struct StatsTabView: View {
             return "\(count) model\(count == 1 ? "" : "s")"
         case .accounts:
             let active = snapshot.accounts.count
-            if !managedAccounts.isEmpty {
+            if showIdlePool && !managedAccounts.isEmpty {
                 return "\(active) active · \(managedAccounts.count) in pool"
             }
             return "\(active) account\(active == 1 ? "" : "s")"
@@ -2104,8 +2114,7 @@ struct StatsTabView: View {
 
     private var sourcesBreakdownTable: some View {
         let items = snapshot.providers
-        let maxTokens = max(1, items.map(\.totalTokens).max() ?? 1)
-        let maxReqs = max(1, items.map(\.requests).max() ?? 1)
+        let scale = barScale(for: items)
 
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -2126,9 +2135,7 @@ struct StatsTabView: View {
                     let tint = colorForProvider(item.name)
                     let isSelected = engine.selectedProvider == item.name
                     let isDimmed = engine.selectedProvider != nil && !isSelected
-                    let barRatio: Double = item.totalTokens > 0
-                        ? Double(item.totalTokens) / Double(maxTokens)
-                        : Double(item.requests) / Double(maxReqs)
+                    let barRatio = scale(item)
                     let barColor: Color = (item.successCount == 0 && item.errorCount > 0) ? .orange : tint
 
                     Button {
@@ -2162,7 +2169,7 @@ struct StatsTabView: View {
                                             .fill(Color.primary.opacity(0.07))
                                         Capsule()
                                             .fill(barColor.opacity(0.85))
-                                            .frame(width: max(5, geo.size.width * barRatio))
+                                            .frame(width: geo.size.width * barRatio)
                                     }
                                 }
                                 .frame(height: 3.5)
@@ -2220,8 +2227,7 @@ struct StatsTabView: View {
         let allItems = snapshot.models
         let limit = showAllModels ? allItems.count : min(allItems.count, 8)
         let items = Array(allItems.prefix(limit))
-        let maxTokens = max(1, allItems.map(\.totalTokens).max() ?? 1)
-        let maxReqs = max(1, allItems.map(\.requests).max() ?? 1)
+        let scale = barScale(for: allItems)
 
         return VStack(spacing: 0) {
             HStack(spacing: 8) {
@@ -2242,9 +2248,7 @@ struct StatsTabView: View {
                 ForEach(items) { item in
                     let prov = item.subtitle ?? ""
                     let tint = colorForProvider(prov)
-                    let barRatio: Double = item.totalTokens > 0
-                        ? Double(item.totalTokens) / Double(maxTokens)
-                        : Double(item.requests) / Double(maxReqs)
+                    let barRatio = scale(item)
                     let barColor: Color = (item.successCount == 0 && item.errorCount > 0) ? .orange : tint
 
                     HStack(spacing: 8) {
@@ -2272,7 +2276,7 @@ struct StatsTabView: View {
                                         .fill(Color.primary.opacity(0.07))
                                     Capsule()
                                         .fill(barColor.opacity(0.85))
-                                        .frame(width: max(5, geo.size.width * barRatio))
+                                        .frame(width: geo.size.width * barRatio)
                                 }
                             }
                             .frame(height: 3.5)
@@ -2338,23 +2342,25 @@ struct StatsTabView: View {
 
     // MARK: - Accounts Pool View
 
+    private var showIdlePool: Bool {
+        engine.selectedProvider == nil || engine.selectedProvider == "Antigravity"
+    }
+
     private var accountsBreakdownView: some View {
         let managedMap = Dictionary(
             managedAccounts.map { ($0.email.lowercased(), $0) },
             uniquingKeysWith: { first, _ in first }
         )
-        let activeItems = Array(snapshot.accounts.prefix(10))
+        let activeItems = showAllAccounts ? snapshot.accounts : Array(snapshot.accounts.prefix(10))
         let activeAntigravityEmails = Set(
             snapshot.accounts
                 .filter { ($0.subtitle ?? "Antigravity") == "Antigravity" }
                 .map { $0.name.lowercased() }
         )
-        let showIdlePool = (engine.selectedProvider == nil || engine.selectedProvider == "Antigravity")
         let idleAccounts: [ManagedAccount] = showIdlePool
             ? managedAccounts.filter { !activeAntigravityEmails.contains($0.email.lowercased()) }
             : []
-        let maxTokens = max(1, activeItems.map(\.totalTokens).max() ?? 1)
-        let maxReqs = max(1, activeItems.map(\.requests).max() ?? 1)
+        let scale = barScale(for: snapshot.accounts)
 
         return VStack(alignment: .leading, spacing: 10) {
             if !activeItems.isEmpty {
@@ -2377,9 +2383,7 @@ struct StatsTabView: View {
                             let prov = item.subtitle ?? "Antigravity"
                             let tint = colorForProvider(prov)
                             let managed = (prov == "Antigravity") ? managedMap[item.name.lowercased()] : nil
-                            let barRatio: Double = item.totalTokens > 0
-                                ? Double(item.totalTokens) / Double(maxTokens)
-                                : Double(item.requests) / Double(maxReqs)
+                            let barRatio = scale(item)
                             let barColor: Color = (item.successCount == 0 && item.errorCount > 0) ? .orange : tint
 
                             HStack(spacing: 8) {
@@ -2411,7 +2415,7 @@ struct StatsTabView: View {
                                                     .fill(Color.primary.opacity(0.07))
                                                 Capsule()
                                                     .fill(barColor.opacity(0.85))
-                                                    .frame(width: max(5, geo.size.width * barRatio))
+                                                    .frame(width: geo.size.width * barRatio)
                                             }
                                         }
                                         .frame(height: 3.5)
@@ -2456,6 +2460,15 @@ struct StatsTabView: View {
                             )
                         }
                     }
+                    if snapshot.accounts.count > 10 {
+                        Button(showAllAccounts ? "Show top 10 accounts" : "Show all \(snapshot.accounts.count) accounts") {
+                            showAllAccounts.toggle()
+                        }
+                        .buttonStyle(.plain)
+                        .font(.system(size: 10.5, weight: .medium))
+                        .foregroundStyle(.indigo)
+                        .padding(.top, 8)
+                    }
                 }
             } else if idleAccounts.isEmpty {
                 HStack(spacing: 8) {
@@ -2496,6 +2509,16 @@ struct StatsTabView: View {
         }
     }
 
+    private func accountWarning(for acct: ManagedAccount) -> (label: String, color: Color, help: String)? {
+        if acct.isDisabled { return ("Paused", .orange, "Account paused") }
+        if acct.quota?.needsVerification == true { return ("Verify", .orange, "Verification required") }
+        if acct.quota?.isForbidden == true { return ("Forbidden", .red, "Access forbidden") }
+        if let error = acct.lastError, !error.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+            return ("Error", .red, error)
+        }
+        return nil
+    }
+
     @ViewBuilder
     private func accountLiveBadges(for acct: ManagedAccount) -> some View {
         if let tier = acct.tierBadgeText {
@@ -2507,13 +2530,14 @@ struct StatsTabView: View {
                 .padding(.vertical, 1)
                 .background(tierColor.opacity(0.14), in: Capsule())
         }
-        if acct.isDisabled {
-            Text("Paused")
+        if let warning = accountWarning(for: acct) {
+            Text(warning.label)
                 .font(.system(size: 8.5, weight: .semibold))
-                .foregroundStyle(.orange)
+                .foregroundStyle(warning.color)
                 .padding(.horizontal, 4.5)
                 .padding(.vertical, 1)
-                .background(Color.orange.opacity(0.16), in: Capsule())
+                .background(warning.color.opacity(0.16), in: Capsule())
+                .help(warning.help)
         } else if acct.quota != nil {
             let pct = acct.effectiveQuotaPercentage()
             let qColor: Color = pct >= 50 ? .green : (pct >= 20 ? .orange : .red)
@@ -2527,11 +2551,9 @@ struct StatsTabView: View {
     }
 
     private func idleAccountChip(_ acct: ManagedAccount) -> some View {
-        let dotColor: Color = {
-            if acct.isDisabled { return .orange }
-            if !acct.isHealthyForUse { return .red }
-            return .green
-        }()
+        let warning = accountWarning(for: acct)
+        let missingToken = acct.token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty
+        let dotColor: Color = warning?.color ?? (missingToken ? .red : .green)
 
         return HStack(spacing: 6) {
             Circle()
@@ -2556,18 +2578,11 @@ struct StatsTabView: View {
                     .background(tierColor.opacity(0.13), in: Capsule())
             }
 
-            if acct.isDisabled {
-                Text("Paused")
+            if let warning {
+                Text(warning.label)
                     .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.orange)
-            } else if acct.quota?.isForbidden == true {
-                Text("Forbidden")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.red)
-            } else if acct.quota?.needsVerification == true {
-                Text("Verify")
-                    .font(.system(size: 9, weight: .semibold))
-                    .foregroundStyle(.orange)
+                    .foregroundStyle(warning.color)
+                    .help(warning.help)
             } else if acct.quota != nil {
                 let pct = acct.effectiveQuotaPercentage()
                 Text("\(pct)%")

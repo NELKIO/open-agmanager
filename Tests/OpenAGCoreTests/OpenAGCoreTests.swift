@@ -2227,9 +2227,13 @@ struct OpenAGCoreTests {
 
     @Test("Codex tool translation sets strict: false to prevent forced optional enum parameters and preserves tool errors")
     func codexToolStrictFalseAndToolErrorPrefix() {
+        let calls: [[String: Any]] = (1...4).map { index in
+            ["type": "tool_use", "id": "call_\(index)", "name": "Agent", "input": ["description": "test", "prompt": "run"]]
+        }
         let anthBody: [String: Any] = [
             "model": "gpt-6.3-astra",
             "messages": [
+                ["role": "assistant", "content": calls],
                 ["role": "user", "content": [
                     ["type": "tool_result", "tool_use_id": "call_1", "is_error": true, "content": "Cannot create agent worktree"],
                     ["type": "tool_result", "tool_use_id": "call_2", "is_error": true, "content": "Error: already prefixed"],
@@ -2258,7 +2262,7 @@ struct OpenAGCoreTests {
         #expect(codexTools.count == 1)
         #expect((codexTools[0]["strict"] as? Bool) == false)
 
-        let inputs = (codexReq["input"] as? [[String: Any]]) ?? []
+        let inputs = ((codexReq["input"] as? [[String: Any]]) ?? []).filter { $0["type"] as? String == "function_call_output" }
         #expect((inputs.first(where: { ($0["call_id"] as? String) == "call_1" })?["output"] as? String) == "Error: Cannot create agent worktree")
         #expect((inputs.first(where: { ($0["call_id"] as? String) == "call_2" })?["output"] as? String) == "Error: already prefixed")
         #expect((inputs.first(where: { ($0["call_id"] as? String) == "call_3" })?["output"] as? String) == "Error: Tool execution failed")
@@ -2624,9 +2628,17 @@ struct OpenAGCoreTests {
         store.updateQuota(accountId: "second", quota: healthy, now: now + 3)
         #expect(store.loadAccounts().first(where: { $0.id == "second" })?.isAuthRevoked == true)
         let pool = dir.appendingPathComponent("codex_accounts.json")
+        let backup = dir.appendingPathComponent("codex_accounts.backup.json")
         let bad = Data("{".utf8)
         try bad.write(to: pool)
-        #expect(throws: Error.self) { try store.removeAccount(id: "first") }
+        try store.removeAccount(id: "first")
+        // Decode the primary directly: loadAccounts() could silently fall back to the backup.
+        let healed = try JSONDecoder().decode(CodexAccountsDatabase.self, from: Data(contentsOf: pool))
+        #expect(healed.accounts.map(\.id).sorted() == ["free", "second"])
+
+        try bad.write(to: pool)
+        try Data("[".utf8).write(to: backup)
+        #expect(throws: Error.self) { try store.removeAccount(id: "second") }
         #expect(try Data(contentsOf: pool) == bad)
     }
 
@@ -3242,8 +3254,10 @@ struct OpenAGCoreTests {
         let lastUserParts = try #require(contents.last?["parts"] as? [[String: Any]])
         let fr = try #require(lastUserParts.first?["functionResponse"] as? [String: Any])
         #expect(((fr["response"] as? [String: Any])?["error"] as? String) == "boom")
+        let trailingParts = lastUserParts.drop(while: { $0["functionResponse"] != nil })
+        #expect(trailingParts.allSatisfy { $0["functionResponse"] == nil })
         #expect(lastUserParts.contains(where: { $0["inlineData"] != nil }))
-        #expect(lastUserParts.last?["text"] as? String == "mid-turn reminder")
+        #expect(lastUserParts.contains(where: { ($0["text"] as? String) == "mid-turn reminder" }))
 
         // Non-empty objectless top-level parameters become type: object
         let objLess = ProxyTranslators.anthropicToAntigravity(body: [
@@ -3649,6 +3663,497 @@ struct OpenAGCoreTests {
         // 6. TUI status bar detects Gemini 4 Helium
         let tuiHelium = CLIQuotaErrorClassifier.parseTUIStatusBarModelAndEffort(from: "auto · Gemini 4 Helium · xhigh")
         #expect(tuiHelium?.model == "gemini-helium" && tuiHelium?.effort == "xhigh")
+    }
+
+    private typealias JSONObject = [String: Any]
+
+    private func jsonObject(_ data: Data) throws -> JSONObject {
+        try #require(try JSONSerialization.jsonObject(with: data) as? JSONObject)
+    }
+
+    private func ssePayloads(_ chunks: [String]) throws -> [JSONObject] {
+        try chunks.joined().split(separator: "\n").compactMap { line in
+            guard line.hasPrefix("data: "), line != "data: [DONE]" else { return nil }
+            return try jsonObject(Data(line.dropFirst(6).utf8))
+        }
+    }
+
+    // MARK: - Round-2 ProxyTranslators hardening
+
+    @Test("Round-2 ProxyTranslators: reused SSE indices, repeated IDs and cache fallback")
+    func round2OpenAIToolStream() throws {
+        let converter = ProxyTranslators.OpenAIToAnthropicSSEConverter(requestedModel: "deepseek-reasoner")
+        let chunks = [
+            #"{"error":null,"usage":{"prompt_tokens":80,"prompt_tokens_details":{"cached_tokens":0},"prompt_cache_hit_tokens":60},"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"name":"one","arguments":"{\"x\":"}}]},"finish_reason":""}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"b","function":{"name":"two","arguments":"{\"y\":"}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"function":{"arguments":"2}"}}]}}]}"#,
+            #"{"choices":[{"delta":{"tool_calls":[{"index":0,"id":"a","function":{"arguments":"1}"}}]},"finish_reason":"tool_calls"}]}"#
+        ]
+        let output = chunks.flatMap { converter.processOpenAIChunk(Data($0.utf8)) }
+        let events = try ssePayloads(output + converter.finish())
+        #expect(converter.failedErrorMessage == nil)
+        let start = try #require(events.first?["message"] as? JSONObject)
+        let usage = try #require(start["usage"] as? [String: Int])
+        #expect(usage["input_tokens"] == 20)
+        #expect(usage["cache_read_input_tokens"] == 60)
+        let blocks = events.compactMap { $0["content_block"] as? JSONObject }
+        #expect(blocks.compactMap { $0["id"] as? String } == ["a", "b"])
+        let deltas = events.compactMap { $0["delta"] as? JSONObject }
+        #expect(deltas.compactMap { $0["partial_json"] as? String } == [#"{"x":1}"#, #"{"y":2}"#])
+        #expect(deltas.last?["stop_reason"] as? String == "tool_use")
+    }
+
+    @Test("Round-2 ProxyTranslators: constraint-only allOf branches and incompatible Gemini schema keywords")
+    func round2GeminiToolSchemas() throws {
+        let schema: JSONObject = ["allOf": [
+            ["required": ["x"]],
+            ["properties": ["x": ["type": "string"]]]
+        ] as [JSONObject]]
+        let merged = try #require(ProxyTranslators.sanitizeSchemaForGemini(schema) as? JSONObject)
+        #expect(merged["type"] as? String == "object")
+        #expect(merged["required"] as? [String] == ["x"])
+        let params: JSONObject = ["type": "object", "properties": [
+            "array": ["type": "array", "items": false, "additionalItems": false, "x-custom": true],
+            "union": ["type": ["string", "array"], "items": ["type": "integer"]]
+        ] as [String: JSONObject]]
+        let request = ProxyTranslators.anthropicToAntigravity(body: [
+            "tools": [["name": "probe", "input_schema": params]], "messages": [["role": "user", "content": "go"]]
+        ], resolvedModel: "gemini-helium", projectId: "p")
+        let inner = try #require(request["request"] as? JSONObject)
+        let tools = try #require(inner["tools"] as? [JSONObject])
+        let declarations = try #require(tools.first?["functionDeclarations"] as? [JSONObject])
+        let sanitized = try #require(declarations.first?["parameters"] as? JSONObject)
+        let props = try #require(sanitized["properties"] as? [String: JSONObject])
+        let array = try #require(props["array"])
+        #expect((array["items"] as? JSONObject)?["type"] as? String == "string")
+        #expect(array["additionalItems"] == nil && array["x-custom"] == nil)
+        #expect(props["union"]?["type"] as? String == "string")
+        #expect(props["union"]?["items"] == nil)
+    }
+
+    @Test("Round-2 ProxyTranslators: OpenAI reasoning parameters and deferred system reminders")
+    func round2AnthropicToOpenAIRequest() throws {
+        let body: JSONObject = ["max_tokens": 512, "temperature": 0.3, "top_p": 0.8, "messages": [
+            ["role": "assistant", "content": [["type": "tool_use", "id": "call", "name": "read", "input": JSONObject()]]],
+            ["role": "system", "content": "reminder"],
+            ["role": "user", "content": [["type": "tool_result", "tool_use_id": "call", "content": "ok"]]]
+        ] as [JSONObject]]
+        for model in ["o3", "gpt-5"] {
+            let request = ProxyTranslators.anthropicRequestToOpenAI(body, model: model, stream: false)
+            #expect(request["max_completion_tokens"] as? Int == 512)
+            #expect(request["max_tokens"] == nil && request["temperature"] == nil && request["top_p"] == nil)
+        }
+        let deepseek = ProxyTranslators.anthropicRequestToOpenAI(body, model: "deepseek-reasoner", stream: false)
+        let messages = try #require(deepseek["messages"] as? [JSONObject])
+        #expect(messages.compactMap { $0["role"] as? String } == ["assistant", "tool", "user"])
+        #expect(messages.first?["reasoning_content"] as? String == "")
+        #expect(messages.last?["content"] as? String == "reminder")
+    }
+
+    @Test("Round-2 ProxyTranslators: Anthropic tool schemas, stable IDs and tool-first user blocks")
+    func round2OpenAIToAnthropicRequest() throws {
+        let rawID = "call:bad/id!"
+        let body: JSONObject = ["temperature": 0.3, "top_p": 0.8, "tools": [
+            ["type": "function", "function": ["name": "one", "parameters": NSNull()]],
+            ["type": "function", "function": ["name": "two", "parameters": JSONObject()]]
+        ] as [JSONObject], "messages": [
+            ["role": "assistant", "tool_calls": [["id": rawID, "function": ["name": "one", "arguments": "{}"]]]],
+            ["role": "system", "content": "reminder"],
+            ["role": "tool", "tool_call_id": rawID, "content": "ok"]
+        ] as [JSONObject]]
+        func translate() -> JSONObject {
+            ProxyTranslators.openAIRequestToAnthropic(body, model: "claude", stream: false)
+        }
+        let request = translate()
+        #expect(request["temperature"] as? Double == 0.3 && request["top_p"] == nil)
+        let tools = try #require(request["tools"] as? [JSONObject])
+        #expect(tools.count == 2)
+        for tool in tools {
+            let schema = try #require(tool["input_schema"] as? JSONObject)
+            #expect(schema["type"] as? String == "object")
+            #expect((schema["properties"] as? JSONObject)?.isEmpty == true)
+        }
+        func toolID(_ request: JSONObject) throws -> String {
+            let messages = try #require(request["messages"] as? [JSONObject])
+            let assistant = try #require(messages.first { $0["role"] as? String == "assistant" })
+            let blocks = try #require(assistant["content"] as? [JSONObject])
+            return try #require(blocks.first?["id"] as? String)
+        }
+        let id = try toolID(request)
+        #expect(id.range(of: "^[a-zA-Z0-9_-]{1,64}$", options: .regularExpression) != nil)
+        #expect(try toolID(translate()) == id)
+        let messages = try #require(request["messages"] as? [JSONObject])
+        #expect(messages.compactMap { $0["role"] as? String } == ["user", "assistant", "user"])
+        let parts = try #require(messages.last?["content"] as? [JSONObject])
+        #expect(parts.compactMap { $0["type"] as? String } == ["tool_result", "text"])
+        #expect(parts.first?["tool_use_id"] as? String == id)
+        #expect(parts.last?["text"] as? String == "reminder")
+    }
+
+    @Test("Round-2 ProxyTranslators: non-streaming in-band errors and refusal round-trip")
+    func round2NonStreamingResponses() throws {
+        let error = Data(#"{"error":{"message":"upstream boom"}}"#.utf8)
+        for data in [
+            ProxyTranslators.openAIResponseToAnthropic(error, requestedModel: "claude"),
+            ProxyTranslators.anthropicResponseToOpenAI(error, requestedModel: "gpt-5"),
+            ProxyTranslators.antigravityToAnthropicResponse(error, requestedModel: "gemini-helium"),
+            ProxyTranslators.antigravityToOpenAIResponse(error, requestedModel: "gemini-helium")
+        ] {
+            let envelope = try jsonObject(data)
+            #expect((envelope["error"] as? JSONObject)?["message"] as? String == "upstream boom")
+            #expect(envelope["choices"] == nil && envelope["content"] == nil)
+        }
+        let filtered = Data(#"{"choices":[{"message":{"content":""},"finish_reason":"content_filter"}]}"#.utf8)
+        let anthropic = ProxyTranslators.openAIResponseToAnthropic(filtered, requestedModel: "claude")
+        #expect(try jsonObject(anthropic)["stop_reason"] as? String == "refusal")
+        let result = try jsonObject(ProxyTranslators.anthropicResponseToOpenAI(anthropic, requestedModel: "gpt-5"))
+        #expect((result["choices"] as? [JSONObject])?.first?["finish_reason"] as? String == "content_filter")
+    }
+
+    // MARK: - Round-2 CodexBackend hardening
+
+    @Test("Round-2 CodexBackend: auth revocation markers and active cooldown preservation")
+    func round2CodexAccountState() throws {
+        let auth = CodexAuthData(accessToken: "token", refreshToken: "", accountId: "acct")
+        for marker in ["deactivated_workspace", "account_suspended", "invalid_token", "user_deactivated", "HTTP 403"] {
+            #expect(CodexAccount(auth: auth, lastError: marker).isAuthRevoked, "\(marker)")
+        }
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
+        let now: Int64 = 10_000
+        try store.upsertAccount(auth: auth)
+        store.recordRateLimit(accountId: "acct", resetAt: now + 90, error: "HTTP 429", now: now)
+        let healthy = CodexQuotaSnapshot(primaryUsedPercent: 5, lastUpdated: now + 1)
+        store.updateQuota(accountId: "acct", quota: healthy, now: now + 1, preserveCooldown: true)
+        let account = try #require(store.loadAccounts().first)
+        #expect(account.quota == healthy)
+        #expect(account.cooldownUntil == now + 90)
+        #expect(account.lastError == "HTTP 429")
+    }
+
+    @Test("Round-2 CodexBackend: decimal quota, independent reset windows and extreme headers")
+    func round2CodexQuotaWindows() throws {
+        let now: Int64 = 1_800_000_000
+        let wham = Data(#"{"rate_limit":{"primary_window":{"used_percent":99.7}}}"#.utf8)
+        let parsed = try #require(CodexAuthStore.parseWhamUsageJSON(wham, now: now))
+        #expect(parsed.quota.primaryUsedPercent == 100)
+        let quota = CodexQuotaSnapshot(limitReached: true, primaryUsedPercent: 99, primaryResetAt: now + 3600,
+                                       secondaryUsedPercent: 40, secondaryResetAt: now + 5 * 86400, lastUpdated: now)
+        #expect(quota.nextBlockingResetAt(now: now) == now + 3600)
+        let headers = ["x-codex-primary-used-percent": "1e20", "x-codex-primary-reset-at": "0",
+                       "x-codex-primary-reset-after-seconds": "120"]
+        let snapshot = try #require(CodexAuthStore.parseRateLimitHeaders(headers, existing: nil, now: now))
+        #expect(snapshot.primaryUsedPercent == 100)
+        #expect(snapshot.primaryResetAt == now + 120)
+    }
+
+    @Test("Round-2 CodexBackend: contiguous tool JSON across interleaved text and thinking; delta-only aggregation")
+    func round2CodexInterleavedToolDeltas() throws {
+        let converter = CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: "gpt-5")
+        let aggregator = CodexTranslators.CodexResponseAggregator()
+        let events = [
+            #"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"call","name":"read"}}"#,
+            #"{"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{\"x\":"}"#,
+            #"{"type":"response.output_text.delta","delta":"hello"}"#,
+            #"{"type":"response.reasoning_summary_text.delta","delta":"think"}"#,
+            #"{"type":"response.function_call_arguments.delta","item_id":"fc","delta":"42}"}"#
+        ]
+        var chunks: [String] = []
+        for event in events {
+            let data = Data(event.utf8)
+            chunks += converter.processEvent(data)
+            aggregator.processEvent(data)
+        }
+        let done = Data(#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc","call_id":"call","name":"read"}}"#.utf8)
+        chunks += converter.processEvent(done)
+        let payloads = try ssePayloads(chunks + converter.finish())
+        let starts = payloads.compactMap { $0["content_block"] as? JSONObject }
+        #expect(starts.compactMap { $0["type"] as? String } == ["tool_use", "text", "thinking"])
+        let deltas = payloads.compactMap { $0["delta"] as? JSONObject }
+        #expect(deltas.compactMap { $0["partial_json"] as? String }.joined() == #"{"x":42}"#)
+        #expect(deltas.compactMap { $0["text"] as? String } == ["hello"])
+        #expect(deltas.compactMap { $0["thinking"] as? String } == ["think"])
+
+        let response = try jsonObject(aggregator.buildAnthropicJSON(requestedModel: "gpt-5"))
+        let blocks = try #require(response["content"] as? [JSONObject])
+        #expect(blocks.last?["input"] as? [String: Int] == ["x": 42])
+        aggregator.processEvent(Data(#"{"type":"response.cancelled"}"#.utf8))
+        #expect(aggregator.failedErrorMessage != nil)
+    }
+
+    @Test("Round-2 CodexBackend: OpenAI done-only and argument-less tool events")
+    func round2CodexOpenAIToolEvents() throws {
+        let converter = CodexTranslators.CodexToOpenAISSEConverter(requestedModel: "gpt-5")
+        func calls(_ chunks: [String]) throws -> [JSONObject] {
+            try ssePayloads(chunks).flatMap { payload -> [JSONObject] in
+                let choices = payload["choices"] as? [JSONObject]
+                let delta = choices?.first?["delta"] as? JSONObject
+                return delta?["tool_calls"] as? [JSONObject] ?? []
+            }
+        }
+        let done = Data(#"{"type":"response.output_item.done","item":{"type":"function_call","id":"fc1","call_id":"a","name":"read","arguments":"{\"x\":1}"}}"#.utf8)
+        let emitted = try calls(converter.processEvent(done))
+        #expect(emitted.first?["id"] as? String == "a")
+        #expect(emitted.first?["function"] as? [String: String] == ["name": "read", "arguments": #"{"x":1}"#])
+        let added = Data(#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc2","call_id":"b","name":"noop"}}"#.utf8)
+        _ = converter.processEvent(added)
+        let trailing = try calls(converter.finish())
+        #expect(trailing.count == 1)
+        #expect(trailing.first?["index"] as? Int == 1)
+        #expect((trailing.first?["function"] as? JSONObject)?["arguments"] as? String == "{}")
+    }
+
+    @Test("Round-2 CodexBackend: orphan results become user text and interrupted calls get outputs")
+    func round2CodexToolPairing() throws {
+        let messages: [JSONObject] = [
+            ["role": "user", "content": [["type": "tool_result", "tool_use_id": "lost", "content": "prior result"]]],
+            ["role": "assistant", "content": [["type": "tool_use", "id": "pending", "name": "read", "input": JSONObject()]]]
+        ]
+        let request = CodexTranslators.anthropicToCodexResponses(["messages": messages], resolvedModel: "gpt-5")
+        let input = try #require(request["input"] as? [JSONObject])
+        #expect(input.compactMap { $0["type"] as? String } == ["message", "function_call", "function_call_output"])
+        #expect(input.first?["role"] as? String == "user")
+        #expect((input.first?["content"] as? [JSONObject])?.first?["text"] as? String == "prior result")
+        #expect(input.last?["call_id"] as? String == "pending")
+        #expect(input.last?["output"] as? String == "Tool execution interrupted")
+    }
+
+    // MARK: - Round-2 AccountStore, GoogleAPIClient, Models & ProxyModels hardening
+
+    @Test("Round-2 AccountStore: confirmed forbidden quota, out-of-order errors and blank refresh tokens")
+    func round2AccountRefreshMerging() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AccountStore(fileURL: dir.appendingPathComponent("accounts.json"))
+        let bucket = QuotaBucket(bucketId: "5h", window: "5h", remainingFraction: 0.8, resetTime: "")
+        let quota = AccountQuota(models: [ModelQuota(name: "gemini-4-neon", percentage: 80)],
+                                 quotaGroups: [QuotaGroup(displayName: "Gemini", buckets: [bucket])], lastUpdated: 100)
+        let token = OAuthTokenData(accessToken: "old", refreshToken: "stored", expiryTimestamp: 100)
+        let healthy = ManagedAccount(id: "a", email: "a@example.com", token: token, quota: quota)
+        try store.upsert(healthy)
+
+        var denied = healthy
+        denied.quota = AccountQuota(isForbidden: true, forbiddenReason: "HTTP 403 Forbidden", lastUpdated: 200)
+        denied.lastError = "HTTP 403 Forbidden"
+        denied.lastErrorAt = 200
+        let forbidden = try #require(try store.mergeExisting([denied]).accounts.first)
+        #expect(forbidden.quota?.isForbidden == true)
+        #expect(forbidden.quota?.models.isEmpty == true && forbidden.quota?.quotaGroups.isEmpty == true)
+        let stale = try #require(try store.mergeExisting([healthy]).accounts.first)
+        #expect(stale.lastError == denied.lastError && stale.lastErrorAt == 200)
+        #expect(stale.quota == denied.quota)
+
+        var failed = healthy
+        failed.lastError = "connection lost"
+        failed.lastErrorAt = 300
+        let freshError = try #require(try store.mergeExisting([failed]).accounts.first)
+        #expect(freshError.lastError == failed.lastError && freshError.lastErrorAt == 300)
+        #expect(freshError.quota == denied.quota)
+
+        // The expected credential lets a refresh with no replacement token actually merge.
+        for (index, blank) in ["", " \t\n"].enumerated() {
+            var refreshed = freshError
+            refreshed.token = OAuthTokenData(accessToken: "new-\(index)", refreshToken: blank, expiryTimestamp: Int64(400 + index))
+            let db = try store.mergeExisting([refreshed], expectedRefreshTokens: [healthy.id: "stored"])
+            #expect(db.accounts.first?.token.accessToken == refreshed.token.accessToken)
+            #expect(db.accounts.first?.token.refreshToken == "stored")
+        }
+    }
+
+    @Test("Round-2 AccountStore: duplicate and empty IDs receive distinct UUIDs on upsert and import")
+    func round2AccountIdentity() throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let imports = dir.appendingPathComponent("imports")
+        try FileManager.default.createDirectory(at: imports, withIntermediateDirectories: true)
+        let store = AccountStore(fileURL: dir.appendingPathComponent("accounts.json"))
+        let token = OAuthTokenData(accessToken: "access", refreshToken: "refresh")
+        try store.upsertMany([
+            ManagedAccount(id: "taken", email: "original@example.com", token: token),
+            ManagedAccount(id: "taken", email: "duplicate@example.com", token: token),
+            ManagedAccount(id: "", email: "empty@example.com", token: token)
+        ])
+        for (index, id) in ["taken", ""].enumerated() {
+            let entry: JSONObject = ["id": id, "email": "import\(index)@example.com", "token": ["refresh_token": "rt"]]
+            try JSONSerialization.data(withJSONObject: entry).write(to: imports.appendingPathComponent("\(index).json"))
+        }
+        let result = try store.importFromAntigravityTools(directory: imports)
+        #expect(result.imported == 2)
+        let accounts = try store.loadChecked().accounts
+        #expect(Set(accounts.map(\.id)).count == 5)
+        #expect(accounts.first(where: { $0.email == "original@example.com" })?.id == "taken")
+        for account in accounts where account.email != "original@example.com" {
+            #expect(UUID(uuidString: account.id) != nil)
+        }
+    }
+
+    @Test("Round-2 GoogleAPIClient and Models: lowest variant owns reset; precise and family-specific quota")
+    func round2QuotaModels() throws {
+        let payload = Data("""
+        {"models":{
+          "gemini-broken":false,
+          "gemini-4-neon-high":{"displayName":"Neon (High)","quotaInfo":{"remainingFraction":0.8,"resetTime":"2030-01-01T01:00:00Z"}},
+          "gemini-4-neon-low":{"displayName":"Neon (Low)","quotaInfo":{"remainingFraction":0.29,"resetTime":"2030-01-01T03:00:00Z"}}
+        }}
+        """.utf8)
+        let models = GoogleAPIClient.parseFetchAvailableModels(payload)
+        #expect(models.map(\.name) == ["gemini-4-neon"])
+        #expect(models.first?.percentage == 29)
+        #expect(models.first?.resetTime == "2030-01-01T03:00:00Z")
+
+        let bucket = QuotaBucket(bucketId: "5h", window: "5h", remainingFraction: 0.29, resetTime: "")
+        let claude = QuotaGroup(displayName: "Claude", buckets: [bucket])
+        let token = OAuthTokenData(accessToken: "access", refreshToken: "refresh")
+        for quota in [AccountQuota(quotaGroups: [claude]), AccountQuota(models: [ModelQuota(name: "claude-opus-5-5", percentage: 29)])] {
+            let account = ManagedAccount(email: "a@example.com", token: token, quota: quota)
+            #expect(account.effectiveQuotaPercentage(forModelHint: "claude-opus-5-5") == 29)
+            #expect(account.effectiveQuotaPercentage(forModelHint: "gemini-4-neon") == 0)
+        }
+    }
+
+    @Test("Round-2 ProxyModels: collapse Helium variants and honor exact provider and explicit route precedence")
+    func round2CatalogPrecedence() {
+        let variants = ["gemini-4-helium-xhigh", "gemini-4-helium-disabled", "gemini-4-helium-xhigh-disabled"]
+        let quota = AccountQuota(models: variants.map { ModelQuota(name: $0, percentage: 80) })
+        let account = ManagedAccount(email: "a@example.com", token: OAuthTokenData(accessToken: "a", refreshToken: "r"), quota: quota)
+        let provider = CustomAPIProvider(id: "custom", name: "Custom", baseURL: "https://example.com", defaultModel: "gemini-4-neon")
+        var config = ProxyConfig(providers: [provider])
+        let catalog = config.catalogModels(accounts: [account])
+        #expect(catalog.map(\.id).filter { $0.contains("helium") } == ["gemini-helium"])
+        #expect(config.resolveRoute(for: "gemini-4-neon").targetId == provider.id)
+        #expect(catalog.filter { $0.id == "gemini-4-neon" }.map(\.providerLabel) == [provider.name])
+        config.modelRoutes = [ModelRouteRule(pattern: "gemini-4-neon", targetId: ProxyConfig.codexTargetId)]
+        #expect(config.resolveRoute(for: "gemini-4-neon").targetId == ProxyConfig.codexTargetId)
+        #expect(config.catalogModels().first { $0.id == "gemini-4-neon" }?.providerLabel == "Codex")
+    }
+
+    @Test("Round-2 ClientConfigHelper: refuse corrupt resets and restore pre-proxy client values from backups")
+    func round2ClientConfigBackups() throws {
+        let home = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: home) }
+        let claude = home.appendingPathComponent(".claude/settings.json")
+        let openCode = home.appendingPathComponent(".config/opencode/opencode.json")
+        let piSettings = home.appendingPathComponent(".pi/agent/settings.json")
+        let piModels = home.appendingPathComponent(".pi/agent/models.json")
+        let originals = [
+            claude: #"{"model":"prior","env":{"ANTHROPIC_API_KEY":"user-key"},"modelPicker":{"options":[]}}"#,
+            openCode: #"{"model":"other/prior","provider":{"openag":{"name":"custom"}},"enabled_providers":["other"]}"#,
+            piSettings: #"{"defaultProvider":"other","defaultModel":"prior","enabledModels":["other/*"]}"#,
+            piModels: #"{"providers":{"openag":{"name":"custom"}}}"#
+        ]
+        for (url, json) in originals {
+            try FileManager.default.createDirectory(at: url.deletingLastPathComponent(), withIntermediateDirectories: true)
+            try Data(json.utf8).write(to: url)
+        }
+        let base = "http://127.0.0.1:8317"
+        try ClientConfigHelper.applyToClaudeCode(baseURL: base, apiKey: "test", model: "new", homeDirectory: home)
+        try ClientConfigHelper.applyToOpenCode(baseURL: base, apiKey: "test", defaultModel: "new", models: [], homeDirectory: home)
+        try ClientConfigHelper.applyToPi(baseURL: base, apiKey: "test", defaultModel: "new", models: [], homeDirectory: home)
+        let resets: [(URL, (URL) throws -> Void)] = [
+            (claude, ClientConfigHelper.resetClaudeCodeToPro), (openCode, ClientConfigHelper.resetOpenCode),
+            (piSettings, ClientConfigHelper.resetPi), (piModels, ClientConfigHelper.resetPi)
+        ]
+        let bad = Data("{".utf8)
+        for (url, reset) in resets {
+            let applied = try Data(contentsOf: url)
+            let backup = url.deletingPathExtension().appendingPathExtension("openag.bak")
+            let original = try #require(originals[url])
+            #expect(try Data(contentsOf: backup) == Data(original.utf8))
+            try bad.write(to: url)
+            #expect(throws: Error.self) { try reset(home) }
+            #expect(try Data(contentsOf: url) == bad)
+            try applied.write(to: url)
+        }
+        try ClientConfigHelper.resetClaudeCodeToPro(homeDirectory: home)
+        try ClientConfigHelper.resetOpenCode(homeDirectory: home)
+        try ClientConfigHelper.resetPi(homeDirectory: home)
+        for (url, json) in originals {
+            let restored = try jsonObject(Data(contentsOf: url))
+            let original = try jsonObject(Data(json.utf8))
+            #expect(NSDictionary(dictionary: restored).isEqual(to: original), "\(url.path)")
+        }
+    }
+
+    // MARK: - Round-2 CLIAutoRotate, AGYPool, StatsReader & UsageStats hardening
+
+    @Test("Round-2 CLIAutoRotate: Unicode case expansion and emoji variation selectors")
+    func round2UnicodeQuotaBanners() {
+        #expect(CLIQuotaErrorClassifier.extractErrorId(from: "\u{0130} Error ID: aBcD1234.") == "aBcD1234")
+        #expect(CLIQuotaErrorClassifier.extractResetHint(from: "\u{0130} Resets in 2h30m.") == "2h30m")
+        let warning = CLIQuotaErrorClassifier.classifyPTYOutputDetailed("\u{26A0}\u{FE0F} Verify your account to continue.")
+        #expect(warning?.trigger == .verificationRequired)
+        let error = CLIQuotaErrorClassifier.classifyPTYOutputDetailed("\u{2716}\u{FE0F} Individual quota reached. Resets in 3h.")
+        #expect(error?.trigger == .quotaExhausted(resetHint: "3h"))
+    }
+
+    @Test("Round-2 CLIAutoRotate: split row boundaries and repeated escapes inside ANSI strings")
+    func round2ANSIStreamBoundaries() {
+        var stripper = ANSIStreamStripper()
+        let chunks = ["row1", "\u{1B}[2;", "1Hrow2\r", "row3\r", "\nrow4", "\u{1B}[B", "row5"]
+        let rows = chunks.map { stripper.strip($0) }.joined()
+        #expect(rows == "row1\nrow2\nrow3\nrow4\nrow5")
+        let escapes = ["\u{1B}]title\u{1B}", "\u{07}A", "\u{1B}Pdata\u{1B}", "\u{1B}\\B", "\u{1B}\u{1B}[31mC"]
+        let text = escapes.map { stripper.strip($0) }.joined()
+        #expect(text == "ABC")
+    }
+
+    @Test("Round-2 StatsReader and CLIConversationMonitor: protobuf workspace boundaries next to binary fields")
+    func round2WorkspaceProtobuf() throws {
+        let dbURL = FileManager.default.temporaryDirectory.appendingPathComponent("\(UUID().uuidString).db")
+        defer { try? FileManager.default.removeItem(at: dbURL) }
+        var db: OpaquePointer?
+        let opened = sqlite3_open(dbURL.path, &db)
+        defer { sqlite3_close(db) }
+        try #require(opened == SQLITE_OK)
+        let path = "/tmp/workspace"
+        // Field 1 is a path, immediately followed by field 5 (wire type 2), not a path suffix.
+        var blob = Data([0x0A, UInt8(path.utf8.count)])
+        blob.append(contentsOf: path.utf8)
+        blob.append(contentsOf: [0x2A, 0x03, 0xFF, 0x25, 0x00])
+        let hex = blob.map { String(format: "%02x", $0) }.joined()
+        let sql = "CREATE TABLE trajectory_metadata_blob(data BLOB); INSERT INTO trajectory_metadata_blob VALUES(X'\(hex)');"
+        let inserted = sqlite3_exec(db, sql, nil, nil, nil)
+        try #require(inserted == SQLITE_OK)
+        #expect(CLIConversationMonitor.dbWorkspaceMatch(dbURL, cwd: path) == .matches)
+        #expect(CLIConversationMonitor.dbWorkspaceMatch(dbURL, cwd: "/tmp/work") == .mismatches)
+    }
+
+    @Test("Round-2 AGYPool: reject blank selectors and show replenished quota after reset")
+    func round2PoolSelectionAndReset() {
+        let account = ManagedAccount(email: "a@example.com", token: OAuthTokenData(accessToken: "a", refreshToken: "r"))
+        let selector = " \t\n"
+        let result = AGYPoolSelector.selectAccount(selector: selector, from: [account])
+        #expect(result == .failure(.accountNotFound(selector)))
+        let bucket = QuotaBucket(bucketId: "5h", window: "5h", remainingFraction: 0, resetTime: "2020-01-01T00:00:00Z")
+        let group = QuotaGroup(displayName: "Gemini", buckets: [bucket])
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        #expect(AGYPoolFormatter.formatGroupQuota(group, now: now) == "100%")
+    }
+
+    @Test("Round-2 UsageStats: bounded all-time buckets, nearest-rank p95 and provider-scoped Markdown")
+    func round2UsageAnalytics() {
+        let now: Int64 = 1_800_000_000
+        var calendar = Calendar(identifier: .gregorian)
+        calendar.timeZone = .gmt
+        let events = [
+            UsageEvent(timestamp: 0, model: "old", provider: "Primary", statusCode: 200, durationMs: 42),
+            UsageEvent(timestamp: now - 60, model: "gemini-4-helium-high", provider: "Primary", statusCode: 200, durationMs: 100),
+            UsageEvent(timestamp: now - 30, model: "gemini-4-helium-high", provider: "Primary", statusCode: 200, durationMs: 10_000),
+            UsageEvent(timestamp: now, model: "other", provider: "Excluded", statusCode: 200, durationMs: 10)
+        ]
+        let snapshot = UsageAnalytics.compute(events: events, range: .all, providerFilter: "Primary",
+                                              now: Date(timeIntervalSince1970: TimeInterval(now)), calendar: calendar)
+        #expect(snapshot.timeBuckets.count <= 104)
+        #expect(snapshot.timeBuckets.reduce(0) { $0 + $1.requests } == 2)
+        #expect(snapshot.summary.totalRequests == 2)
+        #expect(snapshot.summary.p95DurationMs == 10_000)
+        let markdown = UsageAnalytics.markdownSummary(for: snapshot)
+        #expect(markdown.contains("Providers: Primary:"))
+        #expect(!markdown.contains("Excluded"))
+        #expect(UsageAnalytics.formatTokensPerSec(.greatestFiniteMagnitude) == "1000000000 t/s")
+        let parsed = UsageEvent.parseModelAndEffort("gemini-4-helium-high")
+        #expect(parsed.baseModel == "gemini-helium" && parsed.effort == "high")
     }
 }
 

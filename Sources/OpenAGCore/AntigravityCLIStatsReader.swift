@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 import SQLite3
 
@@ -37,11 +38,30 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         ]
     }
 
+    private struct FileStamp: Equatable {
+        let seconds: Int
+        let nanoseconds: Int
+        let size: Int64
+        let inode: UInt64
+
+        init?(_ path: String) {
+            var st = stat()
+            guard stat(path, &st) == 0 else { return nil }
+            seconds = st.st_mtimespec.tv_sec
+            nanoseconds = st.st_mtimespec.tv_nsec
+            size = st.st_size
+            inode = st.st_ino
+        }
+    }
+
     private struct FileFingerprint: Equatable {
-        let dbMtime: TimeInterval
-        let dbSize: UInt64
-        let walMtime: TimeInterval
-        let walSize: UInt64
+        let db: FileStamp?
+        let wal: FileStamp?
+        let journal: FileStamp?
+        let changeCounter: Data?
+        let walIndexHeader: Data?
+
+        var canUseImmutable: Bool { (wal?.size ?? 0) == 0 && journal == nil }
     }
 
     private struct CachedFile {
@@ -67,7 +87,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         for src in sources {
             guard let items = try? fm.contentsOfDirectory(
                 at: src.url,
-                includingPropertiesForKeys: [.contentModificationDateKey, .fileSizeKey],
+                includingPropertiesForKeys: nil,
                 options: [.skipsHiddenFiles]
             ) else { continue }
 
@@ -75,10 +95,9 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                 let path = fileURL.path
                 activePaths.insert(path)
 
-                let fp = fingerprint(for: fileURL)
-                // Fast skip: if neither .db nor .db-wal was touched within retention window + 1 day buffer
-                let latestMtime = max(fp.dbMtime, fp.walMtime)
-                if latestMtime > 0 && Int64(latestMtime) < (cutoffTs - 86_400) {
+                let fp = Self.fingerprint(for: fileURL)
+                let latestMtime = Int64(max(fp.db?.seconds ?? 0, fp.wal?.seconds ?? 0, fp.journal?.seconds ?? 0))
+                if latestMtime > 0 && latestMtime < (cutoffTs - 86_400) {
                     continue
                 }
 
@@ -96,10 +115,14 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                         at: fileURL,
                         providerLabel: src.providerLabel,
                         endpointTag: src.endpointTag,
-                        fallbackMtime: Int64(latestMtime > 0 ? latestMtime : now.timeIntervalSince1970),
-                        hasNonEmptyWAL: fp.walSize > 0
+                        fallbackMtime: latestMtime > 0 ? latestMtime : Int64(now.timeIntervalSince1970),
+                        allowImmutable: fp.canUseImmutable
                     )
-                    let fpAfter = fingerprint(for: fileURL)
+                    if !result.cacheable && result.events.isEmpty {
+                        allEvents.append(contentsOf: lock.withLock { cache[path]?.events ?? [] })
+                        continue
+                    }
+                    let fpAfter = Self.fingerprint(for: fileURL)
                     if result.cacheable && fpAfter == fp {
                         lock.withLock {
                             cache[path] = CachedFile(fingerprint: fp, events: result.events)
@@ -137,18 +160,19 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         }
     }
 
-    private func fingerprint(for dbURL: URL) -> FileFingerprint {
-        let fm = FileManager.default
-        let dbAttrs = try? fm.attributesOfItem(atPath: dbURL.path)
-        let dbMtime = (dbAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let dbSize = (dbAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
-
-        let walPath = dbURL.path + "-wal"
-        let walAttrs = try? fm.attributesOfItem(atPath: walPath)
-        let walMtime = (walAttrs?[.modificationDate] as? Date)?.timeIntervalSince1970 ?? 0
-        let walSize = (walAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
-
-        return FileFingerprint(dbMtime: dbMtime, dbSize: dbSize, walMtime: walMtime, walSize: walSize)
+    private static func fingerprint(for dbURL: URL) -> FileFingerprint {
+        func header(_ path: String, offset: off_t, count: Int) -> Data? {
+            let fd = open(path, O_RDONLY | O_CLOEXEC)
+            guard fd >= 0 else { return nil }
+            defer { close(fd) }
+            var bytes = [UInt8](repeating: 0, count: count)
+            guard pread(fd, &bytes, count, offset) == count else { return nil }
+            return Data(bytes)
+        }
+        let path = dbURL.path
+        return FileFingerprint(db: FileStamp(path), wal: FileStamp(path + "-wal"), journal: FileStamp(path + "-journal"),
+                               changeCounter: header(path, offset: 24, count: 4),
+                               walIndexHeader: header(path + "-shm", offset: 0, count: 48))
     }
 
     // MARK: - SQLite Conversation DB Reader
@@ -159,14 +183,12 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         endpointTag: String,
         fallbackMtime: Int64
     ) -> [UsageEvent] {
-        let walAttrs = try? FileManager.default.attributesOfItem(atPath: fileURL.path + "-wal")
-        let walSize = (walAttrs?[.size] as? NSNumber)?.uint64Value ?? 0
         return parseConversationDBWithCacheHint(
             at: fileURL,
             providerLabel: providerLabel,
             endpointTag: endpointTag,
             fallbackMtime: fallbackMtime,
-            hasNonEmptyWAL: walSize > 0
+            allowImmutable: fingerprint(for: fileURL).canUseImmutable
         ).events
     }
 
@@ -175,15 +197,17 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         providerLabel: String,
         endpointTag: String,
         fallbackMtime: Int64,
-        hasNonEmptyWAL: Bool
+        allowImmutable: Bool
     ) -> (events: [UsageEvent], cacheable: Bool) {
         // Try normal read-only URI first (reads active -wal journal too); fall back to immutable=1 if locked/read-only dir
         if let events = queryDB(at: fileURL, immutable: false, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime) {
             return (events, true)
         }
-        if let events = queryDB(at: fileURL, immutable: true, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime) {
-            // Never permanently cache an immutable=1 snapshot when an uncheckpointed -wal exists
-            return (events, !hasNonEmptyWAL)
+        // A writer may have created a journal while the normal read was waiting.
+        if allowImmutable, fingerprint(for: fileURL).canUseImmutable,
+           let events = queryDB(at: fileURL, immutable: true, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime),
+           fingerprint(for: fileURL).canUseImmutable {
+            return (events, true)
         }
         return ([], false)
     }
@@ -206,6 +230,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         }
         defer { sqlite3_close(handle) }
         sqlite3_busy_timeout(handle, 150)
+        guard sqlite3_exec(handle, "BEGIN DEFERRED", nil, nil, nil) == SQLITE_OK else { return nil }
+        defer { _ = sqlite3_exec(handle, "ROLLBACK", nil, nil, nil) }
 
         // 1. Read step timestamps + responseId -> timestamp map from `steps`
         var stepTimestamps: [Int: Int64] = [:]
@@ -242,7 +268,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         var genStmt: OpaquePointer?
         guard sqlite3_prepare_v2(handle, "SELECT idx, data FROM gen_metadata ORDER BY idx", -1, &genStmt, nil) == SQLITE_OK,
               let stmt = genStmt else {
-            return nil
+            let message = sqlite3_errmsg(handle).map { String(cString: $0).lowercased() } ?? ""
+            return message.contains("no such table") ? [] : nil
         }
         defer { sqlite3_finalize(stmt) }
 
@@ -324,7 +351,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         for field in parseProtobufFields(data) {
             switch (field.number, field.wireType) {
             case (1, 2):
-                f1Data = field.bytes
+                if f1Data == nil { f1Data = Data() }
+                f1Data?.append(field.bytes)
             case (2, 2): // packed varint step indices
                 stepIndices.append(contentsOf: decodePackedVarints(field.bytes))
             case (2, 0): // single varint step index
@@ -358,7 +386,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             switch (field.number, field.wireType) {
             case (4, 2): // usage / responseMetadata
                 for uf in parseProtobufFields(field.bytes) {
-                    let safeTokenCount: Int = uf.varint <= UInt64(Int.max / 4) ? Int(uf.varint) : 0
+                    let safeTokenCount = uf.varint <= 1_000_000_000 ? Int(uf.varint) : 0
                     switch (uf.number, uf.wireType) {
                     case (2, 0): freshInput = safeTokenCount
                     case (3, 0): outputTokens = safeTokenCount
@@ -452,7 +480,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         if let rid = responseId, !rid.isEmpty {
             stableKey = "resp|\(rid)"
         } else {
-            stableKey = "\(finalEndpoint)|\(dbId)#\(rowIdx)"
+            stableKey = "row|\(dbId)#\(rowIdx)"
         }
         let stableUUID = deterministicUUID(from: stableKey)
 
@@ -507,12 +535,12 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             base = String(base.dropLast("-tiered".count))
         } else if lower.hasSuffix("-control") {
             base = String(base.dropLast("-control".count))
-        } else if lower == "gemini-4-helium" {
-            base = "gemini-helium"
-        } else if lower == "gemini-3.8-flash-n" {
-            base = "gemini-3.8-flash"
-        } else if lower == "gemini-3-flash-a" {
-            base = "gemini-3-flash"
+        }
+        switch base.lowercased() {
+        case "gemini-4-helium": base = "gemini-helium"
+        case "gemini-3.8-flash-n": base = "gemini-3.8-flash"
+        case "gemini-3-flash-a": base = "gemini-3-flash"
+        default: break
         }
 
         let modelStr = effort.map { "\(base) (\($0))" } ?? base
@@ -577,7 +605,9 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         var stepIndices: [Int] = []
         for field in parseProtobufFields(blob) {
             switch (field.number, field.wireType) {
-            case (1, 2): f1Data = field.bytes
+            case (1, 2):
+                if f1Data == nil { f1Data = Data() }
+                f1Data?.append(field.bytes)
             case (2, 2): stepIndices.append(contentsOf: decodePackedVarints(field.bytes))
             case (2, 0): stepIndices.append(Int(truncatingIfNeeded: field.varint))
             case (5, 2):
@@ -630,14 +660,14 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
 
     // MARK: - Low-Level Protobuf Primitives
 
-    private struct ProtoField {
+    struct ProtoField {
         let number: Int
         let wireType: Int
         let varint: UInt64
         let bytes: Data
     }
 
-    private static func parseProtobufFields(_ data: Data) -> [ProtoField] {
+    static func parseProtobufFields(_ data: Data) -> [ProtoField] {
         var fields: [ProtoField] = []
         let count = data.count
         var pos = 0
@@ -684,6 +714,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         var i = pos
         while i < count && shift < 64 {
             let b = ptr[i]
+            guard shift != 63 || b <= 0x01 else { return nil }
             i += 1
             result |= UInt64(b & 0x7F) << shift
             if (b & 0x80) == 0 {

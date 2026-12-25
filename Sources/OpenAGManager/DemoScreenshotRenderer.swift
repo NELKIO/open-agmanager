@@ -47,7 +47,7 @@ enum DemoScreenshotRenderer {
         let delegate = ScreenshotRenderDelegate(outputDir: outputDir)
         app.delegate = delegate
         app.setActivationPolicy(.regular)
-        app.run()
+        withExtendedLifetime(delegate) { app.run() }
     }
 
     fileprivate static func captureAllNow(to outputDir: String) {

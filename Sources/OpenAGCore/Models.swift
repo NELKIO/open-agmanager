@@ -215,7 +215,7 @@ public struct QuotaBucket: Codable, Equatable, Identifiable, Sendable {
     }
 
     public var percentage: Int {
-        Int(floor(remainingFraction * 100.0))
+        Int(floor(max(0.0, min(1.0, remainingFraction)) * 100.0 + 1e-9))
     }
 
     public func effectivePercentage(now: Date = Date()) -> Int {
@@ -232,18 +232,18 @@ public struct QuotaBucket: Codable, Equatable, Identifiable, Sendable {
         let w = window.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let b = bucketId.lowercased()
         if w == "5h" || b.contains("5h") { return "5h" }
-        if w == "weekly" || w == "7d" || b.contains("weekly") { return "7d" }
+        if w == "weekly" || w == "7d" || b.contains("weekly") || b.contains("7d") { return "7d" }
         if !w.isEmpty { return w }
         if let disp = displayName, !disp.isEmpty { return disp }
         return bucketId
     }
 
     public var windowSortOrder: Int {
-        let w = window.lowercased()
+        let w = window.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         let b = bucketId.lowercased()
         if w == "5h" || b.contains("5h") { return 0 }
         if w == "daily" || w == "24h" || b.contains("daily") { return 1 }
-        if w == "weekly" || w == "7d" || b.contains("weekly") { return 2 }
+        if w == "weekly" || w == "7d" || b.contains("weekly") || b.contains("7d") { return 2 }
         return 3
     }
 }
@@ -365,6 +365,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
     public var token: OAuthTokenData
     public var quota: AccountQuota?
     public var lastError: String?
+    public var lastErrorAt: Int64? // Unix seconds
     public var disabled: Bool?
     public var createdAt: Int64
     public var lastUsed: Int64
@@ -376,6 +377,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         token: OAuthTokenData,
         quota: AccountQuota? = nil,
         lastError: String? = nil,
+        lastErrorAt: Int64? = nil,
         disabled: Bool? = nil,
         createdAt: Int64 = Int64(Date().timeIntervalSince1970),
         lastUsed: Int64 = Int64(Date().timeIntervalSince1970)
@@ -386,6 +388,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         self.token = token
         self.quota = quota
         self.lastError = lastError
+        self.lastErrorAt = lastErrorAt
         self.disabled = disabled
         self.createdAt = createdAt
         self.lastUsed = lastUsed
@@ -467,6 +470,8 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         let hint = modelHint?.lowercased() ?? ""
         let wantsThirdParty = hint.contains("claude") || hint.contains("opus") || hint.contains("sonnet")
             || hint.contains("haiku") || hint.contains("gpt") || hint.contains("3p")
+        let wantsGemini = hint.contains("gemini") || hint.contains("helium") || hint.contains("orchestrator")
+            || hint.contains("neon") || hint.contains("carbon") || hint.contains("hydrogen")
 
         if !quota.quotaGroups.isEmpty {
             let groupMin: (QuotaGroup) -> Int = { group in
@@ -488,10 +493,11 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
                 }
                 return 0
             }
-            if !hint.isEmpty && (hint.contains("gemini") || hint.contains("helium") || hint.contains("orchestrator")) {
-                if let g = quota.quotaGroups.first(where: { $0.displayName.lowercased().contains("gemini") }) {
-                    return groupMin(g)
-                }
+            if wantsGemini {
+                return quota.quotaGroups.first(where: {
+                    let n = $0.displayName.lowercased()
+                    return n.contains("gemini") || n.contains("helium")
+                }).map(groupMin) ?? 0
             }
             // Overall primary quota: prefer Gemini group (or max across groups)
             if let gemini = quota.quotaGroups.first(where: { $0.displayName.lowercased().contains("gemini") }) {
@@ -514,11 +520,12 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
                 }
                 return thirdPartyModels.map { $0.effectivePercentage(now: now) }.max() ?? 0
             }
-            if !hint.isEmpty && (hint.contains("gemini") || hint.contains("helium") || hint.contains("orchestrator")) {
-                let geminiModels = quota.models.filter { $0.name.lowercased().contains("gemini") }
-                if !geminiModels.isEmpty {
-                    return geminiModels.map { $0.effectivePercentage(now: now) }.max() ?? 0
+            if wantsGemini {
+                let geminiModels = quota.models.filter {
+                    let n = $0.name.lowercased()
+                    return n.contains("gemini") || n.contains("helium")
                 }
+                return geminiModels.map { $0.effectivePercentage(now: now) }.max() ?? 0
             }
             return quota.models.map { $0.effectivePercentage(now: now) }.max() ?? 0
         }
@@ -665,13 +672,17 @@ public enum AccountRotation {
         default: tierScore = -20
         }
 
-        let primaryPct = account.effectiveQuotaPercentage(forModelHint: modelHint)
+        let now = Date()
+        let primaryPct = account.effectiveQuotaPercentage(forModelHint: modelHint, now: now)
         // Secondary Claude bonus on general selection
         let claudeBonus: Int
         if modelHint == nil,
            let groups = account.quota?.quotaGroups,
-           let cg = groups.first(where: { $0.displayName.lowercased().contains("claude") }) {
-            claudeBonus = (cg.buckets.map(\.percentage).min() ?? 0) / 4 // up to +25
+           let cg = groups.first(where: {
+               let n = $0.displayName.lowercased()
+               return n.contains("claude") || n.contains("gpt") || n.contains("3p")
+           }) {
+            claudeBonus = (cg.buckets.map { $0.effectivePercentage(now: now) }.min() ?? 0) / 4 // up to +25
         } else {
             claudeBonus = 0
         }

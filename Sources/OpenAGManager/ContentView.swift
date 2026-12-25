@@ -236,6 +236,11 @@ struct ContentView: View {
                     }
                     .frame(height: 120)
                     .background(Color(nsColor: .textBackgroundColor).opacity(0.65))
+                    .onAppear {
+                        if let lastId = patcher.logs.last?.id {
+                            proxy.scrollTo(lastId, anchor: .bottom)
+                        }
+                    }
                     .onChange(of: patcher.logs.last?.id) { lastId in
                         if let lastId {
                             proxy.scrollTo(lastId, anchor: .bottom)

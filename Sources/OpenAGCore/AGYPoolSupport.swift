@@ -1,3 +1,4 @@
+import Darwin
 import Foundation
 
 public enum AGYPoolError: LocalizedError, Equatable, Sendable {
@@ -118,13 +119,14 @@ public enum AGYPoolFormatter {
             let b7 = ordered.first(where: { $0.shortWindowLabel == "7d" })
 
             func fmtBucket(_ b: QuotaBucket) -> String {
-                if b.percentage == 0 {
+                let percentage = b.effectivePercentage(now: now)
+                if percentage == 0 {
                     let reset = QuotaFormatting.formatResetCountdown(b.resetTime, now: now)
                     if !reset.isEmpty && reset != "Ready" {
                         return "0(\(reset.replacingOccurrences(of: " ", with: "")))"
                     }
                 }
-                return "\(b.percentage)"
+                return "\(percentage)"
             }
 
             if let b5, let b7 {
@@ -163,13 +165,13 @@ public enum AGYPoolFormatter {
                 return n.contains("claude") || n.contains("gpt") || n.contains("3p")
             })
             let geminiFallback: Int? = (!blocked && geminiGroup == nil)
-                ? acc.quota?.models.filter { $0.name.lowercased().contains("gemini") }.map(\.percentage).max()
+                ? acc.quota?.models.filter { $0.name.lowercased().contains("gemini") }.map { $0.effectivePercentage(now: now) }.max()
                 : nil
             let claudeFallback: Int? = (!blocked && claudeGroup == nil)
                 ? acc.quota?.models.filter {
                     let n = $0.name.lowercased()
                     return n.contains("claude") || n.contains("opus") || n.contains("sonnet")
-                }.map(\.percentage).max()
+                }.map { $0.effectivePercentage(now: now) }.max()
                 : nil
             let gStr = formatGroupQuota(geminiGroup, fallbackPct: geminiFallback, now: now)
             let cStr = formatGroupQuota(claudeGroup, fallbackPct: claudeFallback, now: now)
@@ -200,10 +202,16 @@ public enum AGYPoolLeaseStore {
         SystemOps.appSupportDirectory.appendingPathComponent("pool_leases.json")
     }
 
+    private static func processInfo(_ pid: Int32) -> proc_bsdinfo? {
+        var info = proc_bsdinfo()
+        let size = Int32(MemoryLayout<proc_bsdinfo>.size)
+        guard proc_pidinfo(pid, PROC_PIDTBSDINFO, 0, &info, size) == size else { return nil }
+        return info
+    }
+
     public static func defaultIsProcessAlive(_ pid: Int32) -> Bool {
-        guard pid > 1 else { return false }
-        if kill(pid, 0) == 0 { return true }
-        return errno == EPERM
+        guard pid > 1, kill(pid, 0) == 0, let info = processInfo(pid) else { return false }
+        return info.pbi_status != 5 // SZOMB
     }
 
     /// Loads live leases, pruning dead PIDs and entries older than 24 hours.
@@ -217,7 +225,10 @@ public enum AGYPoolLeaseStore {
             return []
         }
         return decoded.filter { lease in
-            lease.pid > 1 && (now - lease.startedAt) < 86_400 && isAlive(lease.pid)
+            guard lease.pid > 1, lease.startedAt > now - 86_400, isAlive(lease.pid) else { return false }
+            // Injected liveness probes may represent synthetic PIDs without a kernel record.
+            guard let info = processInfo(lease.pid) else { return true }
+            return info.pbi_status != 5 && Int64(info.pbi_start_tvsec) - 2 <= lease.startedAt
         }
     }
 
@@ -486,6 +497,7 @@ public enum AGYPoolSelector {
         let sorted = ManagedAccount.sortedForDisplay(accounts)
         let q = selector.trimmingCharacters(in: .whitespacesAndNewlines)
         let lower = q.lowercased()
+        guard !lower.isEmpty else { return .failure(.accountNotFound(selector)) }
 
         if lower == "auto" || lower == "pro" || lower == "auto:pro" || lower == "trial" || lower == "auto:trial" {
             let pool: [ManagedAccount]

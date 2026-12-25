@@ -21,17 +21,22 @@ private func restoreTerminal() {
 private func installSignalHandlers() {
     signal(SIGCHLD, SIG_DFL)
     signal(SIGWINCH) { _ in
+        let savedErrno = errno
+        defer { errno = savedErrno }
         var b: UInt8 = 1
         if gWinchWriteFD >= 0 {
             _ = Darwin.write(gWinchWriteFD, &b, 1)
         }
     }
     let termHandler: @convention(c) (Int32) -> Void = { sig in
+        let savedErrno = errno
+        defer { errno = savedErrno }
         var b = UInt8(truncatingIfNeeded: sig)
         if gTermWriteFD >= 0 {
             _ = Darwin.write(gTermWriteFD, &b, 1)
         }
     }
+    signal(SIGINT, termHandler)
     signal(SIGTERM, termHandler)
     signal(SIGHUP, termHandler)
     signal(SIGPIPE, SIG_IGN)
@@ -441,18 +446,29 @@ private func stopChildGracefully(_ child: SpawnedChild, flushStdout: Bool = true
     // Send SIGTERM to the child's process group (and pid) so agy runs its graceful shutdown + WAL checkpoint
     _ = kill(-child.pid, SIGTERM)
     _ = kill(child.pid, SIGTERM)
+    _ = kill(-child.pid, SIGCONT)
 
     let deadline = Date().timeIntervalSince1970 + 3.0
     var ownsChild = true
+    var masterClosed = false
     var buf = [UInt8](repeating: 0, count: 4096)
 
     while Date().timeIntervalSince1970 < deadline {
         // Drain any remaining terminal cleanup bytes from child (strictly time-bounded so we never hang!)
-        var pfd = pollfd(fd: child.masterFD, events: Int16(POLLIN), revents: 0)
-        if poll(&pfd, 1, 50) > 0 && (pfd.revents & Int16(POLLIN)) != 0 {
-            let n = Darwin.read(child.masterFD, &buf, buf.count)
-            if n > 0 && flushStdout {
-                writeAll(fd: STDOUT_FILENO, bytes: buf, count: n, maxWaitMs: 60)
+        if masterClosed {
+            usleep(20_000)
+        } else {
+            var pfd = pollfd(fd: child.masterFD, events: Int16(POLLIN), revents: 0)
+            if poll(&pfd, 1, 50) > 0 {
+                masterClosed = pfd.revents & Int16(POLLHUP | POLLERR | POLLNVAL) != 0
+                if pfd.revents & Int16(POLLIN) != 0 {
+                    let n = Darwin.read(child.masterFD, &buf, buf.count)
+                    if n > 0 && flushStdout {
+                        writeAll(fd: STDOUT_FILENO, bytes: buf, count: n, maxWaitMs: 60)
+                    } else if n == 0 {
+                        masterClosed = true
+                    }
+                }
             }
         }
         var info = siginfo_t()
@@ -473,6 +489,23 @@ private func stopChildGracefully(_ child: SpawnedChild, flushStdout: Bool = true
         // Reset mouse tracking, bracketed paste, alternate screen if stuck, and show cursor
         writeStdout("\u{1B}[?1000l\u{1B}[?1002l\u{1B}[?1003l\u{1B}[?1006l\u{1B}[?2004l\u{1B}[?1049l\u{1B}[?25h\u{1B}[0m", maxWaitMs: 120)
     }
+}
+
+/// Closing the PTY does not guarantee that the child has finished shutting down.
+private func waitForChildExit(_ child: SpawnedChild, termFD: Int32) -> Int32 {
+    var status: Int32 = 0
+    var pfd = pollfd(fd: termFD, events: Int16(POLLIN), revents: 0)
+    while true {
+        let rc = waitpid(child.pid, &status, WNOHANG)
+        if rc == child.pid || (rc < 0 && errno != EINTR) { break }
+        if poll(&pfd, 1, 20) > 0, let sig = drainPipe(termFD) {
+            stopChildGracefully(child, flushStdout: false)
+            return 128 + Int32(sig)
+        }
+    }
+    close(child.masterFD)
+    gActiveChildPID = -1
+    return (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : (128 + (status & 0x7F))
 }
 
 // MARK: - Wrapper Management Subcommands
@@ -616,13 +649,14 @@ private func runMain() -> Int32 {
     var lastAllExhaustedNoticeAt: TimeInterval = 0
     let autoContinueDisabled = env["OPENAG_NO_AUTO_CONTINUE"] == "1"
     var spawnGeneration = 0
+    var handledGenIdxByConv: [String: Int] = [:]
 
     while true {
         spawnGeneration += 1
         var spawnStart = Date().timeIntervalSince1970
         let baselineMtimes = CLIConversationMonitor.snapshotMtimes(in: convDir)
         var lastGenFingerprint = ""
-        var lastHandledGenIdx = -1
+        var needsGenBaseline = false
 
         // Clean up any previous private temp log file and configure per-spawn log tailer
         if let prevTemp = activeTempLogPath {
@@ -653,20 +687,28 @@ private func runMain() -> Int32 {
         }
         let hasInteractivePromptInSpawn = CLIWrapperArgBuilder.hasPromptFlag(currentArgs)
 
-        // If resuming an existing conversation, record its current highest gen_metadata idx
-        // so old historical errors from prior turns never re-trigger rotation, and capture
-        // its last model/effort if none was set yet.
-        if let convId = trackedConversationId {
+        func rebaselineCurrentConversationDB() {
+            guard let convId = trackedConversationId else { return }
             let dbURL = convDir.appendingPathComponent("\(convId).db")
-            if let existing = CLIConversationMonitor.latestGenRow(in: dbURL) {
-                lastHandledGenIdx = existing.rowIdx
+            let fp = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
+            switch CLIConversationMonitor.latestGenResult(in: dbURL) {
+            case .busy:
+                needsGenBaseline = true
+                lastGenFingerprint = ""
+                return
+            case .empty:
+                handledGenIdxByConv[convId] = -1
+            case .row(let existing):
+                handledGenIdxByConv[convId] = existing.rowIdx
                 if activeSessionModel == nil, let m = existing.model {
                     activeSessionModel = m
                     activeSessionEffort = existing.effort
                 }
             }
-            lastGenFingerprint = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
+            needsGenBaseline = false
+            lastGenFingerprint = fp
         }
+        rebaselineCurrentConversationDB()
 
         let launched: SpawnedChild?
         do {
@@ -685,7 +727,8 @@ private func runMain() -> Int32 {
                     let deadline = DispatchTime.now() + (authLog == nil ? 0.35 : 1.0)
                     var pfd = pollfd(fd: termPipe.readFD, events: Int16(POLLIN), revents: 0)
                     while DispatchTime.now() < deadline && authLog?.poll()?.authenticatedEmail == nil {
-                        if poll(&pfd, 1, 20) != 0 { break }
+                        let prc = poll(&pfd, 1, 20)
+                        if prc > 0 || (prc < 0 && errno != EINTR) { break }
                     }
                 }
                 return child
@@ -707,7 +750,6 @@ private func runMain() -> Int32 {
         // after any terminal resize (SIGWINCH), TUI RerenderAll, `/resume`, `/rewind`, or cancel.
         var ptySuppressUntil: TimeInterval = spawnStart + 3.5
         var userHasTypedInSession = false
-        var userHasTypedEnter = false
         var hasActiveTurn = hasInteractivePromptInSpawn
         var logReportedModel = false
         var pendingPTYTrigger: (match: CLIQuotaErrorClassifier.PTYQuotaMatch, detectedAt: TimeInterval)? = nil
@@ -722,54 +764,17 @@ private func runMain() -> Int32 {
             ptySuppressUntil = max(ptySuppressUntil, now + seconds)
         }
 
-        func rebaselineCurrentConversationDB() {
-            guard let convId = trackedConversationId else { return }
-            let dbURL = convDir.appendingPathComponent("\(convId).db")
-            if let existing = CLIConversationMonitor.latestGenRow(in: dbURL) {
-                lastHandledGenIdx = existing.rowIdx
-            } else {
-                lastHandledGenIdx = -1
-            }
-            lastGenFingerprint = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
-        }
-
         func adoptConversationId(_ newId: String, fromLog: Bool, sentUserMessageInChunk: Bool = false) {
             guard newId != trackedConversationId else { return }
             trackedConversationId = newId
-            let dbURL = convDir.appendingPathComponent("\(newId).db")
-            let prevMtime = baselineMtimes[newId]
-            let currentMtime = CLIConversationMonitor.latestMtime(forDB: dbURL)
-            let canHaveNewTurn = userHasTypedEnter || hasInteractivePromptInSpawn || sentUserMessageInChunk
-
-            // Whenever adopting a conversation DB that ALREADY existed before this spawn (e.g. `agy -c`,
-            // `agy -c -i ...`, or `/resume` inside TUI), baseline `lastHandledGenIdx` if the latest row
-            // predates this spawn or no new turn has written a fresh generation row yet — so historical
-            // 429/403 rows from prior sessions can NEVER false-trigger rotation!
-            if prevMtime != nil {
-                let existing = CLIConversationMonitor.latestGenRow(in: dbURL)
-                let existingIsHistorical: Bool = {
-                    if let ts = existing?.timestamp, ts < Int64(spawnStart) - 2 {
-                        return true
-                    }
-                    return !canHaveNewTurn || currentMtime <= (prevMtime ?? 0) + 0.001 || (fromLog && !sentUserMessageInChunk)
-                }()
-                if existingIsHistorical {
-                    if let existing {
-                        lastHandledGenIdx = existing.rowIdx
-                        if activeSessionModel == nil, let m = existing.model {
-                            activeSessionModel = m
-                            activeSessionEffort = existing.effort
-                        }
-                    } else {
-                        lastHandledGenIdx = -1
-                    }
-                    lastGenFingerprint = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
-                    suppressPTYDetection(for: 3.0)
-                    return
-                }
-            }
-            lastHandledGenIdx = -1
             lastGenFingerprint = ""
+            needsGenBaseline = false
+            // Resuming can touch a DB without adding a generation. Never infer freshness
+            // from mtime or a prompt flag, especially for rows with no step timestamp.
+            if (fromLog && !sentUserMessageInChunk) || baselineMtimes[newId] != nil {
+                rebaselineCurrentConversationDB()
+                suppressPTYDetection(for: 3.0)
+            }
         }
 
         var ioBuf = [UInt8](repeating: 0, count: 8192)
@@ -780,7 +785,11 @@ private func runMain() -> Int32 {
             pollfd(fd: termPipe.readFD, events: Int16(POLLIN), revents: 0)
         ]
 
+        var pendingChildInput = Data()
         childLoop: while true {
+            // Backpressure stdin rather than blocking the PTY output drain on large pastes.
+            pollfds[0].fd = pendingChildInput.count < 256 * 1024 ? STDIN_FILENO : -1
+            pollfds[1].events = pendingChildInput.isEmpty ? Int16(POLLIN) : Int16(POLLIN | POLLOUT)
             for i in 0..<pollfds.count { pollfds[i].revents = 0 }
             let ready = poll(&pollfds, nfds_t(pollfds.count), 350)
 
@@ -793,7 +802,7 @@ private func runMain() -> Int32 {
                 _ = kill(-child.pid, SIGWINCH)
             }
 
-            // 2. External termination signal (SIGTERM / SIGHUP)
+            // 2. External termination signal (SIGINT / SIGTERM / SIGHUP)
             if ready > 0 && (pollfds[3].revents & Int16(POLLIN)) != 0 {
                 let sig = drainPipe(termPipe.readFD) ?? UInt8(SIGTERM)
                 stopChildGracefully(child, flushStdout: false)
@@ -812,16 +821,25 @@ private func runMain() -> Int32 {
                     if inputClass.hasRealKeystroke {
                         userHasTypedInSession = true
                     }
-                    if inputClass.hasEnterKey {
-                        userHasTypedEnter = true
-                        if logTailer == nil {
-                            hasActiveTurn = true
-                        }
+                    if inputClass.hasEnterKey && logTailer == nil {
+                        hasActiveTurn = true
                     }
-                    writeAll(fd: child.masterFD, bytes: ioBuf, count: n, maxWaitMs: 500)
+                    pendingChildInput.append(contentsOf: ioBuf[..<n])
                 } else if n == 0 {
                     stopChildGracefully(child, flushStdout: false)
                     return 0
+                }
+            }
+
+            if ready > 0 && (pollfds[1].revents & Int16(POLLOUT)) != 0 && !pendingChildInput.isEmpty {
+                let written = pendingChildInput.withUnsafeBytes { bytes in
+                    Darwin.write(child.masterFD, bytes.baseAddress, min(bytes.count, ioBuf.count))
+                }
+                if written > 0 {
+                    pendingChildInput.removeFirst(written)
+                } else if written < 0 && errno != EINTR && errno != EAGAIN && errno != EWOULDBLOCK {
+                    stopChildGracefully(child, flushStdout: false)
+                    return 1
                 }
             }
 
@@ -871,13 +889,7 @@ private func runMain() -> Int32 {
                         }
                     }
                 } else if n == 0 {
-                    // Child closed PTY
-                    var status: Int32 = 0
-                    while waitpid(child.pid, &status, 0) < 0 && errno == EINTR {}
-                    close(child.masterFD)
-                    gActiveChildPID = -1
-                    finalExitCode = (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : (128 + (status & 0x7F))
-                    break childLoop
+                    return waitForChildExit(child, termFD: termPipe.readFD)
                 }
             }
 
@@ -891,12 +903,7 @@ private func runMain() -> Int32 {
                         break
                     }
                 }
-                var status: Int32 = 0
-                while waitpid(child.pid, &status, 0) < 0 && errno == EINTR {}
-                close(child.masterFD)
-                gActiveChildPID = -1
-                finalExitCode = (status & 0x7F) == 0 ? ((status >> 8) & 0xFF) : (128 + (status & 0x7F))
-                break childLoop
+                return waitForChildExit(child, termFD: termPipe.readFD)
             }
 
             // 5. Periodic monitor tick (~350ms): per-process log, conversation ID, SQLite gen_metadata error, external tray switch
@@ -940,7 +947,7 @@ private func runMain() -> Int32 {
                         hasActiveTurn = true
                     }
                     if let authEmail = signals.authenticatedEmail {
-                        let emailChanged = sessionAccountEmail?.caseInsensitiveCompare(authEmail) != .orderedSame
+                        let emailChanged = sessionAccountEmail.map { $0.caseInsensitiveCompare(authEmail) != .orderedSame } ?? false
                         if emailChanged || sessionRefreshToken == nil {
                             if let matchedRT = makeAccountStore().load().accounts.first(where: {
                                 $0.email.caseInsensitiveCompare(authEmail) == .orderedSame
@@ -1011,18 +1018,22 @@ private func runMain() -> Int32 {
 
                 // 5c. Check SQLite gen_metadata for live model/effort + quota exhaustion / verification block
                 var triggerFound: (trigger: CLIAutoRotateTrigger, failedModel: String?, fromSQLite: Bool)? = nil
-                if let convId = trackedConversationId {
+                if needsGenBaseline {
+                    rebaselineCurrentConversationDB()
+                } else if let convId = trackedConversationId {
                     let dbURL = convDir.appendingPathComponent("\(convId).db")
                     let fp = CLIConversationMonitor.fileFingerprint(forDB: dbURL)
                     if fp != lastGenFingerprint {
-                        if let row = CLIConversationMonitor.latestGenRow(in: dbURL) {
-                            // A busy/empty SQLite read isn't an observation; retry even if the WAL stops changing.
+                        switch CLIConversationMonitor.latestGenResult(in: dbURL) {
+                        case .busy:
+                            lastGenFingerprint = ""
+                        case .empty:
+                            handledGenIdxByConv[convId] = -1
                             lastGenFingerprint = fp
-                            if row.rowIdx < lastHandledGenIdx {
-                                // Conversation was rewound to an earlier step — re-baseline without false-triggering
-                                lastHandledGenIdx = row.rowIdx
-                            } else if row.rowIdx > lastHandledGenIdx {
-                                lastHandledGenIdx = row.rowIdx
+                        case .row(let row):
+                            lastGenFingerprint = fp
+                            let previous = handledGenIdxByConv.updateValue(row.rowIdx, forKey: convId) ?? -1
+                            if row.rowIdx > previous {
                                 let isErrorRow = (row.error != nil && !(row.error?.isEmpty ?? true))
                                 if let m = row.model, !m.isEmpty, (!isErrorRow || activeSessionModel == nil) {
                                     activeSessionModel = m

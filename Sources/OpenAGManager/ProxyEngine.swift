@@ -129,6 +129,8 @@ final class ProxyEngine: ObservableObject {
     }
 
     deinit {
+        codexSignInTask?.cancel()
+        codexOAuthServer?.stop()
         if let observer = terminationObserver {
             NotificationCenter.default.removeObserver(observer)
         }
@@ -239,7 +241,9 @@ final class ProxyEngine: ObservableObject {
                     isRunning = true
                     activePort = Int(server.activePort)
                 } catch {
-                    logSink(.error, "Proxy stopped: failed to restore listener on port \(oldPort): \(error.localizedDescription)")
+                    let rollbackError = "Proxy stopped: failed to restore listener on port \(oldPort): \(error.localizedDescription)"
+                    logSink(.error, rollbackError)
+                    flashBanner(rollbackError, isError: true)
                 }
                 return
             }
@@ -411,11 +415,10 @@ final class ProxyEngine: ObservableObject {
             NSWorkspace.shared.open(pkce.authorizeURL)
         }
 
-        codexSignInTask = Task { @MainActor [weak self] in
-            guard let self else { return }
+        codexSignInTask = Task { @MainActor [weak self, codexStore] in
             defer {
                 oauthServer.stop()
-                if self.codexOAuthServer === oauthServer {
+                if let self, self.codexOAuthServer === oauthServer {
                     self.codexOAuthServer = nil
                     self.codexSignInURL = nil
                     self.isSigningInCodex = false
@@ -424,29 +427,28 @@ final class ProxyEngine: ObservableObject {
             }
             do {
                 let code = try await oauthServer.waitForCode(timeoutSeconds: 240)
-                guard !Task.isCancelled, self.codexOAuthServer === oauthServer else { return }
-                self.logSink(.step, "Exchanging ChatGPT OAuth code…")
+                guard !Task.isCancelled, self?.codexOAuthServer === oauthServer else { return }
+                self?.logSink(.step, "Exchanging ChatGPT OAuth code…")
                 let auth = try await CodexAuthStore.exchangeOAuthCode(
                     code: code,
                     codeVerifier: pkce.codeVerifier,
                     redirectURI: pkce.redirectURI
                 )
-                guard !Task.isCancelled, self.codexOAuthServer === oauthServer else { return }
-                if let profileId = isolatedProfileAccountId {
-                    guard let expected = self.codexAccounts.first(where: { $0.id == profileId }),
-                          expected.matchesIdentity(of: auth) else {
-                        self.flashBanner("Signed-in account does not match the isolated profile", isError: true)
-                        return
+                let saved: CodexAccount
+                do {
+                    guard !Task.isCancelled, let self, self.codexOAuthServer === oauthServer else { return }
+                    if let profileId = isolatedProfileAccountId {
+                        guard let expected = self.codexAccounts.first(where: { $0.id == profileId }),
+                              expected.matchesIdentity(of: auth) else {
+                            self.flashBanner("Signed-in account does not match the isolated profile", isError: true)
+                            return
+                        }
                     }
+                    saved = try codexStore.upsertAccount(auth: auth, quota: nil, makeActive: self.codexAccounts.isEmpty)
+                    self.syncCodexAccountsFromStore()
                 }
-                let saved = try self.codexStore.upsertAccount(
-                    auth: auth,
-                    quota: nil,
-                    makeActive: self.codexAccounts.isEmpty
-                )
-                self.syncCodexAccountsFromStore()
-                _ = try? await self.codexStore.fetchUsage(forAccountId: saved.id)
-                guard !Task.isCancelled, self.codexOAuthServer === oauthServer else { return }
+                _ = try? await codexStore.fetchUsage(forAccountId: saved.id)
+                guard !Task.isCancelled, let self, self.codexOAuthServer === oauthServer else { return }
                 self.syncCodexAccountsFromStore()
                 let updatedAccount = self.codexAccounts.first(where: { $0.id == saved.id }) ?? saved
                 let label = updatedAccount.displayEmail
@@ -454,9 +456,9 @@ final class ProxyEngine: ObservableObject {
                 self.logSink(.success, "Signed in ChatGPT Codex account \(label) (\(updatedAccount.normalizedPlan ?? "ChatGPT"))")
                 await self.refreshCodexModels(quiet: true)
             } catch OAuthLoopbackError.cancelled {
-                self.logSink(.info, "ChatGPT OAuth sign-in cancelled")
+                self?.logSink(.info, "ChatGPT OAuth sign-in cancelled")
             } catch {
-                guard !Task.isCancelled, self.codexOAuthServer === oauthServer else { return }
+                guard !Task.isCancelled, let self, self.codexOAuthServer === oauthServer else { return }
                 self.flashBanner("ChatGPT sign-in failed: \(error.localizedDescription)", isError: true)
                 self.logSink(.error, "ChatGPT OAuth failed: \(error.localizedDescription)")
             }
@@ -685,14 +687,18 @@ final class ProxyEngine: ObservableObject {
     }
 
     func vaultCredential(for account: CodexAccount) -> CodexLoginCredential? {
-        guard let email = account.auth.email, !email.isEmpty else { return nil }
+        // displayEmail uses the trimmed auth email first, then the account label.
+        let email = account.displayEmail
         return codexVaultCredentials.first(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame })
     }
 
-    func saveCodexVaultCredential(_ cred: CodexLoginCredential) {
+    func saveCodexVaultCredential(_ cred: CodexLoginCredential, replacing oldEmail: String? = nil) {
+        defer { codexVaultCredentials = codexVaultStore.loadAll() }
         do {
             try codexVaultStore.upsert(cred)
-            codexVaultCredentials = codexVaultStore.loadAll()
+            if let oldEmail, oldEmail.caseInsensitiveCompare(cred.email) != .orderedSame {
+                try codexVaultStore.remove(email: oldEmail)
+            }
             flashBanner("Saved local credentials & offline 2FA for \(cred.email)")
             logSink(.info, "Saved local Codex vault entry for \(cred.email) (0600)")
         } catch {
@@ -761,10 +767,7 @@ final class ProxyEngine: ObservableObject {
             let fetched = try await codexStore.fetchAvailableModels()
             syncCodexAccountsFromStore()
             guard !fetched.isEmpty else { return }
-            let hasPaidAccount = codexAccounts.contains {
-                let p = $0.normalizedPlan
-                return p == "PRO" || p == "PLUS" || p == "TEAM"
-            }
+            let hasPaidAccount = codexAccounts.contains { !$0.disabled && $0.tierScore >= 1000 }
             if hasPaidAccount && !codexModels.isEmpty && fetched.count < codexModels.count
                 && !fetched.contains(where: { $0.id.lowercased().contains("astra") })
                 && codexModels.contains(where: { $0.id.lowercased().contains("astra") }) {
@@ -824,7 +827,10 @@ final class ProxyEngine: ObservableObject {
 
         do {
             let discovered = try await provider.fetchAvailableModels()
-            guard let idx = config.providers.firstIndex(where: { $0.id == id }) else { return }
+            guard let idx = config.providers.firstIndex(where: { $0.id == id }),
+                  config.providers[idx].baseURL == provider.baseURL,
+                  config.providers[idx].protocolKind == provider.protocolKind,
+                  config.providers[idx].apiKey == provider.apiKey else { return }
             guard !discovered.isEmpty else {
                 flashBanner("No models returned from \(provider.name) (/v1/models)", isError: true)
                 logSink(.warning, "GET /v1/models returned empty list for \(provider.name) — keeping existing models")

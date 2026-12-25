@@ -150,10 +150,12 @@ public final class CodexVaultStore: @unchecked Sendable {
     }
 
     public func remove(email: String) throws {
+        let clean = email.trimmingCharacters(in: .whitespacesAndNewlines)
         try withVaultLock {
             var all = try readLocked()
-            all.removeAll { $0.email.caseInsensitiveCompare(email) == .orderedSame }
-            try writeLocked(all)
+            let count = all.count
+            all.removeAll { $0.email.caseInsensitiveCompare(clean) == .orderedSame }
+            if all.count != count { try writeLocked(all) }
         }
     }
 

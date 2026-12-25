@@ -258,7 +258,11 @@ struct OpenAGManagerApp: App {
                     }
                 case .ide:
                     if let content = try? String(contentsOfFile: path, encoding: .utf8) {
-                        status = content.contains(Gates.ideDone) ? "patched" : "unpatched"
+                        if content.contains(Gates.ideDone) {
+                            status = "patched"
+                        } else {
+                            status = content.range(of: Gates.idePattern, options: .regularExpression) == nil ? "no_match" : "unpatched"
+                        }
                     }
                 }
             }
@@ -284,6 +288,7 @@ struct OpenAGManagerApp: App {
         catch { print("LOAD_ERROR: \(error.localizedDescription)"); return }
         print("CLI_KEYCHAIN_PRESENT: \(activeSnap != nil)")
 
+        let expectedTokens = Dictionary(uniqueKeysWithValues: db.accounts.map { ($0.id, $0.token.refreshToken) })
         for i in db.accounts.indices {
             var acc = db.accounts[i]
             let isActive = (activeSnap?.refreshToken == acc.token.refreshToken)
@@ -293,9 +298,16 @@ struct OpenAGManagerApp: App {
                     tok = try await GoogleAPIClient.refreshAccessToken(refreshToken: tok.refreshToken)
                     acc.token = tok
                 }
-                let q = try await GoogleAPIClient.fetchQuota(accessToken: tok.accessToken, preserving: acc.quota)
+                let q: AccountQuota
+                do {
+                    q = try await GoogleAPIClient.fetchQuota(accessToken: tok.accessToken, preserving: acc.quota)
+                } catch GoogleAPIError.unauthorized {
+                    acc.token = try await GoogleAPIClient.refreshAccessToken(refreshToken: tok.refreshToken)
+                    q = try await GoogleAPIClient.fetchQuota(accessToken: acc.token.accessToken, preserving: acc.quota)
+                }
                 acc.quota = q
                 acc.lastError = (q.isForbidden && !q.needsVerification) ? (q.forbiddenReason ?? "Forbidden (403)") : nil
+                acc.lastErrorAt = acc.lastError == nil ? nil : Int64(Date().timeIntervalSince1970)
                 db.accounts[i] = acc
                 let groupSummary = q.quotaGroups.map { g in
                     let minPct = g.buckets.map(\.percentage).min() ?? 0
@@ -303,12 +315,16 @@ struct OpenAGManagerApp: App {
                 }.joined(separator: ", ")
                 print("ACCOUNT: \(acc.email) tier=\(acc.normalizedTier ?? "nil") active=\(isActive) forbidden=\(q.isForbidden) groups=[\(groupSummary)] models=\(q.models.count)")
             } catch {
-                acc.lastError = error.localizedDescription
+                let permanent = AccountsEngine.isPermanentAuthError(error)
+                if acc.quota == nil || permanent {
+                    acc.lastError = error.localizedDescription
+                    acc.lastErrorAt = permanent ? Int64(Date().timeIntervalSince1970) : nil
+                }
                 db.accounts[i] = acc
                 print("ACCOUNT: \(acc.email) active=\(isActive) ERROR=\(error.localizedDescription)")
             }
         }
-        do { try store.mergeExisting(db.accounts) }
+        do { try store.mergeExisting(db.accounts, expectedRefreshTokens: expectedTokens) }
         catch { print("SAVE_ERROR: \(error.localizedDescription)") }
     }
 }
