@@ -728,7 +728,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                 if let r = quota.nextBlockingResetAt(now: now) {
                     db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, r)
                 }
-            } else if !preserveCooldown && !db.accounts[idx].isInCooldown(now: now) {
+            } else if !preserveCooldown {
                 db.accounts[idx].cooldownUntil = nil
                 if !db.accounts[idx].isAuthRevoked { db.accounts[idx].lastError = nil }
             }
@@ -1029,7 +1029,7 @@ public final class CodexAuthStore: @unchecked Sendable {
     // MARK: - Live Quota Fetching (`chatgpt.com/backend-api/wham/usage`) & Header Parsers
 
     @discardableResult
-    public func fetchUsage(forAccountId accountId: String) async throws -> CodexQuotaSnapshot {
+    public func fetchUsage(forAccountId accountId: String, preserveCooldown: Bool = false) async throws -> CodexQuotaSnapshot {
         var auth = try await ensureFreshAuth(forAccountId: accountId)
         for attempt in 0..<2 {
             var req = URLRequest(url: Self.usageEndpoint)
@@ -1055,7 +1055,7 @@ public final class CodexAuthStore: @unchecked Sendable {
             guard let parsed = Self.parseWhamUsageJSON(data) else {
                 throw CodexError.httpError(status: status, message: "Malformed wham/usage payload")
             }
-            updateQuota(accountId: accountId, quota: parsed.quota)
+            updateQuota(accountId: accountId, quota: parsed.quota, preserveCooldown: preserveCooldown)
             // Backfill missing email/accountId from wham/usage response if JWT lacked them
             if (auth.email == nil && parsed.email != nil) || (auth.accountId == nil && parsed.accountId != nil) {
                 try? withStoreLock {
@@ -1076,9 +1076,11 @@ public final class CodexAuthStore: @unchecked Sendable {
         let accounts = loadAccounts()
         let now = Int64(Date().timeIntervalSince1970)
         await withTaskGroup(of: Void.self) { group in
-            for acc in accounts where !acc.disabled {
+            for acc in accounts where !acc.isAuthRevoked && !acc.auth.accessToken.isEmpty {
                 let accId = acc.id
-                let needsProactiveKeepAlive = !acc.auth.refreshToken.isEmpty
+                let isEnabled = !acc.disabled
+                let needsProactiveKeepAlive = isEnabled
+                    && !acc.auth.refreshToken.isEmpty
                     && acc.auth.expiresAt > 0
                     && acc.auth.expiresAt <= now + 3 * 86_400
                 group.addTask {
@@ -1086,7 +1088,9 @@ public final class CodexAuthStore: @unchecked Sendable {
                         _ = try? await self.ensureFreshAuth(forAccountId: accId, forceRefresh: true, failedAccessToken: acc.auth.accessToken)
                     }
                     _ = try? await self.fetchUsage(forAccountId: accId)
-                    _ = try? await self.fetchSupportedModels(forAccountId: accId)
+                    if isEnabled {
+                        _ = try? await self.fetchSupportedModels(forAccountId: accId)
+                    }
                 }
             }
         }
@@ -1503,7 +1507,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                 if Self.isUsageLimit(status: status, body: data, headers: headers) {
                     let resetAt = Self.parseRateLimitErrorResetAt(body: data, headers: headers)
                     recordRateLimit(accountId: accountId, resetAt: resetAt, error: errText, quotaUpdate: headerQuota)
-                    _ = try? await fetchUsage(forAccountId: accountId)
+                    _ = try? await fetchUsage(forAccountId: accountId, preserveCooldown: true)
                 }
                 return WarmUpResult(accountId: accountId, email: account.displayEmail, model: model, success: false, statusCode: status, error: String(errText.prefix(160)))
             } catch {

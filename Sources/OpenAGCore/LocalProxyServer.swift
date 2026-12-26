@@ -1694,7 +1694,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                             let cid = candidate.id
                             let cb = onCodexAccountsChanged
                             Task.detached(priority: .utility) {
-                                _ = try? await storeRef.fetchUsage(forAccountId: cid)
+                                _ = try? await storeRef.fetchUsage(forAccountId: cid, preserveCooldown: true)
                                 cb?()
                             }
                         }

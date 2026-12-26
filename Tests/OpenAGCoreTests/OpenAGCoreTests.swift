@@ -3830,6 +3830,14 @@ struct OpenAGCoreTests {
         #expect(account.quota == healthy)
         #expect(account.cooldownUntil == now + 90)
         #expect(account.lastError == "HTTP 429")
+
+        // An authoritative usage refresh (preserveCooldown: false) proving recovery clears stale cooldown and non-revoked error.
+        let recovered = CodexQuotaSnapshot(allowed: true, limitReached: false, primaryUsedPercent: 0, secondaryUsedPercent: 0, lastUpdated: now + 2)
+        store.updateQuota(accountId: "acct", quota: recovered, now: now + 2, preserveCooldown: false)
+        let cleared = try #require(store.loadAccounts().first)
+        #expect(cleared.cooldownUntil == nil)
+        #expect(cleared.lastError == nil)
+        #expect(cleared.isHealthyForUse(now: now + 2))
     }
 
     @Test("Round-2 CodexBackend: decimal quota, independent reset windows and extreme headers")
