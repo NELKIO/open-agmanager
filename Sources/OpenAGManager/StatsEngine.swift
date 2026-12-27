@@ -37,6 +37,8 @@ final class StatsEngine: ObservableObject {
     private var proxyEvents: [UsageEvent] = []
     private var nativeEvents: [UsageEvent] = []
     private var saveTask: Task<Void, Never>?
+    private var recomputeTask: Task<Void, Never>?
+    private var lastRecomputeAt: CFAbsoluteTime = 0
     private var nativeRefreshTask: Task<Void, Never>?
     private var lastNativeRefreshAt: Date? = nil
     private var hasPendingSave: Bool = false
@@ -84,6 +86,7 @@ final class StatsEngine: ObservableObject {
 
     deinit {
         saveTask?.cancel()
+        recomputeTask?.cancel()
         nativeRefreshTask?.cancel()
         if let observer = terminationObserver {
             NotificationCenter.default.removeObserver(observer)
@@ -99,9 +102,26 @@ final class StatsEngine: ObservableObject {
         if proxyEvents.count > UsageStatsStore.maxRetainedEvents {
             proxyEvents.removeFirst(proxyEvents.count - UsageStatsStore.maxRetainedEvents)
         }
-        rebuildMergedAndCompute()
+        proxyEventsCount = proxyEvents.count
+        scheduleRecompute()
         if autoLoadEnabled {
             scheduleSave()
+        }
+    }
+
+    private func scheduleRecompute() {
+        let now = CFAbsoluteTimeGetCurrent()
+        // Immediate UI update on quiet/single requests; coalesce rapid multi-agent bursts to ~2Hz.
+        if now - lastRecomputeAt >= 0.5 {
+            rebuildMergedAndCompute()
+            return
+        }
+        guard recomputeTask == nil else { return }
+        let delay = 0.5 - max(0, now - lastRecomputeAt)
+        recomputeTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(for: .seconds(delay))
+            guard !Task.isCancelled, let self else { return }
+            self.rebuildMergedAndCompute()
         }
     }
 
@@ -139,13 +159,15 @@ final class StatsEngine: ObservableObject {
         referenceDateOverride = referenceDate
         proxyEvents = demoEvents
         nativeEvents = []
+        isRecomputing = true
         selectedRange = range
+        isRecomputing = false
         rebuildMergedAndCompute()
     }
 
     func reload() {
         guard autoLoadEnabled else { return }
-        flushNow()
+        flushStorage()
         if !hasPendingSave { proxyEvents = store.load().events }
         rebuildMergedAndCompute()
         refreshNativeStats(force: true)
@@ -160,8 +182,11 @@ final class StatsEngine: ObservableObject {
     }
 
     private func rebuildMergedAndCompute() {
-        proxyEventsCount = proxyEvents.count
-        nativeEventsCount = nativeEvents.count
+        recomputeTask?.cancel()
+        recomputeTask = nil
+        lastRecomputeAt = CFAbsoluteTimeGetCurrent()
+        if proxyEventsCount != proxyEvents.count { proxyEventsCount = proxyEvents.count }
+        if nativeEventsCount != nativeEvents.count { nativeEventsCount = nativeEvents.count }
 
         if nativeEvents.isEmpty {
             events = proxyEvents
@@ -185,6 +210,10 @@ final class StatsEngine: ObservableObject {
 
     func recomputeSnapshot() {
         guard !isRecomputing else { return }
+        if recomputeTask != nil {
+            rebuildMergedAndCompute()
+            return
+        }
         isRecomputing = true
         defer { isRecomputing = false }
         let now = referenceDateOverride ?? Date()
@@ -220,6 +249,7 @@ final class StatsEngine: ObservableObject {
     }
 
     func export(to url: URL, format: StatsExportFormat) {
+        if recomputeTask != nil { rebuildMergedAndCompute() }
         var filtered = UsageAnalytics.filter(events: events, range: snapshot.range, now: snapshot.generatedAt)
         if let pf = snapshot.providerFilter, !pf.isEmpty {
             filtered = filtered.filter { $0.provider == pf }
@@ -246,6 +276,7 @@ final class StatsEngine: ObservableObject {
     }
 
     func copySummaryToClipboard() {
+        if recomputeTask != nil { rebuildMergedAndCompute() }
         let text = UsageAnalytics.markdownSummary(for: snapshot)
         NSPasteboard.general.clearContents()
         NSPasteboard.general.setString(text, forType: .string)
@@ -253,7 +284,13 @@ final class StatsEngine: ObservableObject {
     }
 
     func flushNow() {
-        guard autoLoadEnabled, hasPendingSave else { return }
+        if recomputeTask != nil { rebuildMergedAndCompute() }
+        flushStorage()
+    }
+
+    private func flushStorage() {
+        guard autoLoadEnabled, hasPendingSave || saveTask != nil else { return }
+        hasPendingSave = true
         saveTask?.cancel()
         saveTask = nil
         do {
@@ -266,20 +303,25 @@ final class StatsEngine: ObservableObject {
 
     private func scheduleSave() {
         hasPendingSave = true
-        saveTask?.cancel()
-        let snapshotProxy = proxyEvents
-        let storeRef = store
+        // Fixed deadline, not trailing debounce: continuous traffic must reach disk too.
+        guard saveTask == nil else { return }
         saveTask = Task { [weak self] in
-            try? await Task.sleep(nanoseconds: 1_000_000_000)
-            guard !Task.isCancelled, self != nil else { return }
+            try? await Task.sleep(for: .seconds(5))
+            guard !Task.isCancelled, let self else { return }
+            let snapshotProxy = self.proxyEvents
+            let storeRef = self.store
+            self.hasPendingSave = false
             do {
-                // Structured child: cancellation reaches the writer before it acquires the store lock.
                 async let saved = Self.saveSnapshot(snapshotProxy, to: storeRef)
                 _ = try await saved
-                if !Task.isCancelled { self?.hasPendingSave = false }
             } catch {
-                if !Task.isCancelled { self?.logSink(.warning, "Failed to save usage_stats.json: \(error.localizedDescription)") }
+                guard !Task.isCancelled else { return }
+                self.hasPendingSave = true
+                self.logSink(.warning, "Failed to save usage_stats.json: \(error.localizedDescription)")
             }
+            guard !Task.isCancelled else { return }
+            self.saveTask = nil
+            if self.hasPendingSave { self.scheduleSave() }
         }
     }
 

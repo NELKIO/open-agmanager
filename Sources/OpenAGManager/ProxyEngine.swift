@@ -20,6 +20,10 @@ final class ProxyEngine: ObservableObject {
     @Published var isPiLinked: Bool = false
     @Published var codexAuth: CodexAuthData? = nil
     @Published var codexAccounts: [CodexAccount] = []
+    // Read once per TimelineView tick so idle sessions expire even without new logs.
+    var codexActiveSessions: [String: Int] {
+        isRunning && config.sessionLoadBalancing && config.codexEnabled ? server.activeCodexSessionCounts() : [:]
+    }
     @Published var activeCodexAccountId: String? = nil
     @Published var isSigningInCodex: Bool = false
     @Published var codexSignInURL: URL? = nil
@@ -47,6 +51,8 @@ final class ProxyEngine: ObservableObject {
     private var lastCatalogModelIds: [String] = []
     private var codexOAuthServer: OAuthLoopbackServer?
     private var codexSignInTask: Task<Void, Never>?
+    private var codexSyncTask: Task<Void, Never>?
+    private var needsCodexSync = false
     private var lastCodexQuotaRefreshAt: Date? = nil
     private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
 
@@ -87,7 +93,7 @@ final class ProxyEngine: ObservableObject {
         self.server.onAccountTokenRefreshed = onAccountTokenRefreshed
         self.server.onCodexAccountsChanged = { [weak self] in
             Task { @MainActor [weak self] in
-                self?.syncCodexAccountsFromStore()
+                self?.scheduleCodexSync()
             }
         }
         self.server.onUnexpectedStop = { [weak self] reason in
@@ -129,6 +135,7 @@ final class ProxyEngine: ObservableObject {
     }
 
     deinit {
+        codexSyncTask?.cancel()
         codexSignInTask?.cancel()
         codexOAuthServer?.stop()
         if let observer = terminationObserver {
@@ -312,11 +319,47 @@ final class ProxyEngine: ObservableObject {
         }
     }
 
+    // One background read per burst. If another write arrives during the read, queue a trailing refresh.
+    func scheduleCodexSync() {
+        needsCodexSync = true
+        guard codexSyncTask == nil else { return }
+        codexSyncTask = Task { [weak self, codexStore] in
+            try? await Task.sleep(for: .milliseconds(500))
+            guard !Task.isCancelled, let self else { return }
+            self.needsCodexSync = false
+            let db = await Task.detached(priority: .utility) { codexStore.loadDatabase() }.value
+            guard !Task.isCancelled else { return }
+            self.codexSyncTask = nil
+            self.applyCodexDatabase(db)
+            if self.needsCodexSync { self.scheduleCodexSync() }
+        }
+    }
+
     func syncCodexAccountsFromStore() {
-        let db = codexStore.loadDatabase()
-        codexAccounts = db.accounts
-        activeCodexAccountId = db.activeAccountId
-        codexAuth = db.accounts.first(where: { $0.id == db.activeAccountId })?.auth ?? db.accounts.first?.auth
+        // Explicit UI mutations supersede any in-progress background snapshot.
+        codexSyncTask?.cancel()
+        codexSyncTask = nil
+        needsCodexSync = false
+        applyCodexDatabase(codexStore.loadDatabase())
+    }
+
+    private func applyCodexDatabase(_ db: CodexAccountsDatabase) {
+        server.updateCodexEligibility(db.accounts)
+        if codexAccounts != db.accounts { codexAccounts = db.accounts }
+        if activeCodexAccountId != db.activeAccountId { activeCodexAccountId = db.activeAccountId }
+        let auth = db.accounts.first(where: { $0.id == db.activeAccountId })?.auth ?? db.accounts.first?.auth
+        if codexAuth != auth { codexAuth = auth }
+    }
+
+    func setSessionLoadBalancing(_ enabled: Bool) {
+        guard config.sessionLoadBalancing != enabled else { return }
+        config.sessionLoadBalancing = enabled
+        server.updateConfig(config)
+        saveConfigOnly()
+        logSink(.info, enabled
+            ? "Session load balancing enabled (parallel sessions spread across healthy accounts with per-session cache affinity)"
+            : "Session load balancing disabled (sticky routing per pool/model group)")
+        flashBanner(enabled ? "Codex & Antigravity: Balanced" : "Codex & Antigravity: Sticky")
     }
 
     func refreshCodexPool() {

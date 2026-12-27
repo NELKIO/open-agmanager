@@ -40,7 +40,7 @@ let package = Package(
         ),
         .testTarget(
             name: "OpenAGCoreTests",
-            dependencies: ["OpenAGCore"],
+            dependencies: ["OpenAGCore", "OpenAGManager"],
             path: "Tests/OpenAGCoreTests"
         )
     ]

@@ -206,6 +206,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
     public var defaultCodexModel: String
     public var antigravityEnabled: Bool
     public var codexEnabled: Bool
+    public var sessionLoadBalancing: Bool
     public var providers: [CustomAPIProvider]
     public var modelRoutes: [ModelRouteRule]
 
@@ -219,6 +220,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         defaultCodexModel: String = "gpt-6.2-sol",
         antigravityEnabled: Bool = true,
         codexEnabled: Bool = true,
+        sessionLoadBalancing: Bool = true,
         providers: [CustomAPIProvider] = [],
         modelRoutes: [ModelRouteRule] = []
     ) {
@@ -231,6 +233,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         self.defaultCodexModel = defaultCodexModel
         self.antigravityEnabled = antigravityEnabled
         self.codexEnabled = codexEnabled
+        self.sessionLoadBalancing = sessionLoadBalancing
         self.providers = providers
         self.modelRoutes = modelRoutes
     }
@@ -247,6 +250,7 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         self.defaultCodexModel = try c.decodeIfPresent(String.self, forKey: .defaultCodexModel) ?? "gpt-6.2-sol"
         self.antigravityEnabled = try c.decodeIfPresent(Bool.self, forKey: .antigravityEnabled) ?? true
         self.codexEnabled = try c.decodeIfPresent(Bool.self, forKey: .codexEnabled) ?? true
+        self.sessionLoadBalancing = try c.decodeIfPresent(Bool.self, forKey: .sessionLoadBalancing) ?? true
         self.providers = try c.decodeIfPresent([CustomAPIProvider].self, forKey: .providers) ?? []
         self.modelRoutes = try c.decodeIfPresent([ModelRouteRule].self, forKey: .modelRoutes) ?? []
     }
@@ -813,7 +817,7 @@ public enum ClientConfigHelper {
         try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: true)
         let configURL = dir.appendingPathComponent("opencode.json")
 
-        let lock = try StoreLock(configURL)
+        let lock = try clientConfigLock(for: configURL)
         defer { withExtendedLifetime(lock) {} }
         let config = try existingConfig(configURL)
         try saveBackup(config?.0, for: configURL)
@@ -868,7 +872,7 @@ public enum ClientConfigHelper {
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         let configURL = homeDirectory.appendingPathComponent(".config/opencode/opencode.json")
-        let lock = try StoreLock(configURL)
+        let lock = try clientConfigLock(for: configURL)
         defer { withExtendedLifetime(lock) {} }
         guard var root = try existingConfig(configURL)?.1 else { return }
         let backup = backupConfig(for: configURL)
@@ -926,7 +930,7 @@ public enum ClientConfigHelper {
 
         let modelsURL = dir.appendingPathComponent("models.json")
         let settingsURL = dir.appendingPathComponent("settings.json")
-        let locks = try [StoreLock(modelsURL), StoreLock(settingsURL)]
+        let locks = try [clientConfigLock(for: modelsURL), clientConfigLock(for: settingsURL)]
         defer { withExtendedLifetime(locks) {} }
         let previousModels = try existingConfig(modelsURL)
         let settings = try existingConfig(settingsURL)
@@ -997,7 +1001,7 @@ public enum ClientConfigHelper {
         let dir = homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
         let modelsURL = dir.appendingPathComponent("models.json")
         let settingsURL = dir.appendingPathComponent("settings.json")
-        let locks = try [StoreLock(modelsURL), StoreLock(settingsURL)]
+        let locks = try [clientConfigLock(for: modelsURL), clientConfigLock(for: settingsURL)]
         defer { withExtendedLifetime(locks) {} }
         let models = try existingConfig(modelsURL)
         let settings = try existingConfig(settingsURL)
@@ -1153,10 +1157,16 @@ public enum ClientConfigHelper {
         return meta
     }
 
+    /// Uses an OpenAG-namespaced lock sibling (`<file>.openag.lock`) instead of `<file>.lock`
+    /// so external tools like Pi (`proper-lockfile`, which creates `<file>.lock` as a directory) never collide.
+    private static func clientConfigLock(for url: URL) throws -> StoreLock {
+        try StoreLock(url.appendingPathExtension("openag"))
+    }
+
     private static func claudeLocks(_ settings: URL, _ switchEnv: URL) throws -> [StoreLock] {
-        var locks = [try StoreLock(settings)]
+        var locks = [try clientConfigLock(for: settings)]
         if FileManager.default.fileExists(atPath: switchEnv.path) {
-            locks.append(try StoreLock(switchEnv))
+            locks.append(try clientConfigLock(for: switchEnv))
         }
         return locks
     }

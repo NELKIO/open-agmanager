@@ -307,6 +307,16 @@ struct ProxyTabView: View {
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
                 Button {
+                    engine.setSessionLoadBalancing(!engine.config.sessionLoadBalancing)
+                } label: {
+                    Label(engine.config.sessionLoadBalancing ? "Balanced" : "Sticky",
+                          systemImage: engine.config.sessionLoadBalancing ? "arrow.triangle.branch" : "pin.fill")
+                        .lineLimit(1)
+                        .fixedSize()
+                }
+                .controlSize(.small)
+                .help("Codex & Antigravity only. Balanced pins each conversation to a healthy account. Sticky prefers one account per pool or model group, subject to tier and availability.")
+                Button {
                     resetProviderForm()
                     activeSheet = .provider
                 } label: {
@@ -332,7 +342,9 @@ struct ProxyTabView: View {
                         Text("Antigravity Account Pool")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(engine.config.antigravityEnabled ? .primary : .secondary)
-                        Text("\(healthyAccounts.count) ready")
+                            .lineLimit(1)
+                        Text("\(healthyAccounts.count)/\(accounts.accounts.count) ready")
+                            .fixedSize()
                             .font(.system(size: 10, weight: .semibold, design: .monospaced))
                             .foregroundStyle(healthyAccounts.isEmpty ? .orange : .green)
                             .padding(.horizontal, 6)
@@ -355,7 +367,9 @@ struct ProxyTabView: View {
                                 .background(Color.indigo.opacity(0.14), in: Capsule())
                         }
                     }
-                    Text("Auto-rotates non-trial Pro accounts & fails over on 429/403")
+                    .lineLimit(1)
+                    Text(engine.config.sessionLoadBalancing ? "Balanced · per-session affinity" : "Sticky · per model group")
+                        .lineLimit(1)
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                 }
@@ -512,6 +526,7 @@ struct ProxyTabView: View {
     private var nativeCodexPoolCard: some View {
         TimelineView(.periodic(from: .now, by: 30)) { ctx in
             let nowSec = Int64(ctx.date.timeIntervalSince1970)
+            let sessions = engine.codexActiveSessions
             let totalCount = engine.codexAccounts.count
             let readyCount = engine.codexAccounts.filter { $0.isHealthyForUse(now: nowSec) }.count
             let pausedCount = engine.codexAccounts.filter(\.disabled).count
@@ -527,11 +542,13 @@ struct ProxyTabView: View {
                         .foregroundStyle(engine.config.codexEnabled ? .green : .secondary)
                 }
 
-                VStack(alignment: .leading, spacing: 2) {
+                VStack(alignment: .leading, spacing: 3) {
                     HStack(spacing: 6) {
                         Text("Native Codex (ChatGPT)")
                             .font(.system(size: 12.5, weight: .semibold))
                             .foregroundStyle(engine.config.codexEnabled ? .primary : .secondary)
+                            .lineLimit(1)
+                            .truncationMode(.tail)
                         if totalCount > 0 {
                             let badgeText = totalCount == 1
                                 ? (readyCount == 1 ? "1 ready" : "0/1 ready")
@@ -539,6 +556,8 @@ struct ProxyTabView: View {
                             Text(badgeText)
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(readyCount > 0 ? .green : .orange)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
                                 .background((readyCount > 0 ? Color.green : Color.orange).opacity(0.14), in: Capsule())
@@ -546,6 +565,8 @@ struct ProxyTabView: View {
                             Text("No accounts")
                                 .font(.system(size: 10, weight: .semibold, design: .monospaced))
                                 .foregroundStyle(.orange)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
                                 .background(Color.orange.opacity(0.14), in: Capsule())
@@ -554,6 +575,8 @@ struct ProxyTabView: View {
                             Text("\(pausedCount) paused")
                                 .font(.system(size: 10, weight: .medium, design: .monospaced))
                                 .foregroundStyle(.orange)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 6)
                                 .padding(.vertical, 1.5)
                                 .background(Color.orange.opacity(0.12), in: Capsule())
@@ -562,18 +585,17 @@ struct ProxyTabView: View {
                             Text("DEFAULT")
                                 .font(.system(size: 9.5, weight: .bold, design: .monospaced))
                                 .foregroundStyle(.indigo)
+                                .lineLimit(1)
+                                .fixedSize(horizontal: true, vertical: false)
                                 .padding(.horizontal, 5)
                                 .padding(.vertical, 1.5)
                                 .background(Color.indigo.opacity(0.14), in: Capsule())
                         }
                     }
-                    Text(totalCount > 1
-                         ? "Auto-rotates ChatGPT accounts on rate limits · direct Responses API"
-                         : "Direct ChatGPT Responses API · add a 2nd account for automatic failover")
+                    Text(engine.config.sessionLoadBalancing ? "Balanced · per-session affinity" : "Sticky · preferred account by tier")
                         .font(.system(size: 10.5))
                         .foregroundStyle(.secondary)
                         .lineLimit(1)
-                        .truncationMode(.tail)
                 }
 
                 Spacer(minLength: 4)
@@ -721,7 +743,7 @@ struct ProxyTabView: View {
             if !engine.codexAccounts.isEmpty {
                 VStack(spacing: 5) {
                     ForEach(engine.codexAccounts) { acc in
-                        codexAccountRow(acc, nowSec: nowSec)
+                        codexAccountRow(acc, nowSec: nowSec, sessCount: sessions[acc.id] ?? 0)
                     }
                 }
                 .padding(.top, 2)
@@ -732,7 +754,7 @@ struct ProxyTabView: View {
         }
     }
 
-    private func codexAccountRow(_ acc: CodexAccount, nowSec: Int64) -> some View {
+    private func codexAccountRow(_ acc: CodexAccount, nowSec: Int64, sessCount: Int) -> some View {
         let isActive = (acc.id == engine.activeCodexAccountId)
         let isWarming = engine.warmingUpCodexIds.contains(acc.id)
         let healthy = acc.isHealthyForUse(now: nowSec)
@@ -754,10 +776,10 @@ struct ProxyTabView: View {
             }
             return "Limit reached"
         }()
-        let rowFill: Color = (isActive && !acc.disabled)
+        let rowFill: Color = (isActive && healthy)
             ? Color.green.opacity(0.06)
             : Color(nsColor: .controlBackgroundColor).opacity(0.65)
-        let rowStroke: Color = (isActive && !acc.disabled)
+        let rowStroke: Color = (isActive && healthy)
             ? Color.green.opacity(0.22)
             : Color.primary.opacity(0.06)
 
@@ -781,8 +803,10 @@ struct ProxyTabView: View {
                     .background(planColor.opacity(0.13), in: Capsule())
             }
 
-            if isActive && !acc.disabled {
-                Text("ACTIVE")
+            if isActive && healthy {
+                Text(engine.config.sessionLoadBalancing ? "PREF" : "ACTIVE")
+                    .fixedSize()
+                    .help("Preferred within its tier; individual sessions may use other accounts.")
                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.green)
                     .padding(.horizontal, 5)
@@ -790,11 +814,23 @@ struct ProxyTabView: View {
                     .background(Color.green.opacity(0.14), in: Capsule())
             } else if acc.disabled {
                 Text("PAUSED")
+                    .fixedSize()
                     .font(.system(size: 8.5, weight: .bold, design: .monospaced))
                     .foregroundStyle(.orange)
                     .padding(.horizontal, 5)
                     .padding(.vertical, 1)
                     .background(Color.orange.opacity(0.14), in: Capsule())
+            }
+
+            if sessCount > 0 && healthy {
+                Text("\(sessCount) sess")
+                    .fixedSize()
+                    .font(.system(size: 8.5, weight: .bold, design: .monospaced))
+                    .foregroundStyle(.teal)
+                    .padding(.horizontal, 5)
+                    .padding(.vertical, 1)
+                    .background(Color.teal.opacity(0.14), in: Capsule())
+                    .help("\(sessCount) active session(s) pinned to this account for prompt cache affinity")
             }
 
             if hasProfile {

@@ -3,6 +3,7 @@ import Foundation
 import Darwin
 import SQLite3
 @testable import OpenAGCore
+@testable import OpenAGManager
 
 @Suite("OpenAGCore Regression & Proxy Tests")
 struct OpenAGCoreTests {
@@ -2596,6 +2597,7 @@ struct OpenAGCoreTests {
         #expect(upstream.seenAccountIds == ["waf"])
         #expect(store.loadAccounts() == before)
         #expect(store.activeAccountId() == "waf")
+        #expect(proxy.activeCodexSessionCounts().isEmpty)
         for status in [402, 403, 429] {
             #expect(!CodexAuthStore.isUsageLimit(status: status, body: Data(#"{"error":{"type":"rate_limit_error"}}"#.utf8), headers: ["retry-after": "15"]))
             #expect(CodexAuthStore.isUsageLimit(status: status, body: Data(#"{"error":{"code":"usage_limit_reached"}}"#.utf8), headers: [:]))
@@ -2855,6 +2857,7 @@ struct OpenAGCoreTests {
         let respText1 = String(data: respData1, encoding: .utf8) ?? ""
         #expect(respText1.contains("Rotated to account 2!"))
         #expect(mockUpstream.seenAccountIds == ["acct-1", "acct-2"])
+        #expect(proxy.activeCodexSessionCounts() == ["acct-2": 1])
 
         // Verify store state after automatic rotation: acct-1 in cooldown, acct-2 is now sticky active with passive quota headers
         let afterAccounts = store.loadAccounts()
@@ -3150,6 +3153,9 @@ struct OpenAGCoreTests {
         let (s1, out1) = try await sendTurn([["role": "user", "content": "Hello turn 1"]])
         #expect(s1 == 200)
         #expect(out1.contains("Turn 1 ok"))
+        #expect(server.activeCodexSessionCounts() == ["acct-cache-1": 1])
+        try codexStore.upsertAccount(auth: .init(accessToken: "other", refreshToken: "", expiresAt: auth.expiresAt, accountId: "acct-cache-2"),
+                                     quota: .init(planType: "pro"), makeActive: true)
 
         let (s2, out2) = try await sendTurn([
             ["role": "user", "content": "Hello turn 1"],
@@ -4163,6 +4169,421 @@ struct OpenAGCoreTests {
         let parsed = UsageEvent.parseModelAndEffort("gemini-4-helium-high")
         #expect(parsed.baseModel == "gemini-helium" && parsed.effort == "high")
     }
+
+    @Test("SessionAccountBalancer spreads 14 parallel sessions evenly, preserves per-session cache affinity, respects quota weights & tiers, and isolates failover")
+    func sessionAccountBalancerAlgorithm() {
+        let balancer = SessionAccountBalancer(pinTTL: 1800, activeLoadWindow: 120)
+        let t0: TimeInterval = 1_800_000_000
+        let fiveAccounts: [SessionAccountBalancer.Candidate] = (1...5).map { i in
+            SessionAccountBalancer.Candidate(
+                id: "plus-\(i)",
+                tierBand: 1000,
+                remainingPercent: 100,
+                isHealthy: true,
+                isPreferred: i == 1,
+                sortKey: "plus-\(i)@example.com"
+            )
+        }
+        // Plus a Free account (lower tier) that must never receive load while Plus accounts are healthy.
+        let withFree = fiveAccounts + [
+            SessionAccountBalancer.Candidate(
+                id: "free-1",
+                tierBand: 200,
+                remainingPercent: 100,
+                isHealthy: true,
+                isPreferred: false,
+                sortKey: "free-1@example.com"
+            )
+        ]
+
+        // 1. Launching 14 simultaneous sessions fans out 3/3/3/3/2 across the 5 Plus accounts, starting with preferred plus-1.
+        var assignedBySession: [String: String] = [:]
+        var countsByAccount: [String: Int] = [:]
+        for idx in 1...14 {
+            let key = "subagent-\(idx)"
+            let (ordered, hadPin) = balancer.selectAndReserve(sessionKey: key, candidates: withFree, balanced: true, now: t0)
+            #expect(!hadPin)
+            let chosen = ordered[0]
+            if idx == 1 {
+                #expect(chosen == "plus-1")
+            }
+            #expect(chosen != "free-1")
+            balancer.beginAttempt(accountId: chosen, sessionKey: key, now: t0)
+            assignedBySession[key] = chosen
+            countsByAccount[chosen, default: 0] += 1
+        }
+        #expect(countsByAccount["free-1"] == nil)
+        #expect(countsByAccount.values.sorted() == [2, 3, 3, 3, 3])
+        #expect(balancer.activeSessionCounts(now: t0).values.sorted() == [2, 3, 3, 3, 3])
+
+        // Finish turn 1 for all 14 sessions (confirming pins)
+        for (key, accId) in assignedBySession {
+            balancer.confirmPin(sessionKey: key, accountId: accId, now: t0 + 5)
+            balancer.endAttempt(accountId: accId)
+        }
+
+        // 2. Turn 2..5: Every single session MUST stick to its exact pinned account (zero prompt-cache cold starts).
+        for turn in 2...5 {
+            let t = t0 + TimeInterval(turn * 10)
+            for idx in 1...14 {
+                let key = "subagent-\(idx)"
+                let (ordered, hadPin) = balancer.selectAndReserve(sessionKey: key, candidates: withFree, balanced: true, now: t)
+                #expect(hadPin)
+                #expect(ordered.first == assignedBySession[key])
+            }
+        }
+
+        // 3. Account plus-1 hits 429 (becomes unhealthy): ONLY sessions pinned to plus-1 move; all others stay pinned!
+        let degraded = fiveAccounts.map { c in
+            SessionAccountBalancer.Candidate(
+                id: c.id,
+                tierBand: c.tierBand,
+                remainingPercent: c.id == "plus-1" ? 0 : c.remainingPercent,
+                isHealthy: c.id != "plus-1",
+                isPreferred: c.isPreferred,
+                sortKey: c.sortKey
+            )
+        }
+        for idx in 1...14 {
+            let key = "subagent-\(idx)"
+            let prev = assignedBySession[key]!
+            let (ordered, hadPin) = balancer.selectAndReserve(sessionKey: key, candidates: degraded, balanced: true, now: t0 + 60)
+            if prev == "plus-1" {
+                #expect(!hadPin)
+                #expect(ordered.first != "plus-1")
+                balancer.confirmPin(sessionKey: key, accountId: ordered[0], now: t0 + 60)
+            } else {
+                #expect(hadPin)
+                #expect(ordered.first == prev)
+            }
+        }
+
+        // 4. Quota-weighted balancing: an 80% account gets proportionally more new sessions than a 20% account.
+        let weighted = SessionAccountBalancer(pinTTL: 1800, activeLoadWindow: 120)
+        let unequal = [
+            SessionAccountBalancer.Candidate(id: "high", tierBand: 1000, remainingPercent: 80, isHealthy: true, isPreferred: false, sortKey: "a"),
+            SessionAccountBalancer.Candidate(id: "low", tierBand: 1000, remainingPercent: 20, isHealthy: true, isPreferred: false, sortKey: "b")
+        ]
+        var weightedCounts: [String: Int] = [:]
+        for i in 1...5 {
+            let key = "w-\(i)"
+            let (ordered, _) = weighted.selectAndReserve(sessionKey: key, candidates: unequal, balanced: true, now: t0)
+            let chosen = ordered[0]
+            weighted.beginAttempt(accountId: chosen, sessionKey: key, now: t0)
+            weightedCounts[chosen, default: 0] += 1
+        }
+        // First 2 fill both idle accounts (1 each); remaining 3 weight toward the 80% account (4 vs 1).
+        #expect((weightedCounts["high"] ?? 0) > (weightedCounts["low"] ?? 0))
+    }
+
+    @Test("LocalProxyServer balances parallel Codex sessions across accounts while keeping multi-turn sessions sticky for cache hits")
+    func codexProxySessionLoadBalancingEndToEnd() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
+        let futureExp = Int64(Date().timeIntervalSince1970) + 3600
+        for id in ["bal-1", "bal-2", "bal-3"] {
+            let auth = CodexAuthData(accessToken: "tok-\(id)", refreshToken: "", expiresAt: futureExp, accountId: id, email: "\(id)@example.com")
+            try store.upsertAccount(auth: auth, quota: CodexQuotaSnapshot(planType: "plus", primaryUsedPercent: 10, secondaryUsedPercent: 10), makeActive: id == "bal-1")
+        }
+
+        let upstream = MockCodexFailoverUpstreamServer()
+        let upPort = try upstream.start()
+        defer { upstream.stop() }
+
+        let proxy = LocalProxyServer(
+            config: ProxyConfig(port: 0, defaultTargetId: ProxyConfig.codexTargetId, antigravityEnabled: false, codexEnabled: true, sessionLoadBalancing: true),
+            codexStore: store,
+            codexResponsesURL: URL(string: "http://127.0.0.1:\(upPort)/codex/responses")!
+        )
+        try proxy.start(port: 0)
+        defer { proxy.stop() }
+
+        func sendTurn(messages: [[String: Any]]) async throws {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(proxy.activePort)/v1/messages")!)
+            req.httpMethod = "POST"
+            req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            let body: [String: Any] = ["model": "gpt-6.3-astra", "stream": false, "max_tokens": 32, "messages": messages]
+            req.httpBody = try JSONSerialization.data(withJSONObject: body)
+            let (_, resp) = try await URLSession.shared.data(for: req)
+            #expect((resp as? HTTPURLResponse)?.statusCode == 200)
+        }
+
+        // Turn 1 for 3 distinct subagent conversations -> must fan out across all 3 accounts!
+        let convs = ["Agent Alpha task", "Agent Beta task", "Agent Gamma task"]
+        for prompt in convs {
+            try await sendTurn(messages: [["role": "user", "content": prompt]])
+        }
+        let turn1Accounts = upstream.seenAccountIds
+        #expect(turn1Accounts.count == 3)
+        #expect(Set(turn1Accounts) == Set(["bal-1", "bal-2", "bal-3"]))
+        #expect(turn1Accounts[0] == "bal-1") // Idle pool honors preferred active account first
+        #expect(proxy.activeCodexSessionCounts() == ["bal-1": 1, "bal-2": 1, "bal-3": 1])
+
+        // Turn 2 for each conversation (appending assistant + follow-up user turn) -> MUST hit exact same pinned accounts!
+        for prompt in convs {
+            try await sendTurn(messages: [
+                ["role": "user", "content": prompt],
+                ["role": "assistant", "content": "Working on it"],
+                ["role": "user", "content": "Continue step 2"]
+            ])
+        }
+        let allSeen = upstream.seenAccountIds
+        #expect(allSeen.count == 6)
+        #expect(Array(allSeen[3..<6]) == turn1Accounts)
+
+        // Switching config to Sticky mode routes a brand-new conversation to activeAccountId (bal-1) even though bal-1 already has a session.
+        proxy.updateConfig(ProxyConfig(port: 0, defaultTargetId: ProxyConfig.codexTargetId, antigravityEnabled: false, codexEnabled: true, sessionLoadBalancing: false))
+        try await sendTurn(messages: [["role": "user", "content": "Agent Delta sticky task"]])
+        #expect(upstream.seenAccountIds.last == "bal-1")
+        #expect(proxy.activeCodexSessionCounts().isEmpty)
+    }
+
+    @Test("Overlapping reservations, stale failures, cancellation, retry, TTL and small pin caps")
+    func scopedSessionAttempts() throws {
+        let b = SessionAccountBalancer(pinTTL: 1800, activeLoadWindow: 120, maxPins: 2)
+        let pool = ["a", "b"].map { SessionAccountBalancer.Candidate(id: $0, tierBand: 1000, remainingPercent: 100,
+                                                                     isHealthy: true, isPreferred: $0 == "a", sortKey: $0) }
+        let first = try #require(b.acquire(sessionKey: "s", candidates: pool, now: 0)?.attempt)
+        let second = try #require(b.acquire(sessionKey: "s", candidates: pool, now: 1)?.attempt)
+        #expect(b.activeSessionCounts(now: 2000) == ["a": 1])
+        b.finish(second, .cancelled, now: 2001)
+        #expect(b.activeSessionCounts(now: 2002) == ["a": 1])
+        let failure = b.acquire(sessionKey: "s", candidates: pool, now: 2003)
+        b.finish(failure?.attempt, .failed, now: 2004)
+        let retry = b.acquire(sessionKey: "s", candidates: [pool[1]], retry: true, now: 2005)
+        b.finish(retry?.attempt, .succeeded, now: 2006)
+        b.finish(first, .succeeded, now: 2007)
+        #expect(b.activeSessionCounts(now: 2007) == ["b": 1])
+        let old = b.acquire(sessionKey: "s", candidates: pool, now: 2008)
+        let newer = b.acquire(sessionKey: "s", candidates: pool, now: 2009)
+        b.finish(newer?.attempt, .succeeded, now: 2010)
+        b.finish(old?.attempt, .failed, now: 2011)
+        #expect(b.activeSessionCounts(now: 2011) == ["b": 1])
+        #expect(b.activeSessionCounts(now: 2131).isEmpty)
+        #expect(b.selectAndReserve(sessionKey: "s", candidates: pool, balanced: true, now: 2131).hadPriorPin)
+        #expect(!b.selectAndReserve(sessionKey: "s", candidates: pool, balanced: true, now: 4000).hadPriorPin)
+        b.reset()
+        for i in 0..<4 {
+            let selection = b.acquire(sessionKey: "\(i)", candidates: pool, now: 4000)
+            b.finish(selection?.attempt, .succeeded, now: 4000)
+        }
+        #expect(b.activeSessionCounts(now: 4000).values.reduce(0, +) == 2)
+        b.reset()
+        let cancelled = b.acquire(sessionKey: "cancel", candidates: pool, now: 4000)
+        b.finish(cancelled?.attempt, .cancelled, now: 4001)
+        #expect(b.activeSessionCounts(now: 4001).isEmpty)
+        let probe = SessionAccountBalancer.Candidate(id: "limited", tierBand: 1000, remainingPercent: 0, isHealthy: false, isPreferred: true, sortKey: "")
+        #expect(b.acquire(sessionKey: "s", candidates: [probe], now: 4002)?.attempt == nil)
+        #expect(b.activeSessionCounts(now: 4002).isEmpty)
+    }
+
+    @Test("Concurrent acquisition counts conversations, not duplicate in-flight requests")
+    func parallelReservations() {
+        let b = SessionAccountBalancer()
+        let pool = (0..<6).map { SessionAccountBalancer.Candidate(id: String($0), tierBand: 1000, remainingPercent: 100,
+                                                                  isHealthy: true, isPreferred: false, sortKey: String($0)) }
+        DispatchQueue.concurrentPerform(iterations: 12) { i in
+            let a = b.acquire(sessionKey: String(i), candidates: pool)
+            b.finish(a?.attempt, .succeeded)
+        }
+        #expect(b.activeSessionCounts().values.sorted() == [2, 2, 2, 2, 2, 2])
+        DispatchQueue.concurrentPerform(iterations: 30) { i in
+            let a = b.acquire(sessionKey: "0", candidates: pool)
+            b.finish(a?.attempt, i.isMultiple(of: 2) ? .cancelled : .succeeded)
+        }
+        #expect(b.activeSessionCounts().values.sorted() == [2, 2, 2, 2, 2, 2])
+    }
+
+    @Test("Long shared prefixes, tool turns, structured Claude IDs and explicit session headers")
+    func cacheIdentity() throws {
+        func key(_ content: Any, user: String = "user", headers: [String: String] = [:], append: Bool = false) -> String {
+            var messages: [[String: Any]] = [["role": "system", "content": "shared"], ["role": "user", "content": content]]
+            if append { messages.append(["role": "tool", "tool_call_id": "new-call", "content": "result"]) }
+            return CodexTranslators.derivePromptCacheKey(from: ["metadata": ["user_id": user], "messages": messages], headers: headers, resolvedModel: "astra")
+        }
+        let common = String(repeating: "same prefix ", count: 1000)
+        #expect(key(common + "a") != key(common + "b"))
+        #expect(key("task") == key([["type": "text", "text": "task"]], append: true))
+        #expect(key("task") != key("task", user: "other"))
+        #expect(key([["type": "tool_result", "tool_use_id": "id", "content": "abc"]]) != key([["type": "tool_result", "tool_use_id": "id", "content": "xyz"]]))
+        let uid = #"{"device_id":"one","session_id":"abcd"}"#
+        #expect(key("a", user: uid) == key("b", user: uid))
+        for h in ["X-Pi-Session-Id", "X-OpenCode-Session", "X-Claude-Code-Session-Id", "Session_Id"] {
+            #expect(key("a", headers: [h: "id"]) == key("b", headers: [h: "id"]))
+            #expect(key("a", headers: [h: "id"]) != key("a", headers: [h: "id", "x-subagent-id": "child"]))
+        }
+        let config = try JSONDecoder().decode(ProxyConfig.self, from: Data("{}".utf8))
+        #expect(config.sessionLoadBalancing)
+    }
+
+    @Test("Concurrent quota writes, fresh backup, recovery, removal and paused candidate revalidation")
+    func codexWriteOrdering() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
+        let now = Int64(Date().timeIntervalSince1970)
+        for i in 0..<6 {
+            try store.upsertAccount(auth: .init(accessToken: "tok-\(i)", refreshToken: "", expiresAt: now + 3600, accountId: String(i)), quota: .init(planType: "plus", lastUpdated: now))
+        }
+        DispatchQueue.concurrentPerform(iterations: 24) { i in
+            store.recordSuccess(accountId: String(i % 6), quotaUpdate: .init(primaryUsedPercent: i, lastUpdated: now), now: now)
+        }
+        #expect(store.loadAccounts().compactMap { $0.quota?.primaryUsedPercent }.sorted() == Array(18...23))
+        #expect(store.loadAccounts().allSatisfy { $0.lastUsed == now && $0.normalizedPlan == "PLUS" })
+        let candidate = try #require(store.loadAccounts().first)
+        try store.setAccountDisabled(id: candidate.id, disabled: true)
+        let staleAuth = try? await store.proxyAuth(for: candidate, model: "astra")
+        #expect(staleAuth == nil)
+        store.recordSuccess(accountId: "5", now: now + 1)
+        try Data("{".utf8).write(to: store.accountsFileURL)
+        #expect(store.loadAccounts().count == 6)
+        #expect(store.loadAccounts().first?.disabled == true)
+        store.recordSuccess(accountId: "5", now: now + 2)
+        let healed = try JSONDecoder().decode(CodexAccountsDatabase.self, from: Data(contentsOf: store.accountsFileURL))
+        #expect(healed.accounts.last?.lastUsed == now + 2)
+        try store.removeAccount(id: "5")
+        store.recordRateLimit(accountId: "1", resetAt: now + 90, error: "limit", now: now + 3)
+        store.updateQuota(accountId: "1", quota: .init(primaryUsedPercent: 2, lastUpdated: now + 3), now: now + 3)
+        #expect(store.loadAccounts()[1].isInCooldown(now: now + 4))
+        try Data("{".utf8).write(to: store.accountsFileURL)
+        #expect(store.loadAccounts().count == 5)
+        #expect(store.loadAccounts()[1].isInCooldown(now: now + 4))
+    }
+
+    @Test("Antigravity second-pass 429 retry pins a single paid account and clears failed reservations")
+    func antigravityRetry() async throws {
+        let upstream = MockOpenAIUpstreamServer()
+        let port = try upstream.start()
+        defer { upstream.stop() }
+        let model = "gemini-4-hydrogen"
+        let token = OAuthTokenData(accessToken: "fixture", refreshToken: "test", expiryTimestamp: Int64(Date().timeIntervalSince1970) + 3600)
+        let paid = ManagedAccount(id: "paid", email: "paid@example.invalid", token: token,
+                                  quota: .init(models: [.init(name: model, percentage: 3)], subscriptionTier: "PRO"))
+        let free = ManagedAccount(id: "free", email: "free@example.invalid", token: token,
+                                  quota: .init(models: [.init(name: model, percentage: 100)], subscriptionTier: "FREE"))
+        let proxy = LocalProxyServer(config: .init(port: 0, defaultTargetId: ProxyConfig.antigravityTargetId, codexEnabled: false),
+                                     accounts: [paid], antigravityEndpoint: URL(string: "http://127.0.0.1:\(port)/ag-test")!)
+        try proxy.start(port: 0)
+        defer { proxy.stop() }
+        func send(_ text: String, stream: Bool = false) async throws -> Int {
+            var request = URLRequest(url: URL(string: "http://127.0.0.1:\(proxy.activePort)/v1/messages")!)
+            request.httpMethod = "POST"
+            request.httpBody = Data("""
+            {"model":"\(model)","stream":\(stream),"messages":[{"role":"user","content":"\(text)"}]}
+            """.utf8)
+            let (_, response) = try await URLSession.shared.data(for: request)
+            return (response as? HTTPURLResponse)?.statusCode ?? 0
+        }
+        let first = try await send("retry")
+        #expect(first == 200)
+        #expect(upstream.agRequests == 2)
+        #expect(proxy.activeAntigravitySessionCounts() == ["paid": 1])
+        proxy.updateAccounts([free, paid])
+        let second = try await send("other", stream: true)
+        #expect(second == 200)
+        #expect(proxy.activeAntigravitySessionCounts() == ["paid": 2])
+        proxy.updateAccounts([free])
+        let failure = try await send("reject")
+        #expect(failure == 403)
+        #expect(proxy.activeAntigravitySessionCounts().isEmpty)
+    }
+
+    @Test("Parallel Codex turns cannot roll back routing state; a truncated 200 cannot commit a token")
+    func turnStateOrdering() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
+        try store.upsertAccount(auth: .init(accessToken: "a", refreshToken: "", expiresAt: Int64(Date().timeIntervalSince1970) + 3600, accountId: "only"))
+        let upstream = MockCodexCacheProbeServer()
+        let port = try upstream.start()
+        defer { upstream.stop() }
+        let proxy = LocalProxyServer(config: .init(port: 0, defaultTargetId: ProxyConfig.codexTargetId, antigravityEnabled: false),
+                                     codexStore: store, codexResponsesURL: URL(string: "http://127.0.0.1:\(port)/test")!)
+        try proxy.start(port: 0)
+        defer { proxy.stop() }
+        @Sendable func send(_ key: String) async throws -> Int {
+            var req = URLRequest(url: URL(string: "http://127.0.0.1:\(proxy.activePort)/v1/chat/completions")!)
+            req.httpMethod = "POST"
+            req.httpBody = Data("""
+            {"model":"gpt-6.3-astra","prompt_cache_key":"\(key)","messages":[{"role":"user","content":"test"}]}
+            """.utf8)
+            let (_, response) = try await URLSession.shared.data(for: req)
+            return (response as? HTTPURLResponse)?.statusCode ?? 0
+        }
+        async let slow = send("race")
+        for _ in 0..<100 where upstream.capturedRequests.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        let second = try await send("race")
+        upstream.releaseSlowTurn.signal()
+        let first = try await slow
+        #expect(first == 200 && second == 200)
+        _ = try await send("race")
+        #expect(upstream.capturedRequests.last?.turnState == "sticky-turn-token-v2")
+        let status = try await send("truncated")
+        #expect(status == 502)
+        #expect(proxy.activeCodexSessionCounts() == ["only": 1])
+        _ = try await send("truncated")
+        #expect(upstream.capturedRequests.last?.turnState == "")
+        proxy.stop()
+        #expect(proxy.activeCodexSessionCounts().isEmpty)
+        try proxy.start(port: 0)
+        _ = try await send("race")
+        #expect(upstream.capturedRequests.last?.turnState == "")
+    }
+
+    @MainActor @Test("Continuous stats writes reach disk before the last request goes quiet")
+    func sustainedStatsAndSync() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = UsageStatsStore(fileURL: dir.appendingPathComponent("stats.json"))
+        let stats = StatsEngine(store: store, cliReader: .init(sources: []))
+        let codex = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
+        let engine = ProxyEngine(codexStore: codex, autoLoad: false, logSink: { _, _ in }, onAccountTokenRefreshed: { _ in })
+        try codex.upsertAccount(auth: .init(accessToken: "one", refreshToken: "", accountId: "a"))
+        for _ in 0..<14 { engine.scheduleCodexSync() }
+        #expect(engine.codexAccounts.isEmpty)
+        for _ in 0..<12 {
+            stats.record(log: .init(method: "POST", path: "/v1/messages", requestedModel: "astra", resolvedModel: "astra", routeLabel: "Codex (a)", statusCode: 200, durationMs: 1))
+            try await Task.sleep(for: .milliseconds(500))
+        }
+        #expect(engine.codexAccounts.map(\.id) == ["a"])
+        #expect(store.load().events.count >= 2)
+        stats.flushNow()
+        #expect(store.load().events.count == 12)
+    }
+
+    @MainActor @Test("Stats filters, export, flush, reload and clear see coalesced requests")
+    func coalescedStats() async throws {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = UsageStatsStore(fileURL: dir.appendingPathComponent("stats.json"))
+        let stats = StatsEngine(store: store, cliReader: .init(sources: []))
+        func record() {
+            stats.record(log: .init(method: "POST", path: "/v1/messages", requestedModel: "astra", resolvedModel: "astra", routeLabel: "Codex (a)", statusCode: 200, durationMs: 42))
+        }
+        record(); record()
+        stats.selectedRange = .day24h
+        #expect(stats.snapshot.filteredEventsCount == 2)
+        record()
+        stats.selectedProvider = "Codex"
+        #expect(stats.snapshot.filteredEventsCount == 3)
+        record()
+        let url = dir.appendingPathComponent("export.json")
+        stats.export(to: url, format: .json)
+        #expect(UsageStatsStore(fileURL: url).load().events.count == 4)
+        record()
+        stats.flushNow()
+        #expect(stats.snapshot.filteredEventsCount == 5)
+        #expect(store.load().events.count == 5)
+        record()
+        stats.reload()
+        #expect(stats.snapshot.filteredEventsCount == 6)
+        record()
+        stats.clearAll()
+        try await Task.sleep(for: .milliseconds(600))
+        #expect(stats.events.isEmpty && stats.snapshot.filteredEventsCount == 0)
+        #expect(store.load().events.isEmpty)
+    }
 }
 
 private final class MockCodexCacheProbeServer: @unchecked Sendable {
@@ -4176,6 +4597,7 @@ private final class MockCodexCacheProbeServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private var _captured: [Captured] = []
+    let releaseSlowTurn = DispatchSemaphore(value: 0)
 
     var capturedRequests: [Captured] {
         lock.withLock { _captured }
@@ -4289,8 +4711,11 @@ private final class MockCodexCacheProbeServer: @unchecked Sendable {
             _captured.append(Captured(sessionId: sessionId, turnState: turnState, promptCacheKey: pck))
             return _captured.count
         }
+        if pck == "race" && turnIndex == 1 { _ = releaseSlowTurn.wait(timeout: .now() + 5) }
         let sse: String
-        if turnIndex == 1 {
+        if pck == "truncated" {
+            sse = "data: {\"type\":\"response.created\"}\n\n"
+        } else if turnIndex == 1 {
             sse = """
             data: {"type":"response.output_text.delta","delta":"Turn 1 ok"}
 
@@ -4305,7 +4730,7 @@ private final class MockCodexCacheProbeServer: @unchecked Sendable {
 
             """
         }
-        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-turn-state: sticky-turn-token-v1\r\nx-codex-plan-type: plus\r\nContent-Length: \(sse.utf8.count)\r\nConnection: close\r\n\r\n\(sse)"
+        let resp = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nx-codex-turn-state: sticky-turn-token-v\(turnIndex)\r\nx-codex-plan-type: plus\r\nContent-Length: \(sse.utf8.count)\r\nConnection: close\r\n\r\n\(sse)"
         _ = resp.withCString { Darwin.send(fd, $0, strlen($0), 0) }
     }
 }
@@ -4473,6 +4898,8 @@ private final class MockOpenAIUpstreamServer: @unchecked Sendable {
     private var listenFD: Int32 = -1
     private var running = false
     private var _slowChunksSent = 0
+    private var _agRequests = 0
+    var agRequests: Int { lock.withLock { _agRequests } }
 
     var slowChunksSent: Int {
         lock.lock()
@@ -4579,6 +5006,17 @@ private final class MockOpenAIUpstreamServer: @unchecked Sendable {
             }
         }
         guard !raw.isEmpty, let text = String(data: raw, encoding: .utf8) else { return }
+
+        if text.hasPrefix("POST /ag-test ") {
+            let count = lock.withLock { _agRequests += 1; return _agRequests }
+            let status = count == 1 ? "429 Too Many Requests" : (text.contains("reject") ? "403 Forbidden" : "200 OK")
+            let json = #"{"response":{"candidates":[{"content":{"role":"model","parts":[{"text":"OK"}]},"finishReason":"STOP"}]}}"#
+            let data = count == 3 ? "data: \(json)\n\n" : json
+            let type = count == 3 ? "text/event-stream" : "application/json"
+            let resp = "HTTP/1.1 \(status)\r\nContent-Type: \(type)\r\nContent-Length: \(data.utf8.count)\r\nConnection: close\r\n\r\n\(data)"
+            _ = resp.withCString { Darwin.send(fd, $0, strlen($0), 0) }
+            return
+        }
 
         if text.hasPrefix("GET /v1/models") {
             let body = "{\"object\":\"list\",\"data\":[{\"id\":\"mock-fast\"},{\"id\":\"mock-slow\"}]}"

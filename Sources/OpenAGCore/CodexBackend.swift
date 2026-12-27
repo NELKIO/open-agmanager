@@ -481,7 +481,8 @@ public final class CodexAuthStore: @unchecked Sendable {
         modelHint: String? = nil,
         now: Int64 = Int64(Date().timeIntervalSince1970)
     ) -> [CodexAccount] {
-        let enabled = accounts.filter { !$0.disabled && !$0.auth.accessToken.isEmpty }
+        var seen = Set<String>()
+        let enabled = accounts.filter { !$0.disabled && !$0.auth.accessToken.isEmpty && !$0.isAuthRevoked && seen.insert($0.id).inserted }
         guard !enabled.isEmpty else { return [] }
 
         let modelEligible = enabled.filter { $0.supportsModel(modelHint) }
@@ -505,9 +506,8 @@ public final class CodexAuthStore: @unchecked Sendable {
             return sorted
         }
 
-        // All eligible accounts are exhausted/in cooldown/revoked: prefer non-revoked accounts with soonest reset
+        // Probe only the earliest reset, never a revoked account. Do not fan out across known blocks.
         let fallback = modelEligible.sorted { a, b in
-            if a.isAuthRevoked != b.isAuthRevoked { return !a.isAuthRevoked }
             let ra = a.nextResetAt(now: now) ?? Int64.max
             let rb = b.nextResetAt(now: now) ?? Int64.max
             if ra != rb { return ra < rb }
@@ -584,17 +584,41 @@ public final class CodexAuthStore: @unchecked Sendable {
         }
     }
 
+    // Parallel responses can share the same second. Merge each still-live window independently.
+    private static func mergedQuota(_ incoming: CodexQuotaSnapshot, current: CodexQuotaSnapshot?, now: Int64) -> CodexQuotaSnapshot {
+        guard let current else { return incoming }
+        if incoming.lastUpdated < current.lastUpdated { return current }
+        var result = incoming
+        result.planType = incoming.planType ?? current.planType
+        func merge(_ used: inout Int?, _ reset: inout Int64?, _ oldUsed: Int?, _ oldReset: Int64?) {
+            guard (oldReset ?? Int64.max) > now else { return }
+            // An authoritative newer observation can replace a synthetic 429 window entirely.
+            if incoming.lastUpdated > current.lastUpdated, used != nil, oldUsed == 100 { return }
+            if let oldReset, let reset, reset != oldReset, incoming.lastUpdated > current.lastUpdated { return }
+            reset = reset ?? oldReset
+            if let oldUsed, used == nil || (incoming.lastUpdated == current.lastUpdated && oldUsed > (used ?? 0)) {
+                used = oldUsed
+            }
+        }
+        merge(&result.primaryUsedPercent, &result.primaryResetAt, current.primaryUsedPercent, current.primaryResetAt)
+        merge(&result.secondaryUsedPercent, &result.secondaryResetAt, current.secondaryUsedPercent, current.secondaryResetAt)
+        return result
+    }
+
     private func recordSuccessLocked(accountId: String, quotaUpdate: CodexQuotaSnapshot?, now: Int64) throws {
         var db = loadOrMigrateDatabaseLocked()
         guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
-        db.accounts[idx].lastUsed = max(now, db.accounts[idx].lastUsed ?? 0)
+        let original = db.accounts[idx]
+        let previousActive = db.activeAccountId
+        db.accounts[idx].lastUsed = max(now, original.lastUsed ?? 0)
         // A concurrent request may already have recorded a revocation or a quota block.
         let blocked = db.accounts[idx].isInCooldown(now: now) || db.accounts[idx].isAuthRevoked
         if !blocked {
             db.accounts[idx].cooldownUntil = nil
             db.accounts[idx].lastError = nil
         }
-        if !blocked, let q = quotaUpdate, q.lastUpdated >= (db.accounts[idx].quota?.lastUpdated ?? 0) {
+        if !blocked, let quotaUpdate {
+            let q = Self.mergedQuota(quotaUpdate, current: original.quota, now: now)
             db.accounts[idx].quota = q
             if q.isExhausted(now: now), let r = q.nextBlockingResetAt(now: now) {
                 db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, r)
@@ -607,7 +631,11 @@ public final class CodexAuthStore: @unchecked Sendable {
            active?.isHealthyForUse(now: now) != true {
             db.activeAccountId = accountId
         }
-        try saveDatabaseLocked(db)
+        let needsBackup = previousActive != db.activeAccountId || original.cooldownUntil != db.accounts[idx].cooldownUntil
+            || original.normalizedPlan != db.accounts[idx].normalizedPlan
+        if original != db.accounts[idx] || needsBackup || !loadedPrimary {
+            try saveDatabaseLocked(db, rotateBackup: needsBackup)
+        }
     }
 
     public func recordRateLimit(
@@ -628,16 +656,18 @@ public final class CodexAuthStore: @unchecked Sendable {
         var db = loadOrMigrateDatabaseLocked()
         guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }) else { return }
         let fallbackCooldown = now + 300 // 5m fallback if server gave no reset timestamp
-        let blockingReset = quotaUpdate?.nextBlockingResetAt(now: now)
-        let effectiveReset = max(blockingReset ?? resetAt ?? fallbackCooldown, now + 15)
+        let current = db.accounts[idx].quota
+        let latest = quotaUpdate.map { Self.mergedQuota($0, current: current, now: now) } ?? current
+        let blockingReset = latest?.nextBlockingResetAt(now: now)
+        let effectiveReset = max(blockingReset ?? 0, resetAt ?? blockingReset ?? fallbackCooldown, now + 15)
         db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, effectiveReset)
         if !db.accounts[idx].isAuthRevoked {
             db.accounts[idx].lastError = String(error.prefix(180))
         }
-        if var q = quotaUpdate ?? db.accounts[idx].quota {
+        if var q = latest {
             q.limitReached = true
             q.allowed = false
-            q.lastUpdated = now
+            q.lastUpdated = max(q.lastUpdated, now)
             if (q.primaryUsedPercent ?? 0) < 100 && (q.secondaryUsedPercent ?? 0) < 100 {
                 // No window identified: bound the synthetic block to the reported retry time.
                 q.primaryUsedPercent = 100
@@ -723,16 +753,22 @@ public final class CodexAuthStore: @unchecked Sendable {
             var db = loadOrMigrateDatabaseLocked()
             guard let idx = db.accounts.firstIndex(where: { $0.id == accountId }),
                   quota.lastUpdated >= (db.accounts[idx].quota?.lastUpdated ?? 0) else { return }
+            let previous = db.accounts[idx]
+            let current = previous.quota
+            let quota = Self.mergedQuota(quota, current: current, now: now)
             db.accounts[idx].quota = quota
             if quota.isExhausted(now: now) {
                 if let r = quota.nextBlockingResetAt(now: now) {
                     db.accounts[idx].cooldownUntil = max(db.accounts[idx].cooldownUntil ?? 0, r)
                 }
-            } else if !preserveCooldown {
+            } else if !preserveCooldown && quota.lastUpdated > (current?.lastUpdated ?? 0) {
                 db.accounts[idx].cooldownUntil = nil
                 if !db.accounts[idx].isAuthRevoked { db.accounts[idx].lastError = nil }
             }
-            try saveDatabaseLocked(db)
+            if previous != db.accounts[idx] || !loadedPrimary {
+                try saveDatabaseLocked(db, rotateBackup: previous.cooldownUntil != db.accounts[idx].cooldownUntil
+                    || previous.normalizedPlan != db.accounts[idx].normalizedPlan)
+            }
         }
     }
 
@@ -784,10 +820,25 @@ public final class CodexAuthStore: @unchecked Sendable {
     /// Ensures a fresh Codex OAuth access token for the best/active account (backward-compatible helper).
     public func ensureFreshAuth(forceRefresh: Bool = false) async throws -> CodexAuthData {
         let candidates = rankedCandidateAccounts()
-        guard let first = candidates.first ?? loadAccounts().first else {
+        guard let first = candidates.first else {
             throw CodexError.notAuthenticated
         }
         return try await ensureFreshAuth(forAccountId: first.id, forceRefresh: forceRefresh)
+    }
+
+    /// A queued failover may have been paused, removed or put in cooldown since initial ranking.
+    func proxyAuth(for candidate: CodexAccount, model: String, failedAccessToken: String? = nil) async throws -> CodexAuthData {
+        func eligible() throws -> CodexAccount {
+            guard let account = loadAccounts().first(where: { $0.id == candidate.id }),
+                  !account.disabled, !account.isAuthRevoked, account.supportsModel(model),
+                  account.isHealthyForUse() || !candidate.isHealthyForUse() else { throw CodexError.notAuthenticated }
+            return account
+        }
+        let account = try eligible()
+        let refreshing = lock.withLock { inFlightRefreshTasks[account.id] != nil }
+        if failedAccessToken == nil && !account.auth.isExpiredOrExpiringSoon && !refreshing { return account.auth }
+        _ = try await ensureFreshAuth(forAccountId: account.id, forceRefresh: failedAccessToken != nil, failedAccessToken: failedAccessToken)
+        return try eligible().auth
     }
 
     /// Ensures a fresh Codex OAuth access token for a specific account using per-account single-flight coalescing
@@ -1032,6 +1083,7 @@ public final class CodexAuthStore: @unchecked Sendable {
     public func fetchUsage(forAccountId accountId: String, preserveCooldown: Bool = false) async throws -> CodexQuotaSnapshot {
         var auth = try await ensureFreshAuth(forAccountId: accountId)
         for attempt in 0..<2 {
+            let requestedAt = Int64(Date().timeIntervalSince1970)
             var req = URLRequest(url: Self.usageEndpoint)
             req.httpMethod = "GET"
             req.setValue("Bearer \(auth.accessToken)", forHTTPHeaderField: "Authorization")
@@ -1052,9 +1104,11 @@ public final class CodexAuthStore: @unchecked Sendable {
                 let msg = String(data: data, encoding: .utf8) ?? "HTTP \(status)"
                 throw CodexError.httpError(status: status, message: String(msg.prefix(200)))
             }
-            guard let parsed = Self.parseWhamUsageJSON(data) else {
+            guard var parsed = Self.parseWhamUsageJSON(data) else {
                 throw CodexError.httpError(status: status, message: "Malformed wham/usage payload")
             }
+            // Compute relative resets at receipt, but order concurrent observations by request start.
+            parsed.quota.lastUpdated = requestedAt
             updateQuota(accountId: accountId, quota: parsed.quota, preserveCooldown: preserveCooldown)
             // Backfill missing email/accountId from wham/usage response if JWT lacked them
             if (auth.email == nil && parsed.email != nil) || (auth.accountId == nil && parsed.accountId != nil) {
@@ -1477,7 +1531,7 @@ public final class CodexAuthStore: @unchecked Sendable {
                         headers[String(describing: k).lowercased()] = String(describing: v)
                     }
                 }
-                let headerQuota = Self.parseRateLimitHeaders(headers, existing: account.quota)
+                let headerQuota = Self.parseRateLimitHeaders(headers, existing: nil)
 
                 if status == 401 && attempt == 0 && !auth.refreshToken.isEmpty {
                     auth = try await ensureFreshAuth(forAccountId: accountId, forceRefresh: true, failedAccessToken: auth.accessToken)
@@ -1691,9 +1745,14 @@ public final class CodexAuthStore: @unchecked Sendable {
         accountsFileURL.deletingPathExtension().appendingPathExtension("backup.json")
     }
 
+    // Provenance of this transaction's read; accessed only under withStoreLock.
+    private var loadedPrimary = false
+
     private func loadOrMigrateDatabaseLocked() -> CodexAccountsDatabase {
+        loadedPrimary = false
         if let data = try? Self.readRegularFileData(at: accountsFileURL),
            var db = try? JSONDecoder().decode(CodexAccountsDatabase.self, from: data) {
+            loadedPrimary = true
             if db.activeAccountId == nil || !db.accounts.contains(where: { $0.id == db.activeAccountId }) {
                 db.activeAccountId = db.accounts.first(where: { !$0.disabled })?.id ?? db.accounts.first?.id
             }
@@ -1799,29 +1858,34 @@ public final class CodexAuthStore: @unchecked Sendable {
         try SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
     }
 
-    private func saveDatabaseLocked(_ db: CodexAccountsDatabase) throws {
+    private func saveDatabaseLocked(_ db: CodexAccountsDatabase, rotateBackup: Bool = true) throws {
         let enc = JSONEncoder()
         enc.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try enc.encode(db)
-        // Never copy a corrupt primary over the last good backup or overwrite it on read failure.
-        let existing: Data?
-        do { existing = try Self.readRegularFileData(at: accountsFileURL) }
-        catch CocoaError.fileReadNoSuchFile { existing = nil }
-        let decoder = JSONDecoder()
-        if let existing {
-            do {
-                _ = try decoder.decode(CodexAccountsDatabase.self, from: existing)
-                if !db.accounts.isEmpty {
-                    try SystemOps.atomicReplace(path: backupAccountsFileURL.path, data: existing, mode: 0o600)
-                }
-            } catch is DecodingError {
-                // The transaction started from the backup. Keep it intact while healing the primary.
-                _ = try decoder.decode(CodexAccountsDatabase.self, from: Self.readRegularFileData(at: backupAccountsFileURL))
+        // A healthy primary was already decoded under this same flock. On recovery, never
+        // replace an unreadable primary or seed over two corrupt copies.
+        let healing = !loadedPrimary
+        if healing {
+            let existing: Data?
+            do { existing = try Self.readRegularFileData(at: accountsFileURL) }
+            catch CocoaError.fileReadNoSuchFile { existing = nil }
+            if existing != nil || FileManager.default.fileExists(atPath: backupAccountsFileURL.path) {
+                _ = try JSONDecoder().decode(CodexAccountsDatabase.self, from: Self.readRegularFileData(at: backupAccountsFileURL))
             }
-        } else if FileManager.default.fileExists(atPath: backupAccountsFileURL.path) {
-            _ = try decoder.decode(CodexAccountsDatabase.self, from: Self.readRegularFileData(at: backupAccountsFileURL))
         }
         try SystemOps.atomicReplace(path: accountsFileURL.path, data: data, mode: 0o600)
+        loadedPrimary = true
+        // Mirror committed credentials/membership, including removals and recovery. Only
+        // routine telemetry may lag. A fresh pre-mutation backup could resurrect a removed login.
+        if !rotateBackup && !healing,
+           let attrs = try? FileManager.default.attributesOfItem(atPath: backupAccountsFileURL.path),
+           let mtime = attrs[.modificationDate] as? Date, (0..<60).contains(Date().timeIntervalSince(mtime)),
+           attrs[.type] as? FileAttributeType == .typeRegular {
+            return
+        }
+        // The primary is already committed. A failed secondary write must not report a
+        // failed OAuth rotation or prevent the legacy mirror from receiving the new token.
+        try? SystemOps.atomicReplace(path: backupAccountsFileURL.path, data: data, mode: 0o600)
     }
 
     // MARK: - Live & Cached Codex Model Catalog
@@ -2079,34 +2143,17 @@ public enum CodexTranslators {
         return "\(p1)-\(p2)-\(p3)-\(p4)-\(p5)"
     }
 
-    private static func extractTextSummary(from content: Any?, limit: Int) -> String {
-        guard limit > 0 else { return "" }
-        if let s = content as? String {
-            return String(s.prefix(limit))
-        }
+    // Hash the full first turn, not just its often-shared boilerplate. Normalize string/text
+    // blocks and ignore transient cache hints. Preserve tool IDs, results and non-text inputs.
+    private static func conversationAnchor(_ content: Any?) -> String {
+        if let text = content as? String { return text }
         if let blocks = content as? [[String: Any]] {
-            var out = ""
-            for b in blocks {
-                let piece: String
-                if let t = b["text"] as? String, !t.isEmpty {
-                    piece = t
-                } else if (b["type"] as? String) == "tool_use",
-                          let name = b["name"] as? String {
-                    let cid = (b["id"] as? String) ?? ""
-                    piece = "tool_use:\(name):\(cid)"
-                } else if (b["type"] as? String) == "tool_result",
-                          let tid = b["tool_use_id"] as? String {
-                    piece = "tool_result:\(tid)"
-                } else {
-                    continue
-                }
-                if !out.isEmpty { out.append("\n") }
-                out.append(piece)
-                if out.count >= limit {
-                    return String(out.prefix(limit))
-                }
-            }
-            return out
+            return blocks.map { block in
+                if let text = block["text"] as? String { return text }
+                let value = block.filter { $0.key != "cache_control" }
+                guard let data = try? JSONSerialization.data(withJSONObject: value, options: [.sortedKeys, .withoutEscapingSlashes]) else { return "" }
+                return String(decoding: data, as: UTF8.self)
+            }.joined(separator: "\n")
         }
         return ""
     }
@@ -2120,7 +2167,7 @@ public enum CodexTranslators {
     ) -> String {
         if let explicit = (body["prompt_cache_key"] as? String)?
             .trimmingCharacters(in: .whitespacesAndNewlines),
-           !explicit.isEmpty {
+           !explicit.isEmpty, explicit.utf8.count <= 256, explicit.utf8.allSatisfy({ (32...126).contains($0) }) {
             return explicit
         }
 
@@ -2128,37 +2175,44 @@ public enum CodexTranslators {
             headers.map { ($0.key.lowercased(), $0.value) },
             uniquingKeysWith: { _, latest in latest }
         )
-        for headerName in ["x-claude-code-session-id", "x-codex-session-id", "x-session-id", "session_id"] {
+        let agent = ["x-claude-code-agent-id", "x-subagent-id", "x-agent-id"].compactMap { lowerHeaders[$0] }.first
+        let scope = resolvedModel + (agent.map { "|agent:\($0)" } ?? "")
+        for headerName in ["x-claude-code-session-id", "x-codex-session-id", "x-pi-session-id", "x-opencode-session-id",
+                           "x-opencode-session", "x-session-id", "session_id", "session-id"] {
             if let val = lowerHeaders[headerName]?.trimmingCharacters(in: .whitespacesAndNewlines),
                !val.isEmpty {
-                return deterministicUUID(from: "codex-hdr|\(resolvedModel)|\(val)")
+                return deterministicUUID(from: "codex-hdr|\(scope)|\(val)")
             }
         }
 
-        if let meta = body["metadata"] as? [String: Any],
-           let uid = (meta["user_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-           uid.contains("_session_") {
-            return deterministicUUID(from: "codex-meta|\(resolvedModel)|\(uid)")
+        let meta = body["metadata"] as? [String: Any] ?? [:]
+        let uid = (meta["user_id"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
+        let embedded = uid.hasPrefix("{") ? (try? JSONSerialization.jsonObject(with: Data(uid.utf8))) as? [String: Any] : nil
+        if let session = nonblank(meta["session_id"]) ?? nonblank(embedded?["session_id"]) ?? nonblank(body["session_id"]) {
+            return deterministicUUID(from: "codex-meta|\(scope)|\(session)")
         }
+        if uid.contains("_session_") { return deterministicUUID(from: "codex-meta|\(scope)|\(uid)") }
 
-        // Universal content-derived conversation anchor: (model + leading system prompt + first non-system message).
-        // Remains 100% invariant from Turn 1 through Turn N as new messages append, while separating parallel sessions.
-        var systemAnchor = extractTextSummary(from: body["system"], limit: 2048)
+        // A plain user ID is a namespace, not a conversation ID.
+        var systemAnchor = conversationAnchor(body["system"])
         var firstTurnAnchor = ""
         if let rawMessages = body["messages"] as? [[String: Any]] {
             for msg in rawMessages {
                 let role = ((msg["role"] as? String) ?? "user").lowercased()
                 if role == "system" || role == "developer" {
                     if systemAnchor.isEmpty {
-                        systemAnchor = extractTextSummary(from: msg["content"], limit: 2048)
+                        systemAnchor = conversationAnchor(msg["content"])
                     }
                     continue
                 }
-                firstTurnAnchor = "\(role):" + extractTextSummary(from: msg["content"], limit: 2048)
+                firstTurnAnchor = "\(role):" + conversationAnchor(msg["content"])
+                if let id = msg["tool_call_id"] as? String { firstTurnAnchor += "|call:\(id)" }
+                if let calls = msg["tool_calls"] { firstTurnAnchor += "|calls:" + conversationAnchor(calls) }
                 break
             }
         }
-        return deterministicUUID(from: "codex-conv|\(resolvedModel)\0\(systemAnchor)\0\(firstTurnAnchor)")
+        let namespace = uid.isEmpty ? scope : "\(scope)|user:\(uid)"
+        return deterministicUUID(from: "codex-conv|\(namespace)\0\(systemAnchor)\0\(firstTurnAnchor)")
     }
 
     private static func normalizeCodexFunctionCallPairing(_ items: [[String: Any]]) -> [[String: Any]] {

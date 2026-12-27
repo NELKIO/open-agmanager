@@ -299,6 +299,254 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
     }
 }
 
+// MARK: - Session-Affine Load Balancer
+
+/// Balances distinct concurrent conversations/subagents across healthy accounts in the same tier
+/// while pinning every conversation's `sessionKey` to its assigned account so KV/prompt caches stay hot.
+public final class SessionAccountBalancer: @unchecked Sendable {
+    public struct Candidate: Sendable {
+        public let id: String
+        /// Tier priority band (higher wins; e.g. PRO > PLUS > FREE, or paid PRO > Trial > Free).
+        public let tierBand: Int
+        /// Effective remaining quota percentage (0...100).
+        public let remainingPercent: Int
+        /// Whether this account is healthy and eligible (not exhausted/cooldown/revoked).
+        public let isHealthy: Bool
+        /// Whether this account is the user's preferred active account (tie-breaker on an idle pool).
+        public let isPreferred: Bool
+        /// Deterministic tie-breaker key (e.g. lowercased email/id).
+        public let sortKey: String
+
+        public init(
+            id: String,
+            tierBand: Int,
+            remainingPercent: Int,
+            isHealthy: Bool,
+            isPreferred: Bool,
+            sortKey: String
+        ) {
+            self.id = id
+            self.tierBand = tierBand
+            self.remainingPercent = remainingPercent
+            self.isHealthy = isHealthy
+            self.isPreferred = isPreferred
+            self.sortKey = sortKey
+        }
+    }
+
+    private struct PinEntry {
+        var accountId: String
+        var lastSeenAt: TimeInterval
+        var confirmed: Bool
+        let generation = UUID()
+        var holders = 0
+        var lastSuccess: UInt64 = 0
+    }
+
+    struct Attempt: Sendable {
+        let sessionKey: String
+        let accountId: String
+        let generation: UUID
+        let sequence: UInt64
+    }
+
+    private var sequence: UInt64 = 0
+    private let lock = NSLock()
+    private var pins: [String: PinEntry] = [:]
+    private var inFlight: [String: Int] = [:]
+
+    /// How long a session stays pinned to its account between turns (matches server KV-cache lifetime).
+    public let pinTTL: TimeInterval
+    /// Recent activity window used to treat a pinned session (e.g. running local tools between turns) as active load.
+    public let activeLoadWindow: TimeInterval
+    private let maxPins: Int
+
+    public init(pinTTL: TimeInterval = 1800, activeLoadWindow: TimeInterval = 120, maxPins: Int = 512) {
+        self.pinTTL = pinTTL
+        self.activeLoadWindow = activeLoadWindow
+        self.maxPins = max(1, maxPins)
+    }
+
+    /// Computes ordered candidate IDs for `sessionKey` and atomically reserves the top candidate
+    /// so simultaneous Turn-1 requests from parallel subagents fan out cleanly instead of piling onto one account.
+    public func selectAndReserve(
+        sessionKey: String,
+        candidates: [Candidate],
+        balanced: Bool,
+        allowCrossPaidTierPin: Bool = false,
+        now: TimeInterval = Date().timeIntervalSince1970
+    ) -> (orderedIds: [String], hadPriorPin: Bool) {
+        guard balanced else { return (candidates.map(\.id), false) }
+        return lock.withLock {
+            selectLocked(sessionKey, candidates, allowCrossPaidTierPin, now, retry: false)
+        }
+    }
+
+    /// Select and acquire in one critical section. No reservation exists before the caller can install its defer.
+    func acquire(sessionKey: String, candidates: [Candidate], crossPaid: Bool = false, retry: Bool = false,
+                 now: TimeInterval = Date().timeIntervalSince1970) -> (id: String, attempt: Attempt?)? {
+        lock.withLock {
+            let selection = selectLocked(sessionKey, candidates, crossPaid, now, retry: retry)
+            guard let id = selection.orderedIds.first else { return nil }
+            guard var pin = pins[sessionKey], pin.accountId == id,
+                  candidates.contains(where: { $0.id == id && $0.isHealthy }) else { return (id, nil) }
+            sequence &+= 1
+            pin.holders += 1
+            pins[sessionKey] = pin
+            return (id, Attempt(sessionKey: sessionKey, accountId: id, generation: pin.generation, sequence: sequence))
+        }
+    }
+
+    enum Outcome { case cancelled, failed, succeeded }
+
+    func finish(_ attempt: Attempt?, _ outcome: Outcome, now: TimeInterval = Date().timeIntervalSince1970) {
+        guard let attempt else { return }
+        lock.withLock {
+            guard var pin = pins[attempt.sessionKey], pin.generation == attempt.generation,
+                  pin.accountId == attempt.accountId else { return }
+            pin.holders -= 1
+            switch outcome {
+            case .succeeded:
+                pin.lastSuccess = max(pin.lastSuccess, attempt.sequence)
+                pin.confirmed = true
+                pin.lastSeenAt = now
+            case .failed where pin.lastSuccess < attempt.sequence:
+                pins.removeValue(forKey: attempt.sessionKey)
+                return
+            default: break
+            }
+            pins[attempt.sessionKey] = pin.confirmed || pin.holders > 0 ? pin : nil
+            enforceCapLocked()
+        }
+    }
+
+    private func selectLocked(_ sessionKey: String, _ candidates: [Candidate], _ allowCrossPaidTierPin: Bool,
+                              _ now: TimeInterval, retry: Bool) -> (orderedIds: [String], hadPriorPin: Bool) {
+        pruneLocked(now: now)
+        let healthy = candidates.filter(\.isHealthy)
+        let topTier = healthy.map(\.tierBand).max()
+        let prior = pins[sessionKey]?.accountId
+        let pinned = healthy.first { candidate in
+            candidate.id == prior && (candidate.tierBand == topTier ||
+                (allowCrossPaidTierPin && candidate.tierBand >= 1000 && (topTier ?? 0) >= 1000))
+        }
+
+        // A running conversation is already in pins. Only additional concurrent turns add extra load.
+        var load: [String: Int] = [:]
+        for (key, entry) in pins where key != sessionKey && (entry.holders > 0 || entry.lastSeenAt >= now - activeLoadWindow) {
+            load[entry.accountId, default: 0] += max(1, entry.holders)
+        }
+        let ranked = healthy.filter { $0.id != pinned?.id }.sorted { a, b in
+            if a.tierBand != b.tierBand { return a.tierBand > b.tierBand }
+            let left = max(load[a.id] ?? 0, inFlight[a.id] ?? 0)
+            let right = max(load[b.id] ?? 0, inFlight[b.id] ?? 0)
+            if left == 0 || right == 0 {
+                if left != right { return left == 0 }
+                if a.isPreferred != b.isPreferred { return a.isPreferred }
+            } else {
+                let scoreA = Double(left + 1) / Double(max(5, a.remainingPercent))
+                let scoreB = Double(right + 1) / Double(max(5, b.remainingPercent))
+                if scoreA != scoreB { return scoreA < scoreB }
+                if left != right { return left < right }
+            }
+            if a.remainingPercent != b.remainingPercent { return a.remainingPercent > b.remainingPercent }
+            if a.isPreferred != b.isPreferred { return a.isPreferred }
+            return a.sortKey < b.sortKey
+        }
+        var ids = ranked.map(\.id)
+        if let pinned {
+            ids.insert(pinned.id, at: 0)
+            pins[sessionKey]?.lastSeenAt = now
+        } else if !retry || prior == nil {
+            // A retry sees only a subset. Don't displace a concurrent winner outside that subset.
+            pins[sessionKey] = ranked.first.map { PinEntry(accountId: $0.id, lastSeenAt: now, confirmed: false) }
+            enforceCapLocked(protecting: sessionKey)
+        }
+        ids.append(contentsOf: candidates.filter { !$0.isHealthy }.map(\.id))
+        return (ids, pinned != nil)
+    }
+
+    public func beginAttempt(accountId: String, sessionKey: String, now: TimeInterval = Date().timeIntervalSince1970) {
+        lock.withLock {
+            inFlight[accountId, default: 0] += 1
+            if pins[sessionKey]?.accountId == accountId {
+                pins[sessionKey]?.lastSeenAt = now
+            } else if pins[sessionKey] == nil {
+                pins[sessionKey] = PinEntry(accountId: accountId, lastSeenAt: now, confirmed: false)
+                enforceCapLocked()
+            }
+        }
+    }
+
+    public func endAttempt(accountId: String) {
+        lock.withLock {
+            let next = (inFlight[accountId] ?? 0) - 1
+            if next > 0 {
+                inFlight[accountId] = next
+            } else {
+                inFlight.removeValue(forKey: accountId)
+            }
+        }
+    }
+
+    public func confirmPin(sessionKey: String, accountId: String, now: TimeInterval = Date().timeIntervalSince1970) {
+        lock.withLock {
+            guard pins[sessionKey]?.accountId == accountId else { return }
+            pins[sessionKey]?.confirmed = true
+            pins[sessionKey]?.lastSeenAt = now
+        }
+    }
+
+    public func releasePin(sessionKey: String, ifPinnedTo accountId: String? = nil, onlyIfUnconfirmed: Bool = false) {
+        lock.withLock {
+            guard let entry = pins[sessionKey] else { return }
+            if let accountId, entry.accountId != accountId { return }
+            if onlyIfUnconfirmed && entry.confirmed { return }
+            pins.removeValue(forKey: sessionKey)
+        }
+    }
+
+    /// Returns currently active session count per account (recent pinned sessions within `activeLoadWindow` or in-flight).
+    public func activeSessionCounts(now: TimeInterval = Date().timeIntervalSince1970) -> [String: Int] {
+        lock.withLock {
+            pruneLocked(now: now)
+            let cutoff = now - activeLoadWindow
+            var counts: [String: Int] = [:]
+            for (_, entry) in pins where entry.holders > 0 || entry.lastSeenAt >= cutoff {
+                counts[entry.accountId, default: 0] += 1
+            }
+            for (accountId, active) in inFlight where active > 0 {
+                counts[accountId] = max(counts[accountId] ?? 0, active)
+            }
+            return counts
+        }
+    }
+
+    public func reset() {
+        lock.withLock {
+            pins.removeAll()
+            inFlight.removeAll()
+        }
+    }
+
+    private func pruneLocked(now: TimeInterval) {
+        let cutoff = now - pinTTL
+        pins = pins.filter { $0.value.holders > 0 || $0.value.lastSeenAt >= cutoff }
+    }
+
+    private func enforceCapLocked(protecting key: String? = nil) {
+        guard pins.count > maxPins else { return }
+        let idle = pins.filter { $0.key != key && $0.value.holders == 0 }
+        for entry in idle.sorted(by: { $0.value.lastSeenAt < $1.value.lastSeenAt }).prefix(pins.count - maxPins) {
+            pins.removeValue(forKey: entry.key)
+        }
+    }
+
+    func retainAccounts(_ ids: Set<String>) {
+        lock.withLock { pins = pins.filter { ids.contains($0.value.accountId) } }
+    }
+}
+
 // MARK: - Local Proxy Server
 
 public final class LocalProxyServer: @unchecked Sendable {
@@ -317,16 +565,49 @@ public final class LocalProxyServer: @unchecked Sendable {
     private var activeConnections: [UUID: (client: AsyncClientConnection, task: Task<Void, Never>)] = [:]
     private var inFlightAccountRefreshes: [String: (id: UUID, task: Task<OAuthTokenData, Error>)] = [:]
     /// Per-(accountId, promptCacheKey) sticky routing token returned by Codex via `x-codex-turn-state`.
-    private var codexTurnStates: [String: (token: String, updatedAt: Date)] = [:]
-    /// Per-model-group sticky Antigravity account ID to keep Gemini/Claude implicit prefix cache hot across turns.
+    private struct TurnKey: Hashable { let account: String; let session: String }
+    private var codexTurnStates: [TurnKey: (token: String, updatedAt: Date, sequence: UInt64)] = [:]
+    private var turnSequence: UInt64 = 0
+    /// Per-model-group sticky Antigravity account ID (used when session load balancing is turned off).
     private var stickyAntigravityAccountByGroup: [String: String] = [:]
+    /// Per-session KV-cache-preserving load balancers for Codex and Antigravity pools.
+    private final class Pools: Sendable {
+        let codex: SessionAccountBalancer
+        let antigravity: SessionAccountBalancer
+
+        init(codex: SessionAccountBalancer = .init(), antigravity: SessionAccountBalancer = .init()) {
+            self.codex = codex
+            self.antigravity = antigravity
+        }
+    }
+    private var pools = Pools()
+
+    // Late completions and retries can only mutate detached balancers.
+    private func resetRoutingLocked() {
+        pools = Pools()
+        codexTurnStates.removeAll()
+        stickyAntigravityAccountByGroup.removeAll()
+    }
     private let codexStore: CodexAuthStore
     private let codexResponsesURL: URL
+    private let antigravityEndpoint: URL?
 
     public var onRequestLog: (@Sendable (ProxyRequestLog) -> Void)?
     public var onAccountTokenRefreshed: (@Sendable (ManagedAccount) -> Void)?
     public var onCodexAccountsChanged: (@Sendable () -> Void)?
     public var onUnexpectedStop: (@Sendable (String) -> Void)?
+
+    public func activeCodexSessionCounts() -> [String: Int] {
+        lock.withLock { pools.codex }.activeSessionCounts()
+    }
+
+    public func updateCodexEligibility(_ accounts: [CodexAccount]) {
+        lock.withLock { pools.codex }.retainAccounts(Set(accounts.filter { $0.isHealthyForUse() }.map(\.id)))
+    }
+
+    public func activeAntigravitySessionCounts() -> [String: Int] {
+        lock.withLock { pools.antigravity }.activeSessionCounts()
+    }
 
     private static let antigravityStreamEndpoints: [URL] = [
         URL(string: "https://daily-cloudcode-pa.googleapis.com/v1internal:streamGenerateContent?alt=sse")!,
@@ -348,13 +629,21 @@ public final class LocalProxyServer: @unchecked Sendable {
         return URLSession(configuration: cfg)
     }()
 
-    public init(
+    public convenience init(
         config: ProxyConfig = ProxyConfig(),
         accounts: [ManagedAccount] = [],
         codexModels: [CatalogModel] = [],
         codexStore: CodexAuthStore = CodexAuthStore(),
         codexResponsesURL: URL = CodexAuthStore.responsesEndpoint
     ) {
+        self.init(config: config, accounts: accounts, codexModels: codexModels, codexStore: codexStore,
+                  codexResponsesURL: codexResponsesURL, antigravityEndpoint: nil)
+    }
+
+    init(config: ProxyConfig, accounts: [ManagedAccount], codexModels: [CatalogModel] = [],
+         codexStore: CodexAuthStore = CodexAuthStore(), codexResponsesURL: URL = CodexAuthStore.responsesEndpoint,
+         antigravityEndpoint: URL?) {
+        self.antigravityEndpoint = antigravityEndpoint
         self.currentConfig = config
         self.currentAccounts = accounts
         self.currentCodexModels = codexModels
@@ -376,6 +665,16 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     public func updateConfig(_ config: ProxyConfig) {
         lock.lock()
+        if config.sessionLoadBalancing != currentConfig.sessionLoadBalancing {
+            resetRoutingLocked()
+        } else if currentConfig.codexEnabled != config.codexEnabled || currentConfig.antigravityEnabled != config.antigravityEnabled {
+            let codexChanged = currentConfig.codexEnabled != config.codexEnabled
+            let agChanged = currentConfig.antigravityEnabled != config.antigravityEnabled
+            pools = Pools(codex: codexChanged ? SessionAccountBalancer() : pools.codex,
+                          antigravity: agChanged ? SessionAccountBalancer() : pools.antigravity)
+            if codexChanged { codexTurnStates.removeAll() }
+            if agChanged { stickyAntigravityAccountByGroup.removeAll() }
+        }
         self.currentConfig = config
         lock.unlock()
     }
@@ -383,6 +682,7 @@ public final class LocalProxyServer: @unchecked Sendable {
     public func updateAccounts(_ accounts: [ManagedAccount]) {
         lock.lock()
         self.currentAccounts = accounts
+        pools.antigravity.retainAccounts(Set(accounts.filter(\.isHealthyForUse).map(\.id)))
         lock.unlock()
     }
 
@@ -392,10 +692,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         lock.unlock()
     }
 
-    private func snapshotState() -> (config: ProxyConfig, accounts: [ManagedAccount], codexModels: [CatalogModel]) {
-        lock.lock()
-        defer { lock.unlock() }
-        return (currentConfig, currentAccounts, currentCodexModels)
+    private func snapshotState() -> (ProxyConfig, [ManagedAccount], [CatalogModel], Pools) {
+        lock.withLock { (currentConfig, currentAccounts, currentCodexModels, pools) }
     }
 
     // MARK: - Start / Stop
@@ -575,6 +873,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         boundPort = 0
         listener = nil
         listenerCancelled = nil
+        resetRoutingLocked()
         let callback = onUnexpectedStop
         lock.unlock()
         callback?(reason)
@@ -595,6 +894,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         activeConnections.removeAll()
         let refreshes = Array(inFlightAccountRefreshes.values)
         inFlightAccountRefreshes.removeAll()
+        resetRoutingLocked()
         lock.unlock()
 
         activeListener?.cancel()
@@ -718,6 +1018,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         var reasoningTokens: Int?
         var firstTokenAt: CFAbsoluteTime?
         var firstResponseAt: CFAbsoluteTime?
+        var sawCodexTerminal = false
         private var isAnthropicCacheAccounting: Bool = false
         private var anthropicBaseInput: Int?
 
@@ -748,6 +1049,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                 detectFirstTokenEvent(obj)
             }
 
+            if let type = obj["type"] as? String, type == "response.completed" || type == "response.incomplete" {
+                sawCodexTerminal = true
+            }
             // 1. Antigravity / Gemini: response.usageMetadata (or top-level usageMetadata)
             if let resp = obj["response"] as? [String: Any] {
                 if let um = resp["usageMetadata"] as? [String: Any] {
@@ -974,7 +1278,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         let cleanPath = req.path.components(separatedBy: "?").first ?? req.path
-        let (config, accounts, codexModels) = snapshotState()
+        let (config, accounts, codexModels, routing) = snapshotState()
+        guard !Task.isCancelled, !client.isClosed else { return }
 
         if req.method == "OPTIONS" {
             await writeRawResponse(
@@ -993,11 +1298,15 @@ public final class LocalProxyServer: @unchecked Sendable {
         // Health check (always open locally)
         if req.method == "GET" && (cleanPath == "/health" || cleanPath == "/") {
             let healthyCount = accounts.filter(\.isHealthyForUse).count
+            let codexSessions = routing.codex.activeSessionCounts()
             let respObj: [String: Any] = [
                 "status": "ok",
                 "port": Int(activePort),
                 "accounts": accounts.count,
-                "healthy_accounts": healthyCount
+                "healthy_accounts": healthyCount,
+                "session_load_balancing": config.sessionLoadBalancing,
+                "codex_active_sessions": codexSessions,
+                "antigravity_active_sessions": routing.antigravity.activeSessionCounts()
             ]
             let data = (try? JSONSerialization.data(withJSONObject: respObj)) ?? Data("{\"status\":\"ok\"}".utf8)
             await writeJSONResponse(to: client, status: 200, body: data)
@@ -1093,11 +1402,14 @@ public final class LocalProxyServer: @unchecked Sendable {
             await handleAntigravityRequest(
                 client: client,
                 bodyObj: bodyObj,
+                originalHeaders: req.headers,
                 requestedModel: requestedModel.isEmpty ? resolvedModel : requestedModel,
                 resolvedModel: resolvedModel,
                 isAnthropic: isAnthropic,
                 isStream: isStream,
                 accounts: accounts,
+                routing: routing,
+                balanced: config.sessionLoadBalancing,
                 path: cleanPath,
                 startTime: startTime
             )
@@ -1121,6 +1433,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                 requestedEffort: requestedEffort,
                 isAnthropic: isAnthropic,
                 isStream: isStream,
+                routing: routing,
+                balanced: config.sessionLoadBalancing,
                 path: cleanPath,
                 startTime: startTime
             )
@@ -1216,19 +1530,28 @@ public final class LocalProxyServer: @unchecked Sendable {
     private func handleAntigravityRequest(
         client: AsyncClientConnection,
         bodyObj: [String: Any],
+        originalHeaders: [String: String] = [:],
         requestedModel: String,
         resolvedModel: String,
         isAnthropic: Bool,
         isStream: Bool,
         accounts: [ManagedAccount],
+        routing: Pools,
+        balanced: Bool,
         path: String,
         startTime: CFAbsoluteTime
     ) async {
         var ranked = AccountRotation.rankedHealthyAccounts(accounts, modelHint: resolvedModel)
         let agGroupKey = resolvedModel.lowercased().contains("claude") || resolvedModel.lowercased().contains("gpt") ? "3p" : "gemini"
-        if let stickyId = lock.withLock({ stickyAntigravityAccountByGroup[agGroupKey] }),
-           let idx = ranked.firstIndex(where: { $0.id == stickyId }),
-           idx > 0 {
+        let agSessionKey = "ag|\(resolvedModel)|" + CodexTranslators.derivePromptCacheKey(
+            from: bodyObj,
+            headers: originalHeaders,
+            resolvedModel: resolvedModel
+        )
+        let preferredStickyId = lock.withLock { stickyAntigravityAccountByGroup[agGroupKey] }
+        if !balanced, let stickyId = preferredStickyId,
+                  let idx = ranked.firstIndex(where: { $0.id == stickyId }),
+                  idx > 0 {
             let stickyAcc = ranked[idx]
             let topAcc = ranked[0]
             let sameTierBand = (stickyAcc.isPaidNonTrial == topAcc.isPaidNonTrial)
@@ -1281,14 +1604,27 @@ public final class LocalProxyServer: @unchecked Sendable {
         var passCandidates = ranked
         for pass in 0..<2 {
             var rateLimitedInPass: [ManagedAccount] = []
-            for candidate in passCandidates {
-                if client.isClosed { return }
-                var account = candidate
+            while !passCandidates.isEmpty {
+                if client.isClosed || Task.isCancelled { return }
+                let selection = balanced ? routing.antigravity.acquire(
+                    sessionKey: agSessionKey,
+                    candidates: passCandidates.map { acc in
+                        let rem = acc.quota == nil ? 100 : acc.effectiveQuotaPercentage(forModelHint: resolvedModel)
+                        return .init(id: acc.id, tierBand: acc.isPaidNonTrial ? 3000 : (acc.isTrialSubscription ? 2000 : 1000),
+                                     remainingPercent: rem, isHealthy: rem > 0, isPreferred: acc.id == preferredStickyId,
+                                     sortKey: acc.email.lowercased())
+                    }, retry: pass > 0 || passCandidates.count != ranked.count
+                ) : nil
+                var outcome = SessionAccountBalancer.Outcome.cancelled
+                defer { routing.antigravity.finish(selection?.attempt, outcome) }
+                let index = passCandidates.firstIndex { $0.id == selection?.id } ?? 0
+                var account = passCandidates.remove(at: index)
                 do {
                     if account.token.isExpiredOrExpiringSoon {
                         account = try await refreshGoogleAccountToken(account, force: false)
                     }
                 } catch {
+                    outcome = .failed
                     recordFailoverError(401, "Token refresh failed for \(account.email): \(error.localizedDescription)")
                     continue
                 }
@@ -1302,14 +1638,19 @@ public final class LocalProxyServer: @unchecked Sendable {
                     return
                 }
 
-                let endpoints = isStream ? Self.antigravityStreamEndpoints : Self.antigravityGenerateEndpoints
+                let endpoints = antigravityEndpoint.map { [$0] }
+                    ?? (isStream ? Self.antigravityStreamEndpoints : Self.antigravityGenerateEndpoints)
                 var shouldTryNextAccount = false
                 var retried401 = false
                 var endpointIdx = 0
 
                 while endpointIdx < endpoints.count {
                     let endpoint = endpoints[endpointIdx]
-                    if client.isClosed { return }
+                    if client.isClosed || Task.isCancelled { return }
+                    guard lock.withLock({ currentAccounts.contains { $0.id == account.id && $0.isHealthyForUse } }) else {
+                        shouldTryNextAccount = true
+                        break
+                    }
                     var urlReq = URLRequest(url: endpoint)
                     urlReq.httpMethod = "POST"
                     urlReq.setValue("Bearer \(account.token.accessToken)", forHTTPHeaderField: "Authorization")
@@ -1368,7 +1709,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                             let anthropicConv = isAnthropic ? ProxyTranslators.AnthropicSSEConverter(requestedModel: requestedModel) : nil
                             let openAIConv = isAnthropic ? nil : ProxyTranslators.OpenAISSEConverter(requestedModel: requestedModel)
                             var usage = UsageTracker()
-                            var pinnedSticky = false
+                            var producedEvents = false
 
                             let completed = try await Self.streamSSEPayloads(from: stream, client: client) { chunkData in
                                 usage.absorbJSON(chunkData, detectFirstToken: true)
@@ -1376,10 +1717,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                                     ? (anthropicConv?.processAntigravityChunk(chunkData) ?? [])
                                     : (openAIConv?.processAntigravityChunk(chunkData) ?? [])
                                 let chunkErr = anthropicConv?.failedErrorMessage ?? openAIConv?.failedErrorMessage
-                                if !pinnedSticky && chunkErr == nil && !outEvents.isEmpty {
-                                    pinnedSticky = true
-                                    self.lock.withLock { self.stickyAntigravityAccountByGroup[agGroupKey] = account.id }
-                                }
+                                if !outEvents.isEmpty { producedEvents = true }
                                 for ev in outEvents {
                                     if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
                                         return false
@@ -1389,6 +1727,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                             }
                             let streamErr = anthropicConv?.failedErrorMessage ?? openAIConv?.failedErrorMessage
                             if completed && streamErr == nil {
+                                guard producedEvents else { throw URLError(.badServerResponse) }
+                                outcome = .succeeded
+                                lock.withLock { if pools === routing { stickyAntigravityAccountByGroup[agGroupKey] = account.id } }
                                 let finalEvents = isAnthropic
                                     ? (anthropicConv?.finish() ?? [])
                                     : (openAIConv?.finish() ?? [])
@@ -1397,6 +1738,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 }
                                 await finishChunkedStream(to: client)
                             } else if streamErr != nil {
+                                outcome = .failed
                                 await finishChunkedStream(to: client)
                             }
                             let finalStatus = streamErr != nil ? (anthropicConv?.failedErrorCode ?? openAIConv?.failedErrorCode ?? 502) : (completed ? 200 : 499)
@@ -1418,11 +1760,14 @@ public final class LocalProxyServer: @unchecked Sendable {
                             let (data, resp) = try await Self.upstreamSession.data(for: urlReq)
                             var status = (resp as? HTTPURLResponse)?.statusCode ?? 502
                             var embeddedMessage: String?
-                            if (200..<300).contains(status),
-                               let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                               let error = ProxyTranslators.upstreamError(root) {
-                                status = Self.antigravityErrorStatus(code: error.code, status: error.status)
-                                embeddedMessage = error.message
+                            if (200..<300).contains(status) {
+                                guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                                    throw URLError(.badServerResponse)
+                                }
+                                if let error = ProxyTranslators.upstreamError(root) {
+                                    status = Self.antigravityErrorStatus(code: error.code, status: error.status)
+                                    embeddedMessage = error.message
+                                }
                             }
                             if status == 401 {
                                 recordFailoverError(401, embeddedMessage ?? String(data: data, encoding: .utf8) ?? "HTTP 401")
@@ -1462,7 +1807,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 return
                             }
 
-                            lock.withLock { stickyAntigravityAccountByGroup[agGroupKey] = account.id }
+                            outcome = .succeeded
+                            lock.withLock { if pools === routing { stickyAntigravityAccountByGroup[agGroupKey] = account.id } }
                             var usage = UsageTracker()
                             usage.absorbJSON(data)
                             let translated = isAnthropic
@@ -1485,6 +1831,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     }
                 }
                 if !shouldTryNextAccount { break }
+                outcome = .failed
             }
 
             // If every eligible account hit burst 429 on pass 0, wait briefly and retry once before surfacing 429.
@@ -1502,27 +1849,24 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - Native Codex (ChatGPT Multi-Account Pool with Auto-Failover)
 
-    private func codexTurnState(accountId: String, cacheKey: String) -> String? {
-        let compositeKey = "\(accountId)::\(cacheKey)"
-        let cutoff = Date().addingTimeInterval(-1800) // 30-minute TTL matching Codex server cache
-        return lock.withLock {
-            guard let entry = codexTurnStates[compositeKey] else { return nil }
-            if entry.updatedAt < cutoff {
-                codexTurnStates.removeValue(forKey: compositeKey)
-                return nil
+    private func beginTurn(_ key: TurnKey, routing: Pools) -> (UInt64, String?) {
+        lock.withLock {
+            turnSequence &+= 1
+            guard pools.codex === routing.codex, let entry = codexTurnStates[key], entry.updatedAt.timeIntervalSinceNow > -1800 else {
+                return (turnSequence, nil)
             }
-            return entry.token
+            return (turnSequence, entry.token)
         }
     }
 
-    private func storeCodexTurnState(_ token: String, accountId: String, cacheKey: String) {
-        let trimmed = token.trimmingCharacters(in: .whitespacesAndNewlines)
+    private func storeCodexTurnState(_ token: String?, key: TurnKey, sequence: UInt64, routing: Pools) {
+        let trimmed = token?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
         guard !trimmed.isEmpty else { return }
-        let compositeKey = "\(accountId)::\(cacheKey)"
         let now = Date()
         let cutoff = now.addingTimeInterval(-1800)
         lock.withLock {
-            codexTurnStates[compositeKey] = (trimmed, now)
+            guard pools.codex === routing.codex, sequence > (codexTurnStates[key]?.sequence ?? 0) else { return }
+            codexTurnStates[key] = (trimmed, now, sequence)
             if codexTurnStates.count > 256 {
                 codexTurnStates = codexTurnStates.filter { $0.value.updatedAt >= cutoff }
                 if codexTurnStates.count > 256 {
@@ -1542,17 +1886,21 @@ public final class LocalProxyServer: @unchecked Sendable {
         requestedEffort: String? = nil,
         isAnthropic: Bool,
         isStream: Bool,
+        routing: Pools,
+        balanced: Bool,
         path: String,
         startTime: CFAbsoluteTime
     ) async {
         let codexEffort = CodexTranslators.resolveReasoningEffort(requestedEffort, model: resolvedModel)
         let loggedModel = codexEffort.map { "\(resolvedModel) (\($0))" } ?? resolvedModel
 
-        let candidates = codexStore.rankedCandidateAccounts(forModel: resolvedModel)
+        let db = codexStore.loadDatabase()
+        let nowSec = Int64(Date().timeIntervalSince1970)
+        var candidates = CodexAuthStore.rankAccounts(db.accounts, activeAccountId: db.activeAccountId, modelHint: resolvedModel, now: nowSec)
         guard !candidates.isEmpty else {
-            let hasAnyAccount = !codexStore.loadAccounts().isEmpty
-            let statusCode = hasAnyAccount ? 400 : 401
-            let msg = hasAnyAccount
+            let authenticated = db.accounts.contains { !$0.disabled && !$0.isAuthRevoked && !$0.auth.accessToken.isEmpty }
+            let statusCode = authenticated ? 400 : 401
+            let msg = authenticated
                 ? "No enabled ChatGPT account in the pool supports '\(resolvedModel)' (Plus/Pro subscription required)"
                 : CodexError.notAuthenticated.localizedDescription
             await writeErrorJSON(to: client, status: statusCode, message: msg, isAnthropic: isAnthropic)
@@ -1565,6 +1913,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             headers: originalHeaders,
             resolvedModel: resolvedModel
         )
+        let sessionKey = "\(resolvedModel)|\(promptCacheKey)"
         let payloadObj = isAnthropic
             ? CodexTranslators.anthropicToCodexResponses(bodyObj, resolvedModel: resolvedModel, promptCacheKey: promptCacheKey)
             : CodexTranslators.openAIToCodexResponses(bodyObj, resolvedModel: resolvedModel, promptCacheKey: promptCacheKey)
@@ -1579,17 +1928,32 @@ public final class LocalProxyServer: @unchecked Sendable {
         var lastRoute = "Native Codex"
         var rateLimitedFallback: (status: Int, message: String, route: String)? = nil
 
-        for (candidateIdx, candidate) in candidates.enumerated() {
-            if client.isClosed { return }
-            let hasMoreCandidates = (candidateIdx + 1) < candidates.count
+        let initialCount = candidates.count
+        while !candidates.isEmpty {
+            if client.isClosed || Task.isCancelled { return }
+            let selection = balanced ? routing.codex.acquire(
+                sessionKey: sessionKey,
+                candidates: candidates.map { acc in
+                    .init(id: acc.id, tierBand: acc.tierScore, remainingPercent: acc.effectiveRemainingPercent(now: nowSec),
+                          isHealthy: acc.isHealthyForUse(now: nowSec), isPreferred: acc.id == db.activeAccountId,
+                          sortKey: acc.displayEmail.lowercased())
+                }, crossPaid: true, retry: candidates.count != initialCount
+            ) : nil
+            var outcome = SessionAccountBalancer.Outcome.cancelled
+            defer { routing.codex.finish(selection?.attempt, outcome) }
+            let index = candidates.firstIndex { $0.id == selection?.id } ?? 0
+            let candidate = candidates.remove(at: index)
+            let hasMoreCandidates = !candidates.isEmpty
+            let turnKey = TurnKey(account: candidate.id, session: sessionKey)
 
             var auth: CodexAuthData
             do {
-                auth = try await codexStore.ensureFreshAuth(forAccountId: candidate.id)
+                auth = try await codexStore.proxyAuth(for: candidate, model: resolvedModel)
             } catch {
                 lastStatus = 401
                 lastErrorMsg = error.localizedDescription
                 lastRoute = "Codex (\(candidate.displayEmail))"
+                outcome = .failed
                 onCodexAccountsChanged?()
                 if hasMoreCandidates {
                     continue
@@ -1607,7 +1971,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                 req.setValue("codex_cli_rs/0.177.3 (Mac OS 15.0; arm64)", forHTTPHeaderField: "User-Agent")
                 req.setValue("codex_cli_rs", forHTTPHeaderField: "originator")
                 req.setValue(promptCacheKey, forHTTPHeaderField: "session_id")
-                if let turnState = codexTurnState(accountId: candidate.id, cacheKey: promptCacheKey) {
+                let (turnNumber, priorState) = beginTurn(turnKey, routing: routing)
+                if let turnState = priorState {
                     req.setValue(turnState, forHTTPHeaderField: "x-codex-turn-state")
                 }
                 if let acct = auth.accountId, !acct.isEmpty {
@@ -1619,7 +1984,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                 var sseHeadersSent = false
                 do {
                     let (status, respHeaders, stream) = try await Self.openUpstreamStreamWithHeaders(for: req)
-                    let headerQuota = CodexAuthStore.parseRateLimitHeaders(respHeaders, existing: candidate.quota)
+                    // Merge partial headers under the store lock, not against the pre-request snapshot.
+                    let headerQuota = CodexAuthStore.parseRateLimitHeaders(respHeaders, existing: nil)
 
                     if status == 401 {
                         let initialErrData = await Self.collectErrorBody(from: stream)
@@ -1627,7 +1993,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                         var transientRefreshFailure = false
                         if authAttempt == 0 && !auth.refreshToken.isEmpty {
                             do {
-                                auth = try await codexStore.ensureFreshAuth(forAccountId: candidate.id, forceRefresh: true, failedAccessToken: auth.accessToken)
+                                auth = try await codexStore.proxyAuth(for: candidate, model: resolvedModel, failedAccessToken: auth.accessToken)
                                 onCodexAccountsChanged?()
                                 continue
                             } catch {
@@ -1641,6 +2007,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 }
                             }
                         }
+                        outcome = .failed
                         if !transientRefreshFailure {
                             codexStore.recordAuthError(accountId: candidate.id, error: "HTTP 401: " + errStr, expectedAccessToken: auth.accessToken)
                         }
@@ -1660,6 +2027,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                         let errData = await Self.collectErrorBody(from: stream)
                         let errStr = String(data: errData, encoding: .utf8) ?? "Codex HTTP \(status)"
                         if CodexAuthStore.isPermanentAccountError(status: status, body: errData, headers: respHeaders) {
+                            outcome = .failed
                             codexStore.recordAuthError(accountId: candidate.id, error: "HTTP 403 (account_deactivated): " + errStr, expectedAccessToken: auth.accessToken)
                             onCodexAccountsChanged?()
                             lastStatus = 403
@@ -1680,6 +2048,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                             emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: status, startTime: startTime, error: String(message.prefix(120)))
                             return
                         }
+                        outcome = .failed
                         let resetAt = CodexAuthStore.parseRateLimitErrorResetAt(body: errData, headers: respHeaders)
                         codexStore.recordRateLimit(
                             accountId: candidate.id,
@@ -1736,6 +2105,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                             || lowerErr.contains("is not supported when using codex")
                         )
                         if isUnsupportedModel {
+                            outcome = .failed
                             codexStore.recordUnsupportedModel(accountId: candidate.id, model: resolvedModel)
                             onCodexAccountsChanged?()
                             if hasMoreCandidates {
@@ -1768,10 +2138,6 @@ public final class LocalProxyServer: @unchecked Sendable {
                         return
                     }
 
-                    if let turnState = respHeaders["x-codex-turn-state"], !turnState.isEmpty {
-                        storeCodexTurnState(turnState, accountId: candidate.id, cacheKey: promptCacheKey)
-                    }
-
                     func isCodexStreamUsageLimit(code: String?, message: String) -> Bool {
                         let c = (code ?? "").lowercased()
                         let m = message.lowercased()
@@ -1802,6 +2168,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                         let streamErr = aConv?.failedErrorMessage ?? oConv?.failedErrorMessage
                         let streamErrCode = aConv?.failedErrorCode ?? oConv?.failedErrorCode
                         if completed && streamErr == nil {
+                            guard usage.sawCodexTerminal else { throw URLError(.badServerResponse) }
+                            outcome = .succeeded
+                            storeCodexTurnState(respHeaders["x-codex-turn-state"], key: turnKey, sequence: turnNumber, routing: routing)
                             let finalEvents = isAnthropic ? (aConv?.finish() ?? []) : (oConv?.finish() ?? [])
                             for ev in finalEvents {
                                 if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
@@ -1810,6 +2179,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                             onCodexAccountsChanged?()
                         } else if let errMsg = streamErr {
                             if isCodexStreamUsageLimit(code: streamErrCode, message: errMsg) {
+                                outcome = .failed
                                 codexStore.recordRateLimit(accountId: candidate.id, resetAt: nil, error: errMsg, quotaUpdate: headerQuota)
                                 onCodexAccountsChanged?()
                             } else if let headerQuota {
@@ -1848,6 +2218,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                             let isLimit = isCodexStreamUsageLimit(code: agg.failedErrorCode, message: errMsg)
                             if isLimit {
                                 if rateLimitedFallback == nil { rateLimitedFallback = (429, errMsg, routeLabel) }
+                                outcome = .failed
                                 codexStore.recordRateLimit(accountId: candidate.id, resetAt: nil, error: errMsg, quotaUpdate: headerQuota)
                             } else if let headerQuota {
                                 codexStore.updateQuota(accountId: candidate.id, quota: headerQuota, preserveCooldown: true)
@@ -1876,6 +2247,9 @@ public final class LocalProxyServer: @unchecked Sendable {
                             return
                         }
                         if completed {
+                            guard usage.sawCodexTerminal else { throw URLError(.badServerResponse) }
+                            outcome = .succeeded
+                            storeCodexTurnState(respHeaders["x-codex-turn-state"], key: turnKey, sequence: turnNumber, routing: routing)
                             codexStore.recordSuccess(accountId: candidate.id, quotaUpdate: headerQuota)
                             onCodexAccountsChanged?()
                             let outData = isAnthropic
@@ -1914,6 +2288,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                     return
                 }
             }
+            outcome = .failed
         }
 
         await writeErrorJSON(to: client, status: lastStatus, message: String(lastErrorMsg.prefix(400)), isAnthropic: isAnthropic)
