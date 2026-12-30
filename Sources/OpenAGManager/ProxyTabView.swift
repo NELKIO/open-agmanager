@@ -13,6 +13,10 @@ struct ProxyTabView: View {
     @State private var importCodexJSONText = ""
     @State private var bulkVaultText = ""
     @State private var importError: String?
+    @State private var sheetGeneration = UUID()
+    @State private var importing = false
+    @State private var requireAuth = false
+    @State private var proxyKey = ""
 
     private enum ProxySheet: Identifiable {
         case provider, route, importCodex, bulkVault
@@ -72,8 +76,15 @@ struct ProxyTabView: View {
 
     var body: some View {
         VStack(spacing: 0) {
-            statusToolbar
+            statusToolbar.disabled(!engine.canEditConfig)
             Divider()
+            if let error = engine.configError {
+                HStack {
+                    Text(error).font(.caption).foregroundStyle(.orange)
+                    Spacer()
+                    Button("Retry") { engine.loadConfiguration() }.disabled(engine.changingConfig)
+                }.padding(12)
+            }
 
             if let banner = engine.banner {
                 HStack(spacing: 8) {
@@ -100,16 +111,34 @@ struct ProxyTabView: View {
                 }
                 .padding(16)
             }
+            .disabled(!engine.canEditConfig)
         }
         .onAppear {
+            proxyKey = engine.config.apiKey
+            requireAuth = engine.config.requireAuth
             portText = String(engine.config.port)
             engine.refreshClientStatuses()
+            engine.refreshBrowserProfiles()
             Task { await engine.refreshCodexQuotasIfStale() }
+        }
+        .onReceive(NotificationCenter.default.publisher(for: NSApplication.didBecomeActiveNotification)) { _ in
+            engine.refreshBrowserProfiles()
         }
         .onChange(of: engine.config.port) { newPort in
             portText = String(newPort)
         }
-        .sheet(item: $activeSheet) { sheet in
+        .onChange(of: engine.config) { config in
+            proxyKey = config.apiKey
+            requireAuth = config.requireAuth
+        }
+        .sheet(item: $activeSheet, onDismiss: {
+            sheetGeneration = UUID()
+            importing = false
+            importCodexJSONText = ""
+            bulkVaultText = ""
+            provAPIKey = ""
+            importError = nil
+        }) { sheet in
             switch sheet {
             case .provider: addProviderSheet
             case .route: addRouteSheet
@@ -120,9 +149,9 @@ struct ProxyTabView: View {
                 CodexVaultSheetView(
                     account: acc,
                     existing: existing,
-                    hasBrowserSession: engine.hasSavedBrowserProfile(for: acc),
-                    onSave: { engine.saveCodexVaultCredential($0, replacing: existing?.email) },
-                    onDelete: { engine.deleteCodexVaultCredential(email: $0) },
+                    hasProfileData: engine.hasBrowserProfileData(for: acc),
+                    onSave: { engine.saveCodexVaultCredential($0) },
+                    onDelete: { engine.deleteCodexVaultCredential(for: acc) },
                     onOpenBrowser: { engine.openCodexBrowserProfile(for: acc.id) },
                     onReauthInBrowser: { engine.signInCodexAccount(openBrowser: false, isolatedProfileAccountId: acc.id) }
                 )
@@ -201,8 +230,8 @@ struct ProxyTabView: View {
                 if engine.isRunning {
                     engine.stopServer()
                 } else {
-                    submitPort()
-                    engine.startServer()
+                    let port = Int(portText.trimmingCharacters(in: .whitespacesAndNewlines))
+                    engine.startServer(port: port.flatMap { (1024...65535).contains($0) ? $0 : nil })
                 }
             } label: {
                 Label(engine.isRunning ? "Stop Proxy" : "Start Proxy",
@@ -236,6 +265,15 @@ struct ProxyTabView: View {
                 .buttonStyle(.bordered)
                 .controlSize(.mini)
             }
+
+            HStack {
+                Toggle("Require API key", isOn: $requireAuth)
+                SecureField("Local proxy API key", text: $proxyKey)
+                Button("Save Authentication") { engine.updateAPIKey(proxyKey, requireAuth: requireAuth) }
+                    .disabled(!ProxyConfig(apiKey: proxyKey, requireAuth: requireAuth).hasValidAuthentication)
+                    .help("Authentication requires a nonempty, non-default API key.")
+            }
+            .controlSize(.small)
 
             HStack(spacing: 8) {
                 clientApplyButton(
@@ -283,6 +321,7 @@ struct ProxyTabView: View {
             .buttonStyle(.borderedProminent)
             .tint(isLinked ? .green : .indigo)
             .controlSize(.small)
+            .help("Apply OpenAG as the default provider for \(name)")
 
             if isLinked {
                 Button(action: onReset) {
@@ -451,7 +490,7 @@ struct ProxyTabView: View {
                                     .background(Color.indigo.opacity(0.14), in: Capsule())
                             }
                         }
-                        Text("\(prov.normalizedBaseURL)\(prov.allConfiguredModels.isEmpty ? "" : " · \(prov.allConfiguredModels.joined(separator: ", "))")")
+                        Text("\(prov.sanitizedDisplayURL)\(prov.allConfiguredModels.isEmpty ? "" : " · \(prov.allConfiguredModels.joined(separator: ", "))")")
                             .font(.system(size: 10.5, design: .monospaced))
                             .foregroundStyle(.secondary)
                             .lineLimit(1)
@@ -760,7 +799,7 @@ struct ProxyTabView: View {
         let healthy = acc.isHealthyForUse(now: nowSec)
         let revoked = acc.isAuthRevoked
         let exhausted = !revoked && (acc.isInCooldown(now: nowSec) || acc.isQuotaExhausted(now: nowSec))
-        let hasProfile = engine.hasSavedBrowserProfile(for: acc)
+        let hasProfile = engine.hasBrowserProfileData(for: acc)
         let hasVault = engine.vaultCredential(for: acc) != nil
         let dotColor: Color = acc.disabled ? .secondary.opacity(0.45) : (revoked ? .red : (exhausted ? .orange : (isActive ? .green : .teal.opacity(0.75))))
         let plan = acc.normalizedPlan
@@ -837,7 +876,7 @@ struct ProxyTabView: View {
                 Image(systemName: "globe")
                     .font(.system(size: 9.5))
                     .foregroundStyle(.green.opacity(0.85))
-                    .help("Dedicated Chrome session profile saved locally")
+                    .help("Local Chrome profile data exists; sign-in not verified")
             }
             if hasVault {
                 Button {
@@ -989,7 +1028,7 @@ struct ProxyTabView: View {
                 engine.openCodexBrowserProfile(for: acc.id)
             } label: {
                 Label(
-                    hasProfile ? "Open Dedicated Browser ✓" : "Open Dedicated Browser (chatgpt.com)",
+                    hasProfile ? "Open Dedicated Browser (local profile)" : "Open Dedicated Browser (chatgpt.com)",
                     systemImage: "globe"
                 )
             }
@@ -1056,9 +1095,14 @@ struct ProxyTabView: View {
                     let panel = NSOpenPanel()
                     panel.allowedContentTypes = [.json]
                     panel.allowsMultipleSelection = false
-                    if panel.runModal() == .OK, let url = panel.url,
-                       let text = try? String(contentsOf: url, encoding: .utf8) {
-                        importCodexJSONText = text
+                    if panel.runModal() == .OK, let url = panel.url {
+                        let generation = sheetGeneration
+                        Task {
+                            let text = try? await Task.detached { try String(contentsOf: url, encoding: .utf8) }.value
+                            guard generation == sheetGeneration, activeSheet != nil else { return }
+                            if let text { importCodexJSONText = text }
+                            else { importError = "Could not read the selected file." }
+                        }
                     }
                 }
                 .buttonStyle(.bordered)
@@ -1087,18 +1131,27 @@ struct ProxyTabView: View {
                 Button("Cancel") { activeSheet = nil }
                     .keyboardShortcut(.cancelAction)
                 Button("Import") {
-                    if engine.importCodexAccountsFromJSONData(Data(importCodexJSONText.utf8)) {
-                        activeSheet = nil
-                    } else {
-                        importError = engine.banner?.message ?? "Could not import Codex accounts."
-                    }
+                    submitImport(vault: false)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(importCodexJSONText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(importing || importCodexJSONText.isEmpty)
             }
         }
         .padding(18)
         .frame(width: 480)
+    }
+
+    private func submitImport(vault: Bool) {
+        let generation = sheetGeneration
+        let text = vault ? bulkVaultText : importCodexJSONText
+        importing = true
+        Task {
+            let saved = vault ? await engine.importCodexVaultLines(text) : await engine.importCodexAccounts(text)
+            guard generation == sheetGeneration else { return }
+            importing = false
+            if saved { activeSheet = nil }
+            else { importError = engine.banner?.message ?? "Import failed." }
+        }
     }
 
     private var bulkVaultSheet: some View {
@@ -1121,14 +1174,10 @@ struct ProxyTabView: View {
                 Button("Cancel") { activeSheet = nil }
                     .keyboardShortcut(.cancelAction)
                 Button("Save to Local Vault") {
-                    if engine.importCodexVaultLines(bulkVaultText) > 0 {
-                        activeSheet = nil
-                    } else {
-                        importError = engine.banner?.isError == true ? engine.banner?.message : "No vault entries were saved."
-                    }
+                    submitImport(vault: true)
                 }
                 .buttonStyle(.borderedProminent)
-                .disabled(bulkVaultText.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
+                .disabled(importing || bulkVaultText.isEmpty)
             }
         }
         .padding(18)
@@ -1174,7 +1223,7 @@ struct ProxyTabView: View {
             }
 
             if engine.config.modelRoutes.isEmpty {
-                Text("All models route to the default upstream (\(engine.targetDisplayName(engine.config.defaultTargetId))). Add rules to route prefixes like deepseek* or gpt-* to a specific provider.")
+                Text("Automatic routing checks exact custom models, then enabled model families. Unmatched requests fall back to the default upstream (\(engine.targetDisplayName(engine.config.defaultTargetId))). Add rules to route prefixes like deepseek* or gpt-* to a specific provider.")
                     .font(.system(size: 11))
                     .foregroundStyle(.secondary)
             } else {
@@ -1436,14 +1485,7 @@ struct ProxyTabView: View {
     }
 
     private func isValidProviderURL(_ raw: String) -> Bool {
-        let trimmed = raw.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard let comps = URLComponents(string: trimmed),
-              let scheme = comps.scheme?.lowercased(),
-              (scheme == "http" || scheme == "https"),
-              let host = comps.host, !host.isEmpty else {
-            return false
-        }
-        return true
+        CustomAPIProvider(name: "", baseURL: raw).isValidBaseURL
     }
 
     private func resetProviderForm() {
@@ -1477,9 +1519,9 @@ struct ProxyTabView: View {
 private struct CodexVaultSheetView: View {
     let account: CodexAccount
     let existing: CodexLoginCredential?
-    let hasBrowserSession: Bool
+    let hasProfileData: Bool
     let onSave: (CodexLoginCredential) -> Void
-    let onDelete: (String) -> Void
+    let onDelete: () -> Void
     let onOpenBrowser: () -> Void
     let onReauthInBrowser: () -> Void
 
@@ -1489,20 +1531,21 @@ private struct CodexVaultSheetView: View {
     @State private var totpSecret: String
     @State private var emailCodeURL: String
     @State private var showPassword = false
+    @State private var showSecret = false
     @State private var copiedTag: String? = nil
 
     init(
         account: CodexAccount,
         existing: CodexLoginCredential?,
-        hasBrowserSession: Bool,
+        hasProfileData: Bool,
         onSave: @escaping (CodexLoginCredential) -> Void,
-        onDelete: @escaping (String) -> Void,
+        onDelete: @escaping () -> Void,
         onOpenBrowser: @escaping () -> Void,
         onReauthInBrowser: @escaping () -> Void
     ) {
         self.account = account
         self.existing = existing
-        self.hasBrowserSession = hasBrowserSession
+        self.hasProfileData = hasProfileData
         self.onSave = onSave
         self.onDelete = onDelete
         self.onOpenBrowser = onOpenBrowser
@@ -1532,8 +1575,8 @@ private struct CodexVaultSheetView: View {
                 VStack(alignment: .leading, spacing: 2) {
                     HStack(spacing: 6) {
                         Image(systemName: "globe")
-                            .foregroundStyle(hasBrowserSession ? .green : .secondary)
-                        Text(hasBrowserSession ? "Isolated Chrome Session Saved" : "Dedicated Chrome Profile")
+                            .foregroundStyle(hasProfileData ? .green : .secondary)
+                        Text(hasProfileData ? "Chrome Profile Data Found (Login Unverified)" : "Dedicated Chrome Profile")
                             .font(.system(size: 12, weight: .semibold))
                     }
                     Text("Sign in once in this isolated Chrome profile to preserve trusted-device cookies (oai-did) and web session without touching your main Chrome.")
@@ -1651,9 +1694,17 @@ private struct CodexVaultSheetView: View {
                     Text("2FA Secret")
                         .font(.system(size: 11, weight: .medium))
                         .frame(width: 78, alignment: .leading)
-                    TextField("Base32 TOTP secret", text: $totpSecret)
-                        .textFieldStyle(.roundedBorder)
-                        .font(.system(size: 11, design: .monospaced))
+                    Group {
+                        if showSecret { TextField("Base32 TOTP secret", text: $totpSecret) }
+                        else { SecureField("Base32 TOTP secret", text: $totpSecret) }
+                    }
+                    .textFieldStyle(.roundedBorder)
+                    .font(.system(size: 11, design: .monospaced))
+                    Button { showSecret.toggle() } label: {
+                        Image(systemName: showSecret ? "eye.slash" : "eye")
+                    }
+                    .controlSize(.small)
+                    .help(showSecret ? "Hide seed" : "Reveal seed")
                     Button(copiedTag == "secret" ? "Copied" : "Copy") {
                         copyValue(totpSecret, tag: "secret")
                     }
@@ -1682,9 +1733,9 @@ private struct CodexVaultSheetView: View {
             }
 
             HStack {
-                if let existing {
+                if existing != nil {
                     Button("Delete Vault Entry", role: .destructive) {
-                        onDelete(existing.email)
+                        onDelete()
                         dismiss()
                     }
                     .buttonStyle(.bordered)
@@ -1693,10 +1744,11 @@ private struct CodexVaultSheetView: View {
                 Spacer()
                 Button("Save Locally") {
                     let cred = CodexLoginCredential(
-                        email: email,
+                        email: account.auth.email ?? "",
                         password: password,
                         totpSecret: totpSecret,
-                        emailCodeURL: emailCodeURL
+                        emailCodeURL: emailCodeURL,
+                        accountId: account.id
                     )
                     onSave(cred)
                     dismiss()
@@ -1707,10 +1759,11 @@ private struct CodexVaultSheetView: View {
         }
         .padding(18)
         .frame(width: 520)
+        .onDisappear { password = ""; totpSecret = ""; emailCodeURL = "" }
     }
 
     private func copyValue(_ value: String, tag: String) {
-        NSPasteboard.general.copyConcealed(value)
+        guard NSPasteboard.general.copyConcealed(value) else { copiedTag = nil; NSSound.beep(); return }
         copiedTag = tag
         DispatchQueue.main.asyncAfter(deadline: .now() + 1.5) {
             if copiedTag == tag { copiedTag = nil }

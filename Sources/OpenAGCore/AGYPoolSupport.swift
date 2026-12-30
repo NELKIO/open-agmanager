@@ -9,6 +9,10 @@ public enum AGYPoolError: LocalizedError, Equatable, Sendable {
     case accountUnhealthy(email: String, reason: String)
 
     public var errorDescription: String? {
+        terminalSafe(message)
+    }
+
+    private var message: String {
         switch self {
         case .accountNotFound(let q):
             return "Account not found: '\(q)' (run `agy-pool ls` to list accounts)"
@@ -22,6 +26,14 @@ public enum AGYPoolError: LocalizedError, Equatable, Sendable {
             return "\(email) is unavailable (\(reason))"
         }
     }
+}
+
+/// Only apply to data, never to the wrapper's own escape sequences.
+public func terminalSafe(_ text: String) -> String {
+    let plain = CLIQuotaErrorClassifier.stripANSI(text)
+    return String(plain.unicodeScalars.filter {
+        !CharacterSet.controlCharacters.contains($0) && !CharacterSet.newlines.contains($0)
+    })
 }
 
 /// Compact, token-efficient account quota & capability formatter for AI agents (`agy-pool ls`).
@@ -178,7 +190,7 @@ public enum AGYPoolFormatter {
             let baseSt = shortStatus(for: acc, isActive: isActive)
             let runs = activeLeaseCounts[acc.id] ?? 0
             let st = runs > 0 ? "\(baseSt)(\(runs)run)" : baseSt
-            lines.append("\(idx + 1) \(acc.email) | \(tier) | \(caps) | \(gStr) | \(cStr) | \(st)")
+            lines.append(terminalSafe("\(idx + 1) \(acc.email) | \(tier) | \(caps) | \(gStr) | \(cStr) | \(st)"))
         }
         return lines.joined(separator: "\n")
     }
@@ -190,7 +202,12 @@ public struct AGYPoolLease: Codable, Equatable, Sendable {
     public let accountId: String
     public let startedAt: Int64
 
-    public init(pid: Int32, accountId: String, startedAt: Int64) {
+    public let startSeconds: UInt64?
+    public let startMicroseconds: UInt64?
+
+    public init(pid: Int32, accountId: String, startedAt: Int64, startSeconds: UInt64? = nil, startMicroseconds: UInt64? = nil) {
+        self.startSeconds = startSeconds
+        self.startMicroseconds = startMicroseconds
         self.pid = pid
         self.accountId = accountId
         self.startedAt = startedAt
@@ -214,62 +231,95 @@ public enum AGYPoolLeaseStore {
         return info.pbi_status != 5 // SZOMB
     }
 
-    /// Loads live leases, pruning dead PIDs and entries older than 24 hours.
-    public static func loadLiveLeases(
-        from fileURL: URL = defaultFileURL,
-        now: Int64 = Int64(Date().timeIntervalSince1970),
-        isAlive: (Int32) -> Bool = defaultIsProcessAlive
-    ) -> [AGYPoolLease] {
-        guard let data = try? Data(contentsOf: fileURL),
-              let decoded = try? JSONDecoder().decode([AGYPoolLease].self, from: data) else {
-            return []
+    private static func read(_ url: URL) throws -> [AGYPoolLease] {
+        var st = stat()
+        guard lstat(url.path, &st) == 0 else {
+            if errno == ENOENT { return [] }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
         }
-        return decoded.filter { lease in
-            guard lease.pid > 1, lease.startedAt > now - 86_400, isAlive(lease.pid) else { return false }
-            // Injected liveness probes may represent synthetic PIDs without a kernel record.
-            guard let info = processInfo(lease.pid) else { return true }
-            return info.pbi_status != 5 && Int64(info.pbi_start_tvsec) - 2 <= lease.startedAt
+        guard st.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EINVAL) }
+        let entries = try JSONDecoder().decode([AGYPoolLease].self, from: Data(contentsOf: url))
+        guard entries.allSatisfy({
+            $0.pid > 1 && !$0.accountId.isEmpty && ($0.startSeconds == nil) == ($0.startMicroseconds == nil)
+                && ($0.startMicroseconds ?? 0) < 1_000_000
+        }), Set(entries.map(\.pid)).count == entries.count else { throw POSIXError(.EINVAL) }
+        return entries
+    }
+
+    private static func save(_ leases: [AGYPoolLease], to url: URL) throws {
+        try SystemOps.atomicReplace(path: url.path, data: JSONEncoder().encode(leases), mode: 0o600)
+    }
+
+    public static func loadLiveLeases(from url: URL = defaultFileURL) throws -> [AGYPoolLease] {
+        try read(url).filter { lease in
+            guard let info = processInfo(lease.pid) else {
+                if kill(lease.pid, 0) < 0 && errno == ESRCH { return false }
+                throw POSIXError(.EACCES)
+            }
+            guard info.pbi_status != 5 else { return false }
+            // A live legacy PID without a start identity is ambiguous. Wait for it to exit.
+            guard let sec = lease.startSeconds, let usec = lease.startMicroseconds, usec < 1_000_000 else {
+                throw POSIXError(.EBUSY)
+            }
+            return info.pbi_start_tvsec == sec && info.pbi_start_tvusec == usec
         }
     }
 
-    public static func activeCounts(
-        from fileURL: URL = defaultFileURL,
-        now: Int64 = Int64(Date().timeIntervalSince1970),
-        isAlive: (Int32) -> Bool = defaultIsProcessAlive
-    ) -> [String: Int] {
-        var counts: [String: Int] = [:]
-        for lease in loadLiveLeases(from: fileURL, now: now, isAlive: isAlive) {
-            counts[lease.accountId, default: 0] += 1
-        }
-        return counts
+    public static func activeCounts(from url: URL = defaultFileURL) throws -> [String: Int] {
+        try Dictionary(grouping: loadLiveLeases(from: url), by: \.accountId).mapValues(\.count)
     }
 
-    public static func register(
-        pid: Int32,
-        accountId: String,
-        in fileURL: URL = defaultFileURL,
-        now: Int64 = Int64(Date().timeIntervalSince1970),
-        isAlive: (Int32) -> Bool = defaultIsProcessAlive
-    ) {
-        var live = loadLiveLeases(from: fileURL, now: now, isAlive: isAlive).filter { $0.pid != pid }
-        live.append(AGYPoolLease(pid: pid, accountId: accountId, startedAt: now))
-        if let data = try? JSONEncoder().encode(live) {
-            try? SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
+    /// Mutations are serialized by the caller's credential lock.
+    public static func register(pid: Int32, accountId: String, in url: URL = defaultFileURL) throws {
+        guard pid > 1, !accountId.isEmpty, let info = processInfo(pid), info.pbi_status != 5 else { throw POSIXError(.ESRCH) }
+        var live = try loadLiveLeases(from: url).filter { $0.pid != pid }
+        live.append(AGYPoolLease(pid: pid, accountId: accountId, startedAt: Int64(Date().timeIntervalSince1970),
+                                 startSeconds: info.pbi_start_tvsec, startMicroseconds: info.pbi_start_tvusec))
+        try save(live, to: url)
+    }
+
+    public static func unregister(pid: Int32, in url: URL = defaultFileURL) throws {
+        try save(loadLiveLeases(from: url).filter { $0.pid != pid }, to: url)
+    }
+
+    // Compatibility for callers injecting a synthetic clock and process table, never used for real launches.
+    @discardableResult static func register(pid: Int32, accountId: String, in url: URL, now: Int64,
+                                           isAlive: (Int32) -> Bool) -> Result<Void, Error> {
+        Result {
+            var live = try read(url).filter { $0.pid != pid && isAlive($0.pid) }
+            if isAlive(pid) { live.append(AGYPoolLease(pid: pid, accountId: accountId, startedAt: now)) }
+            try save(live, to: url)
         }
     }
 
-    public static func unregister(
-        pid: Int32,
-        in fileURL: URL = defaultFileURL,
-        now: Int64 = Int64(Date().timeIntervalSince1970),
-        isAlive: (Int32) -> Bool = defaultIsProcessAlive
-    ) {
-        let remaining = loadLiveLeases(from: fileURL, now: now, isAlive: isAlive).filter { $0.pid != pid }
-        if remaining.isEmpty {
-            try? FileManager.default.removeItem(at: fileURL)
-        } else if let data = try? JSONEncoder().encode(remaining) {
-            try? SystemOps.atomicReplace(path: fileURL.path, data: data, mode: 0o600)
+    @discardableResult static func unregister(pid: Int32, in url: URL, now: Int64,
+                                             isAlive: (Int32) -> Bool) -> Result<Void, Error> {
+        Result { try save(read(url).filter { $0.pid != pid && isAlive($0.pid) }, to: url) }
+    }
+
+    static func activeCounts(from url: URL, now: Int64, isAlive: (Int32) -> Bool) -> [String: Int] {
+        do { return try Dictionary(grouping: read(url).filter { isAlive($0.pid) }, by: \.accountId).mapValues(\.count) }
+        catch {
+            // Legacy nonthrowing test seam only. Never used by a production selector.
+            fputs("agy-pool: unreadable synthetic lease table\n", stderr)
+            return [:]
         }
+    }
+}
+
+public extension AccountStore {
+    /// CLI supervisors cannot wait indefinitely on a suspended account writer while holding
+    /// the credential lock or a raw terminal. Use the same lock inode and checked decoder.
+    func loadForCLI(isCancelled: @escaping () -> Bool) throws -> AccountsDatabase {
+        let lock = try StoreLock(fileURL, timeout: 3, isCancelled: isCancelled)
+        defer { withExtendedLifetime(lock) {} }
+        var st = stat()
+        guard lstat(fileURL.path, &st) == 0 else {
+            if errno == ENOENT { return AccountsDatabase() }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard st.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EINVAL) }
+        return try JSONDecoder().decode(AccountsDatabase.self, from: Data(contentsOf: fileURL))
     }
 }
 
@@ -283,12 +333,50 @@ public enum AGYPoolRefresh {
         func snapshot() -> [ManagedAccount] { lock.withLock { completed } }
     }
 
+    /// Commit each OAuth response before doing anything else (including retrying quota).
+    public static func refreshToken(_ account: ManagedAccount, store: AccountStore, forced: Bool = false) async throws -> ManagedAccount {
+        try Task.checkCancellation()
+        let original = account.token
+        let token = try await GoogleAPIClient.refreshAccessToken(refreshToken: original.refreshToken)
+        let result = try store.updateTokenChecked(accountId: account.id, email: account.email, token: token,
+                                                 expectedRefreshToken: original.refreshToken,
+                                                 expectedAccessToken: forced && original.refreshToken == token.refreshToken ? original.accessToken : nil)
+        guard result.committedTokenIDs.contains(account.id),
+              let saved = result.database.accounts.first(where: { $0.id == account.id }),
+              !saved.token.isExpiredOrExpiringSoon else { throw POSIXError(.ESTALE) }
+        return saved
+    }
+
+    public static func probe(_ account: ManagedAccount, store: AccountStore) async throws -> ManagedAccount {
+        var current = account
+        if current.token.isExpiredOrExpiringSoon { current = try await refreshToken(current, store: store) }
+        try Task.checkCancellation()
+        let quota: AccountQuota
+        do {
+            quota = try await GoogleAPIClient.fetchQuota(accessToken: current.token.accessToken, preserving: current.quota)
+        } catch GoogleAPIError.unauthorized {
+            current = try await refreshToken(current, store: store, forced: true)
+            try Task.checkCancellation()
+            quota = try await GoogleAPIClient.fetchQuota(accessToken: current.token.accessToken, preserving: current.quota)
+        }
+        current.quota = quota
+        current.lastError = quota.isForbidden && !quota.needsVerification ? (quota.forbiddenReason ?? "Forbidden (403)") : nil
+        current.authResultAt = Int64(Date().timeIntervalSince1970)
+        current.lastErrorAt = current.lastError == nil ? nil : current.authResultAt
+        let result = try store.mergeExistingChecked([current], expectedRefreshTokens: [current.id: current.token.refreshToken])
+        guard result.committedTokenIDs.contains(current.id),
+              let saved = result.database.accounts.first(where: { $0.id == current.id }),
+              saved.quota?.refreshID == quota.refreshID else { throw POSIXError(.ESTALE) }
+        return saved
+    }
+
     public static func collect(
         _ accounts: [ManagedAccount],
         timeout: TimeInterval,
+        isCancelled: () -> Bool = { false },
         refresh: @escaping @Sendable (ManagedAccount) async -> ManagedAccount?
     ) -> [ManagedAccount] {
-        guard !accounts.isEmpty else { return [] }
+        guard !accounts.isEmpty, !isCancelled() else { return [] }
         let results = Results()
         let done = DispatchSemaphore(value: 0)
         let task = Task.detached(priority: .userInitiated) {
@@ -302,7 +390,10 @@ public enum AGYPoolRefresh {
                 }
             }
         }
-        if done.wait(timeout: .now() + timeout) == .timedOut { task.cancel() }
+        let deadline = DispatchTime.now() + timeout
+        while done.wait(timeout: min(deadline, .now() + .milliseconds(40))) == .timedOut {
+            if isCancelled() || DispatchTime.now() >= deadline { task.cancel(); break }
+        }
         return results.snapshot()
     }
 }
@@ -539,7 +630,8 @@ public enum AGYPoolSelector {
 
         // 1-based numeric index matching `agy-pool ls`
         let chosen: ManagedAccount
-        if let idx = Int(q), idx >= 1, idx <= sorted.count {
+        if q.allSatisfy(\.isNumber) {
+            guard let idx = Int(q), idx >= 1, idx <= sorted.count else { return .failure(.accountNotFound(q)) }
             chosen = sorted[idx - 1]
         } else if let exact = sorted.first(where: { $0.email.caseInsensitiveCompare(q) == .orderedSame }) {
             chosen = exact
@@ -561,7 +653,10 @@ public enum AGYPoolSelector {
             }
         }
 
-        // Validate health & model capability
+        return validate(chosen, modelHint: modelHint)
+    }
+
+    public static func validate(_ chosen: ManagedAccount, modelHint: String?) -> Result<ManagedAccount, AGYPoolError> {
         if chosen.isDisabled {
             return .failure(.accountUnhealthy(email: chosen.email, reason: "disabled in Open AGManager"))
         }

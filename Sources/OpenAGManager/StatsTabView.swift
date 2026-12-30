@@ -90,6 +90,16 @@ private struct TokenSegment: Identifiable {
     let color: Color
 }
 
+private func saturatedCount(_ a: Int, _ b: Int) -> Int {
+    let (sum, overflow) = a.addingReportingOverflow(b)
+    return overflow ? Int.max : sum
+}
+
+private func chartCount(_ value: Double) -> Int {
+    guard value.isFinite, value > 0 else { return 0 }
+    return Int(exactly: value.rounded()) ?? Int.max
+}
+
 struct StatsTabView: View {
     @ObservedObject var engine: StatsEngine
     var managedAccounts: [ManagedAccount] = []
@@ -313,7 +323,7 @@ struct StatsTabView: View {
                 Button {
                     onOpenProxy()
                 } label: {
-                    Label(isProxyRunning ? "View Local Proxy" : "Open Proxy & Start", systemImage: "network")
+                    Label(isProxyRunning ? "View Local Proxy" : "Open Proxy", systemImage: "network")
                 }
                 .buttonStyle(.borderedProminent)
                 .controlSize(.regular)
@@ -503,7 +513,8 @@ struct StatsTabView: View {
 
     private var tokenCompositionCard: some View {
         let segs = tokenSegments
-        let total = max(1, segs.reduce(0) { $0 + $1.tokens })
+        // Use a floating denominator so even several saturated counters fit in the bar.
+        let total = max(1, segs.reduce(0.0) { $0 + Double($1.tokens) })
         let protoParts: [String] = [
             summary.agyCLIRequests > 0 ? "agy CLI \(UsageAnalytics.formatCompactNumber(summary.agyCLIRequests))" : nil,
             summary.agyIDERequests > 0 ? "IDE \(UsageAnalytics.formatCompactNumber(summary.agyIDERequests))" : nil,
@@ -603,7 +614,8 @@ struct StatsTabView: View {
         var totals: [String: Int] = [:]
         for b in snapshot.timeBuckets {
             for s in b.modelSlices {
-                totals[s.modelName, default: 0] += s.tokens
+                // Core reserves "Other" for the tail; the slice ID matches topTimeSeriesModels.
+                totals[s.id] = saturatedCount(totals[s.id] ?? 0, s.tokens)
             }
         }
         return totals
@@ -730,7 +742,7 @@ struct StatsTabView: View {
         let hoveredMap: [String: Int] = {
             guard let h = hovered else { return [:] }
             var m: [String: Int] = [:]
-            for s in h.modelSlices { m[s.modelName] = s.tokens }
+            for s in h.modelSlices { m[s.id] = s.tokens }
             return m
         }()
 
@@ -857,7 +869,7 @@ struct StatsTabView: View {
         case .tokens:
             if tokenChartMode.isByModel && !snapshot.topTimeSeriesModels.isEmpty {
                 if let focused = activeFocusedModel {
-                    let slice = b.modelSlices.first(where: { $0.modelName == focused })
+                    let slice = b.modelSlices.first(where: { $0.id == focused })
                     let tok = slice?.tokens ?? 0
                     let req = slice?.requests ?? 0
                     let pctPart: String = b.totalTokens > 0
@@ -871,7 +883,7 @@ struct StatsTabView: View {
                     .prefix(2)
                     .map { s in
                         let pct = b.totalTokens > 0 ? UsageAnalytics.formatPercent(Double(s.tokens) / Double(b.totalTokens)) : "0%"
-                        return "\(s.modelName) \(pct)"
+                        return "\(s.id) \(pct)"
                     }
                     .joined(separator: " · ")
                 let detail = top2.isEmpty ? "\(b.requests) req" : top2
@@ -911,7 +923,7 @@ struct StatsTabView: View {
             allPts.reserveCapacity(buckets.count)
 
             for b in buckets {
-                let tok = b.modelSlices.first(where: { $0.modelName == name })?.tokens ?? 0
+                let tok = b.modelSlices.first(where: { $0.id == name })?.tokens ?? 0
                 let val = Double(tok)
                 maxVal = max(maxVal, val)
                 let pt = CurveModelPoint(
@@ -983,7 +995,7 @@ struct StatsTabView: View {
             let xMid = b.bucketStart.addingTimeInterval(dur * 0.5)
 
             var sliceLookup: [String: Int] = [:]
-            for s in b.modelSlices { sliceLookup[s.modelName] = s.tokens }
+            for s in b.modelSlices { sliceLookup[s.id] = s.tokens }
 
             let activeModels = modelOrder.filter { (sliceLookup[$0] ?? 0) > 0 }
             guard !activeModels.isEmpty else { continue }
@@ -1022,7 +1034,7 @@ struct StatsTabView: View {
             let totalTok = focused.map { sliceLookup[$0] ?? 0 } ?? b.totalTokens
             let baseLbl: String
             if normalizeModelShare && focused != nil {
-                baseLbl = "\(Int(running.rounded()))%"
+                baseLbl = "\(chartCount(running))%"
             } else {
                 baseLbl = UsageAnalytics.formatCompactNumber(totalTok)
             }
@@ -1090,7 +1102,7 @@ struct StatsTabView: View {
             : nil
         let latencyValid = (metric == .latency) ? buckets.filter { $0.avgTTFTMs != nil } : []
         let speedValid = (metric == .speed) ? buckets.filter { $0.avgTokensPerSec != nil } : []
-        let latencyCeiling = max(100, Int(Double(latencyValid.compactMap(\.avgTTFTMs).max() ?? 100) * 1.18))
+        let latencyCeiling = max(100, Double(latencyValid.compactMap(\.avgTTFTMs).max() ?? 100) * 1.18)
         let speedCeiling = max(10.0, (speedValid.compactMap(\.avgTokensPerSec).max() ?? 10.0) * 1.18)
 
         let baseChart = Chart {
@@ -1490,12 +1502,12 @@ struct StatsTabView: View {
                             .foregroundStyle(.secondary)
                     } else if isTerracesMode && normalizeModelShare, let dbl = value.as(Double.self) {
                         if dbl <= 100.5 {
-                            Text("\(Int(dbl.rounded()))%")
+                            Text("\(chartCount(dbl))%")
                                 .font(.system(size: 10, design: .monospaced))
                                 .foregroundStyle(.secondary)
                         }
                     } else if let dbl = value.as(Double.self) {
-                        Text(formatYAxis(Int(dbl.rounded())))
+                        Text(formatYAxis(chartCount(dbl)))
                             .font(.system(size: 10, design: .monospaced))
                             .foregroundStyle(.secondary)
                     } else if let num = value.as(Int.self) {
@@ -1863,7 +1875,7 @@ struct StatsTabView: View {
                 Label("Reasoning Effort", systemImage: "brain.head.profile")
                     .font(.system(size: 12.5, weight: .semibold))
                 Spacer()
-                Text("\(snapshot.efforts.reduce(0) { $0 + $1.requests }) tagged")
+                Text("\(snapshot.efforts.reduce(0) { saturatedCount($0, $1.requests) }) tagged")
                     .font(.system(size: 10.5))
                     .foregroundStyle(.secondary)
             }
@@ -2645,7 +2657,7 @@ struct StatsTabView: View {
                         let cacheRatio: Double? = (ev.cacheReadTokens > 0 && ev.inputTokens > 0)
                             ? min(1.0, Double(ev.cacheReadTokens) / Double(ev.inputTokens))
                             : nil
-                        let timingMs = ev.ttftMs ?? (ev.durationMs > 0 ? ev.durationMs : nil)
+                        let timingMs = ev.ttftMs
                         let cleanedError = ev.error?
                             .replacingOccurrences(of: "\n", with: " ")
                             .replacingOccurrences(of: "  ", with: " ")
@@ -2892,7 +2904,7 @@ struct StatsTabView: View {
         if lower.contains("openrouter") { return .pink }
         let palette: [Color] = [.blue, .pink, .teal, .yellow, .indigo]
         let hash = lower.unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
-        return palette[abs(hash) % palette.count]
+        return palette[Int(hash.magnitude % UInt(palette.count))]
     }
 
     private func colorForEffort(_ level: String) -> Color {
@@ -2964,7 +2976,7 @@ struct StatsTabView: View {
                 usedKeys.insert(unused.key)
             } else {
                 let hash = name.lowercased().unicodeScalars.reduce(0) { ($0 &* 31) &+ Int($1.value) }
-                map[name] = slotPalette[abs(hash) % slotPalette.count].color
+                map[name] = slotPalette[Int(hash.magnitude % UInt(slotPalette.count))].color
             }
         }
         return map
@@ -2991,7 +3003,7 @@ struct StatsTabView: View {
             panel.allowedContentTypes = [.json]
         }
         if panel.runModal() == .OK, let url = panel.url {
-            engine.export(to: url, format: format)
+            engine.export(to: url, format: format, background: true)
         }
     }
 }

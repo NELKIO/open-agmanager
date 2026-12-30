@@ -64,6 +64,27 @@ public struct CustomAPIProvider: Codable, Equatable, Identifiable, Sendable {
         return s
     }
 
+    private var baseComponents: URLComponents? {
+        guard let parts = URLComponents(string: normalizedBaseURL),
+              ["http", "https"].contains(parts.scheme?.lowercased() ?? ""),
+              parts.host?.isEmpty == false, parts.url != nil else { return nil }
+        return parts
+    }
+
+    public var isValidBaseURL: Bool {
+        guard let parts = baseComponents else { return false }
+        return parts.user == nil && parts.password == nil && parts.query == nil && parts.fragment == nil
+    }
+
+    public var sanitizedDisplayURL: String {
+        guard var parts = baseComponents else { return "Invalid URL" }
+        parts.user = nil
+        parts.password = nil
+        parts.query = nil
+        parts.fragment = nil
+        return parts.string ?? "Invalid URL"
+    }
+
     /// All deduplicated model IDs configured for this provider (`defaultModel` first, followed by `models`).
     public var allConfiguredModels: [String] {
         var out: [String] = []
@@ -104,9 +125,7 @@ public struct CustomAPIProvider: Codable, Equatable, Identifiable, Sendable {
     public func fetchAvailableModels(timeout: TimeInterval = 15) async throws -> [String] {
         let base = normalizedBaseURL
         let urlStr = base.hasSuffix("/v1") ? "\(base)/models" : "\(base)/v1/models"
-        guard let url = URL(string: urlStr) else {
-            throw NSError(domain: "OpenAGManager", code: 1, userInfo: [NSLocalizedDescriptionKey: "Invalid base URL: \(base)"])
-        }
+        guard isValidBaseURL, let url = URL(string: urlStr) else { throw URLError(.badURL) }
         var req = URLRequest(url: url, timeoutInterval: timeout)
         req.httpMethod = "GET"
         applyAuthHeaders(to: &req)
@@ -253,6 +272,18 @@ public struct ProxyConfig: Codable, Equatable, Sendable {
         self.sessionLoadBalancing = try c.decodeIfPresent(Bool.self, forKey: .sessionLoadBalancing) ?? true
         self.providers = try c.decodeIfPresent([CustomAPIProvider].self, forKey: .providers) ?? []
         self.modelRoutes = try c.decodeIfPresent([ModelRouteRule].self, forKey: .modelRoutes) ?? []
+    }
+
+    public var hasValidAuthentication: Bool {
+        let key = apiKey.trimmingCharacters(in: .whitespacesAndNewlines)
+        return !requireAuth || (!key.isEmpty && key != "sk-openag-local")
+    }
+
+    public func validate() throws {
+        guard hasValidAuthentication else {
+            throw NSError(domain: "OpenAGManager", code: 401, userInfo: [NSLocalizedDescriptionKey: "Proxy authentication requires a nonempty, non-default API key."])
+        }
+        guard providers.allSatisfy(\.isValidBaseURL) else { throw URLError(.badURL) }
     }
 
     public static func normalizeDefaultAntigravityModel(_ raw: String) -> String {
@@ -630,16 +661,26 @@ public final class ProxyConfigStore: Sendable {
     }
 
     public func load() -> ProxyConfig {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
-        guard let data = try? Data(contentsOf: fileURL),
-              let cfg = try? JSONDecoder().decode(ProxyConfig.self, from: data) else {
-            return ProxyConfig()
+        // Legacy callers must not auto-start with authentication accidentally disabled.
+        (try? loadChecked()) ?? ProxyConfig(apiKey: "", requireAuth: true, antigravityEnabled: false, codexEnabled: false)
+    }
+
+    public func loadChecked() throws -> ProxyConfig {
+        try Self.ioLock.withLock {
+            var info = stat()
+            guard lstat(fileURL.path, &info) == 0 else {
+                if errno == ENOENT { return ProxyConfig() }
+                throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+            }
+            guard info.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EINVAL) }
+            let config = try JSONDecoder().decode(ProxyConfig.self, from: Data(contentsOf: fileURL))
+            try config.validate()
+            return config
         }
-        return cfg
     }
 
     public func save(_ config: ProxyConfig) throws {
+        try config.validate()
         Self.ioLock.lock()
         defer { Self.ioLock.unlock() }
         let enc = JSONEncoder()
@@ -698,6 +739,8 @@ public enum ClientConfigHelper {
         let locks = try claudeLocks(settingsURL, switchEnvURL)
         defer { withExtendedLifetime(locks) {} }
         let settings = try existingConfig(settingsURL)
+        let editScript = FileManager.default.fileExists(atPath: switchEnvURL.path)
+        if editScript { try backupScript(switchEnvURL) }
         try saveBackup(settings?.0, for: settingsURL)
         var root = settings?.1 ?? [:]
 
@@ -743,7 +786,7 @@ public enum ClientConfigHelper {
         try writeJSONAtomic(root, to: settingsURL)
 
         // Sync ~/.claude/provider-switch/env.sh if user has Claude Switch sourced from .zshrc
-        if FileManager.default.fileExists(atPath: switchEnvURL.path) {
+        if editScript {
             let lines = [
                 "# Managed by Open AGManager Proxy",
                 "unset " + managedClaudeEnvKeys.joined(separator: " "),
@@ -767,8 +810,9 @@ public enum ClientConfigHelper {
         let locks = try claudeLocks(settingsURL, switchEnvURL)
         defer { withExtendedLifetime(locks) {} }
         let settings = try existingConfig(settingsURL)
+        let script = try scriptBackup(for: switchEnvURL)
+        let backup = try backupConfig(for: settingsURL)
         if var root = settings?.1 {
-            let backup = backupConfig(for: settingsURL)
             var env = root["env"] as? [String: Any] ?? [:]
             let original = backup["env"] as? [String: Any]
             for key in managedClaudeEnvKeys { env[key] = original?[key] }
@@ -778,12 +822,13 @@ public enum ClientConfigHelper {
             try writeJSONAtomic(root, to: settingsURL)
         }
 
-        if FileManager.default.fileExists(atPath: switchEnvURL.path) {
-            let content = "# Cleared by Open AGManager (Claude Pro default)\nunset " + managedClaudeEnvKeys.joined(separator: " ") + "\n"
+        if let script {
             try withRollback(of: settingsURL, snapshot: settings?.0) {
-                try writeDataAtomic(Data(content.utf8), to: switchEnvURL)
+                try SystemOps.atomicReplace(path: switchEnvURL.path, data: script.bytes, mode: script.mode)
             }
+            try retireBackup(for: switchEnvURL)
         }
+        try retireBackup(for: settingsURL)
     }
 
     // MARK: - OpenCode (~/.config/opencode/opencode.json)
@@ -811,6 +856,7 @@ public enum ClientConfigHelper {
         defaultModel: String,
         models: [CatalogModel],
         preserveExistingModel: Bool = false,
+        preserveExternalDefault: Bool? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         let dir = homeDirectory.appendingPathComponent(".config/opencode", isDirectory: true)
@@ -855,6 +901,10 @@ public enum ClientConfigHelper {
             "models": modelsDict
         ]
         root["provider"] = providers
+        if preserveExternalDefault ?? preserveExistingModel, (root["model"] as? String)?.hasPrefix("openag/") != true {
+            try writeJSONAtomic(root, to: configURL)
+            return
+        }
         if var existingEnabled = root["enabled_providers"] as? [String] {
             if !existingEnabled.contains("openag") {
                 existingEnabled.append("openag")
@@ -874,8 +924,8 @@ public enum ClientConfigHelper {
         let configURL = homeDirectory.appendingPathComponent(".config/opencode/opencode.json")
         let lock = try clientConfigLock(for: configURL)
         defer { withExtendedLifetime(lock) {} }
-        guard var root = try existingConfig(configURL)?.1 else { return }
-        let backup = backupConfig(for: configURL)
+        let backup = try backupConfig(for: configURL)
+        guard var root = try existingConfig(configURL)?.1 else { return try retireBackup(for: configURL) }
         if var providers = root["provider"] as? [String: Any] {
             providers["openag"] = (backup["provider"] as? [String: Any])?["openag"]
             if providers.isEmpty {
@@ -893,6 +943,7 @@ public enum ClientConfigHelper {
             root["model"] = backup["model"]
         }
         try writeJSONAtomic(root, to: configURL)
+        try retireBackup(for: configURL)
     }
 
     // MARK: - Pi (~/.pi/agent/models.json + ~/.pi/agent/settings.json)
@@ -919,6 +970,7 @@ public enum ClientConfigHelper {
         defaultModel: String,
         models: [CatalogModel],
         preserveExistingModel: Bool = false,
+        preserveExternalDefault: Bool? = nil,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
         let dir = homeDirectory.appendingPathComponent(".pi/agent", isDirectory: true)
@@ -979,6 +1031,8 @@ public enum ClientConfigHelper {
         modelsRoot["providers"] = providers
         try writeJSONAtomic(modelsRoot, to: modelsURL)
 
+        if preserveExternalDefault ?? preserveExistingModel, settingsRoot["defaultProvider"] as? String != "openag" { return }
+
         // 2. Update ~/.pi/agent/settings.json defaultProvider / defaultModel / enabledModels (merging existing entries)
         settingsRoot["defaultProvider"] = "openag"
         settingsRoot["defaultModel"] = effectiveModel
@@ -1005,9 +1059,11 @@ public enum ClientConfigHelper {
         defer { withExtendedLifetime(locks) {} }
         let models = try existingConfig(modelsURL)
         let settings = try existingConfig(settingsURL)
+        let modelBackup = try backupConfig(for: modelsURL)
+        let settingsBackup = try backupConfig(for: settingsURL)
         var changedModels = false
         if var root = models?.1, var providers = root["providers"] as? [String: Any], providers["openag"] != nil {
-            let backup = backupConfig(for: modelsURL)
+            let backup = modelBackup
             providers["openag"] = (backup["providers"] as? [String: Any])?["openag"]
             changedModels = true
             if providers.isEmpty && root.count == 1 && backup.isEmpty {
@@ -1019,7 +1075,7 @@ public enum ClientConfigHelper {
         }
 
         if var root = settings?.1 {
-            let backup = backupConfig(for: settingsURL)
+            let backup = settingsBackup
             if (root["defaultProvider"] as? String) == "openag" {
                 root["defaultProvider"] = backup["defaultProvider"]
                 root["defaultModel"] = backup["defaultModel"]
@@ -1033,6 +1089,8 @@ public enum ClientConfigHelper {
                 try writeJSONAtomic(root, to: settingsURL)
             }
         }
+        try retireBackup(for: modelsURL)
+        try retireBackup(for: settingsURL)
     }
 
     public static func openCodeConfigSnippet(baseURL: String, apiKey: String, defaultModel: String) -> String {
@@ -1177,13 +1235,38 @@ public enum ClientConfigHelper {
 
     private static func saveBackup(_ data: Data?, for url: URL) throws {
         let backup = backupURL(for: url)
-        guard !FileManager.default.fileExists(atPath: backup.path) else { return }
+        guard try existingConfig(backup) == nil else { return }
         // Record an absent config too, so a second apply never backs up our own proxy values.
         try writeDataAtomic(data ?? Data("{}".utf8), to: backup)
     }
 
-    private static func backupConfig(for url: URL) -> [String: Any] {
-        (try? existingConfig(backupURL(for: url))?.1) ?? [:]
+    private static func backupConfig(for url: URL) throws -> [String: Any] {
+        try existingConfig(backupURL(for: url))?.1 ?? [:]
+    }
+
+    private static func retireBackup(for url: URL) throws {
+        do { try FileManager.default.removeItem(at: backupURL(for: url)) }
+        catch CocoaError.fileNoSuchFile { return }
+    }
+
+    private struct ScriptBackup: Codable {
+        let bytes: Data
+        let mode: mode_t
+    }
+
+    private static func scriptBackup(for url: URL) throws -> ScriptBackup? {
+        guard let data = try existingFile(backupURL(for: url)) else { return nil }
+        let snapshot = try JSONDecoder().decode(ScriptBackup.self, from: data)
+        guard snapshot.mode <= 0o7777 else { throw CocoaError(.fileReadCorruptFile) }
+        return snapshot
+    }
+
+    private static func backupScript(_ url: URL) throws {
+        guard try scriptBackup(for: url) == nil else { return }
+        var info = stat()
+        guard lstat(url.path, &info) == 0, info.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EINVAL) }
+        let original = try ScriptBackup(bytes: Data(contentsOf: url), mode: info.st_mode & 0o7777)
+        try writeDataAtomic(JSONEncoder().encode(original), to: backupURL(for: url))
     }
 
     private static func withRollback(of url: URL, snapshot: Data?, changed: Bool = true, _ writeSecond: () throws -> Void) throws {
@@ -1199,10 +1282,18 @@ public enum ClientConfigHelper {
         }
     }
 
+    private static func existingFile(_ url: URL) throws -> Data? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EINVAL) }
+        return try Data(contentsOf: url)
+    }
+
     private static func existingConfig(_ url: URL) throws -> (Data, [String: Any])? {
-        let data: Data
-        do { data = try Data(contentsOf: url) }
-        catch CocoaError.fileReadNoSuchFile { return nil }
+        guard let data = try existingFile(url) else { return nil }
         guard let root = try JSONSerialization.jsonObject(with: data) as? [String: Any] else {
             throw CocoaError(.fileReadCorruptFile)
         }

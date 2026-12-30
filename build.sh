@@ -15,7 +15,7 @@ package_app() {
     local pty_src="${3:-}"
     local pool_src="${4:-}"
 
-    rm -rf "$out_app"
+    [[ ! -e "$out_app" && ! -L "$out_app" ]] || { echo "Refusing to overwrite $out_app" >&2; return 1; }
     mkdir -p "$out_app/Contents/MacOS" "$out_app/Contents/Resources" "$out_app/Contents/Helpers"
 
     cp "$bin_src" "$out_app/Contents/MacOS/$BIN_NAME"
@@ -72,7 +72,7 @@ package_app() {
 EOF
 
     codesign --force --deep --sign - "$out_app"
-    codesign -vv --strict "$out_app"
+    codesign --verify --deep --strict --verbose=2 "$out_app"
 }
 
 if [[ "${1:-}" == "--release-archives" ]]; then
@@ -157,11 +157,44 @@ if [[ ! -f "$SCRIPT_DIR/icon.icns" && -f "$APP_PATH/Contents/Resources/icon.icns
     cp "$APP_PATH/Contents/Resources/icon.icns" "$SCRIPT_DIR/icon.icns"
 fi
 
-echo "[*] Packaging $APP_PATH..."
-package_app "$BUILT_BIN" "$APP_PATH" "$BUILT_PTY" "$BUILT_POOL"
-
+pool_link="$HOME/.local/bin/agy-pool"
+pool_target="$APP_PATH/Contents/Helpers/agy-pool"
 mkdir -p "$HOME/.local/bin"
-ln -sf "$APP_PATH/Contents/Helpers/agy-pool" "$HOME/.local/bin/agy-pool"
+if [[ -L "$pool_link" ]]; then
+    [[ "$(readlink "$pool_link")" == "$pool_target" ]] || { echo "Refusing to replace unrelated $pool_link" >&2; exit 1; }
+elif [[ -e "$pool_link" ]]; then
+    echo "Refusing to overwrite $pool_link" >&2
+    exit 1
+fi
+
+# Same filesystem as the destination. Nothing touches the running installation until
+# the complete bundle (including both helpers) has passed signature verification.
+staging="$(mktemp -d "$(dirname "$APP_PATH")/.openag-install.XXXXXXXX")"
+trap 'rm -rf -- "$staging"' EXIT
+staged_app="$staging/Open AGManager.app"
+echo "[*] Packaging $staged_app..."
+package_app "$BUILT_BIN" "$staged_app" "$BUILT_PTY" "$BUILT_POOL"
+[[ -x "$staged_app/Contents/Helpers/agy-pty" && -x "$staged_app/Contents/Helpers/agy-pool" ]]
+if [[ -L "$APP_PATH" || ( -e "$APP_PATH" && ! -d "$APP_PATH" ) ]]; then
+    echo "Refusing to replace non-bundle $APP_PATH" >&2
+    exit 1
+fi
+# RENAME_SWAP leaves the rollback bundle at staged_app until the atomic exchange
+# completes. RENAME_EXCL protects first installation against a concurrent creator.
+/usr/bin/swift - "$staged_app" "$APP_PATH" "$pool_link" "$pool_target" <<'SWIFT'
+import Darwin
+let args = CommandLine.arguments
+let source = args[1], destination = args[2], link = args[3], target = args[4]
+var st = stat()
+let present = lstat(destination, &st) == 0
+if !present && errno != ENOENT { perror("lstat"); exit(1) }
+if present && st.st_mode & S_IFMT != S_IFDIR { exit(1) }
+if lstat(link, &st) != 0 {
+    guard errno == ENOENT, symlink(target, link) == 0 else { perror("symlink"); exit(1) }
+}
+let flags = UInt32(present ? RENAME_SWAP : RENAME_EXCL)
+if renamex_np(source, destination, flags) != 0 { perror("install bundle"); exit(1) }
+SWIFT
 
 echo "[+] Done! Bundle size:"
 du -sh "$APP_PATH"

@@ -151,17 +151,10 @@ public enum CLICredentialStore {
         let oauthFile = geminiDir.appendingPathComponent("oauth_creds.json").path
 
         // ~/.gemini/google_accounts.json
-        let accountsDict: [String: Any] = [
-            "active": account.email,
-            "old": []
-        ]
-        let accountsData = try JSONSerialization.data(withJSONObject: accountsDict, options: [.prettyPrinted, .sortedKeys])
         let accountsFile = geminiDir.appendingPathComponent("google_accounts.json").path
 
         // Snapshot all destinations before touching any. Publish the PTY-watched file last.
-        let updates = [(accountsFile, accountsData), (oauthFile, oauthData), (cliFile, Data(payloadStr.utf8))]
-        let originals: [(Data, mode_t)?] = try updates.map { update in
-            let path = update.0
+        let originals: [(Data, mode_t)?] = try [accountsFile, oauthFile, cliFile].map { path in
             var info = stat()
             if lstat(path, &info) != 0 {
                 if errno == ENOENT { return nil }
@@ -170,6 +163,25 @@ public enum CLICredentialStore {
             guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
             return (try Data(contentsOf: URL(fileURLWithPath: path)), info.st_mode & 0o777)
         }
+        var accounts: [String: Any] = [:]
+        if let (bytes, _) = originals[0] {
+            guard let object = try JSONSerialization.jsonObject(with: bytes) as? [String: Any],
+                  object["old"] == nil || object["old"] is [String],
+                  object["active"] == nil || object["active"] is String || object["active"] is NSNull else {
+                throw CLICredentialError.invalidPayload("Cannot preserve google_accounts.json")
+            }
+            accounts = object
+        }
+        var history = accounts["old"] as? [String] ?? []
+        if let prior = accounts["active"] as? String { history.append(prior) }
+        var seen: Set<String> = [account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()]
+        accounts["old"] = history.filter {
+            let key = $0.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
+            return !key.isEmpty && seen.insert(key).inserted
+        }
+        accounts["active"] = account.email
+        let accountsData = try JSONSerialization.data(withJSONObject: accounts, options: [.prettyPrinted, .sortedKeys])
+        let updates = [(accountsFile, accountsData), (oauthFile, oauthData), (cliFile, Data(payloadStr.utf8))]
         var written = 0
         do {
             for (path, data) in updates {
@@ -319,7 +331,11 @@ public enum CLICredentialStore {
     /// Returns nil only for a missing item. Canonicalizes valid plain-JSON/non-canonical base64 credentials
     /// so rollback via `security -i` stays safe without wedging switches.
     public static func snapshotKeychainSecret() throws -> String? {
-        guard let raw = try readKeychainValue() else { return nil }
+        try restorableSecret(readKeychainValue())
+    }
+
+    static func restorableSecret(_ value: String?) throws -> String? {
+        guard let raw = value else { return nil }
         if (try? validatedUpdateCommand(for: raw)) != nil {
             return raw
         }
@@ -374,32 +390,116 @@ public enum CLICredentialStore {
     }
 
     /// Explicit switches only. Temporary pool handshakes must not advance this generation.
-    public struct GlobalOwner: Codable, Sendable {
+    public struct GlobalOwner: Codable, Equatable, Sendable {
         public let generation: UInt64
         public let email: String?
         public let refreshToken: String
         public let updatedAt: Int64
     }
 
-    private static var globalOwnerURL: URL {
-        SystemOps.appSupportDirectory.appendingPathComponent("cli_global_owner.json")
+    public struct GlobalSnapshot: Equatable, Sendable {
+        public let credential: CLICredentialSnapshot?
+        public let keychainPresent: Bool
+        public let owner: GlobalOwner?
+        public let tokenFile: CLICredentialSnapshot?
+        public var generation: UInt64? { owner?.generation }
+    }
+
+    private static func usesKeychain(_ home: URL) -> Bool {
+        home.standardizedFileURL.path == FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path
+    }
+
+    private static func ownerURL(_ home: URL) -> URL {
+        let directory = usesKeychain(home) ? SystemOps.appSupportDirectory : home.appendingPathComponent(".gemini")
+        return directory.appendingPathComponent("cli_global_owner.json")
+    }
+
+    private static func tokenURL(_ home: URL) -> URL {
+        home.appendingPathComponent(".gemini/antigravity-cli/antigravity-oauth-token")
+    }
+
+    private static func readFile(_ url: URL) throws -> Data? {
+        var info = stat()
+        guard lstat(url.path, &info) == 0 else {
+            if errno == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
+        return try Data(contentsOf: url)
+    }
+
+    private static func credential(from data: Data) throws -> CLICredentialSnapshot {
+        guard let json = String(data: data, encoding: .utf8) else { throw CLICredentialError.invalidPayload("Invalid UTF-8") }
+        return try parseCredentialPayload(json)
     }
 
     /// Caller holds `withKeychainLock`. Only a missing file means no recorded owner.
-    public static func readGlobalOwnerLocked() throws -> GlobalOwner? {
-        do {
-            return try JSONDecoder().decode(GlobalOwner.self, from: Data(contentsOf: globalOwnerURL))
-        } catch CocoaError.fileReadNoSuchFile {
-            return nil
+    public static func readGlobalOwnerLocked(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> GlobalOwner? {
+        guard let data = try readFile(ownerURL(homeDirectory)) else { return nil }
+        let owner = try JSONDecoder().decode(GlobalOwner.self, from: data)
+        guard !owner.refreshToken.isEmpty else { throw CLICredentialError.invalidPayload("Missing global owner credential") }
+        return owner
+    }
+
+    @discardableResult
+    private static func recordGlobalOwnerLocked(email: String?, refreshToken: String, home: URL) throws -> GlobalOwner {
+        let generation = try readGlobalOwnerLocked(homeDirectory: home)?.generation ?? 0
+        guard generation < UInt64.max else { throw POSIXError(.EOVERFLOW) }
+        let owner = GlobalOwner(generation: generation + 1, email: email,
+                                refreshToken: refreshToken, updatedAt: Int64(Date().timeIntervalSince1970))
+        try SystemOps.atomicReplace(path: ownerURL(home).path, data: JSONEncoder().encode(owner), mode: 0o600)
+        return owner
+    }
+
+    private static func snapshotLocked(home: URL, original: String?) throws -> GlobalSnapshot {
+        let file = try readFile(tokenURL(home)).map(credential(from:))
+        let current = try original.map { try parseCredentialPayload(decodeGoKeyringValue($0)) }
+            ?? file ?? readFile(home.appendingPathComponent(".gemini/oauth_creds.json")).map(credential(from:))
+        return GlobalSnapshot(credential: current, keychainPresent: original != nil,
+                              owner: try readGlobalOwnerLocked(homeDirectory: home), tokenFile: file)
+    }
+
+    public static func globalSnapshotLocked(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> GlobalSnapshot {
+        try snapshotLocked(home: homeDirectory, original: usesKeychain(homeDirectory) ? snapshotKeychainSecret() : nil)
+    }
+
+    public static func globalSnapshot(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+                                      timeout: TimeInterval? = nil, isCancelled: (() -> Bool)? = { Task.isCancelled }) throws -> GlobalSnapshot {
+        try withKeychainLock(timeout: timeout, isCancelled: isCancelled, homeDirectory: homeDirectory) {
+            try globalSnapshotLocked(homeDirectory: homeDirectory)
         }
     }
 
-    private static func recordGlobalOwnerLocked(_ account: ManagedAccount) throws {
-        let generation = try readGlobalOwnerLocked()?.generation ?? 0
-        guard generation < UInt64.max else { throw POSIXError(.EOVERFLOW) }
-        let owner = GlobalOwner(generation: generation + 1, email: account.email,
-                                refreshToken: account.token.refreshToken, updatedAt: Int64(Date().timeIntervalSince1970))
-        try SystemOps.atomicReplace(path: globalOwnerURL.path, data: JSONEncoder().encode(owner), mode: 0o600)
+    /// Before staging any lease, establish an owner once. Ambiguous or leased baselines fail closed.
+    public static func establishBaselineOwnerLocked(leasedRefreshTokens: Set<String>,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> GlobalOwner {
+        if let owner = try readGlobalOwnerLocked(homeDirectory: homeDirectory) { return owner }
+        let snapshot = try globalSnapshotLocked(homeDirectory: homeDirectory)
+        guard let current = snapshot.credential, !leasedRefreshTokens.contains(current.refreshToken),
+              snapshot.tokenFile == nil || snapshot.tokenFile?.refreshToken == current.refreshToken else {
+            throw CLICredentialError.securityFailed("Cannot verify an unleased CLI owner")
+        }
+        return try recordGlobalOwnerLocked(email: current.email, refreshToken: current.refreshToken, home: homeDirectory)
+    }
+
+    /// Check the watched file alone, never falling back to Keychain or oauth_creds.json.
+    public static func tokenFileCredentialLocked(homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> CLICredentialSnapshot? {
+        try readFile(tokenURL(homeDirectory)).map(credential(from:))
+    }
+
+    /// Caller holds the credential lock. A missing file may indicate logout; never recreate it.
+    @discardableResult
+    public static func restoreTokenFileIfOwnedLocked(by leasedRefreshToken: String, original: Data?, expectedOwner: GlobalOwner,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser) throws -> Bool {
+        let url = tokenURL(homeDirectory)
+        guard leasedRefreshToken != expectedOwner.refreshToken,
+              try readGlobalOwnerLocked(homeDirectory: homeDirectory) == expectedOwner,
+              let current = try readFile(url), try credential(from: current).refreshToken == leasedRefreshToken else { return false }
+        if let original, try credential(from: original).refreshToken != expectedOwner.refreshToken { return false }
+        guard try readFile(url) == current else { return false }
+        if let original { try SystemOps.atomicReplace(path: url.path, data: original, mode: 0o600) }
+        else { try FileManager.default.removeItem(at: url) }
+        return true
     }
 
     public static var keychainLockFileURL: URL {
@@ -409,8 +509,14 @@ public enum CLICredentialStore {
     /// Serializes macOS Keychain updates and transient `agy-pool` startup handshakes across all processes
     /// (`Open AGManager` GUI, `agy-pty`, and concurrent `agy-pool` invocations).
     public static func withKeychainLock<T>(_ body: () throws -> T) throws -> T {
+        try withKeychainLock(timeout: nil, isCancelled: nil, body)
+    }
+
+    public static func withKeychainLock<T>(timeout: TimeInterval?, isCancelled: (() -> Bool)? = { Task.isCancelled },
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser, _ body: () throws -> T) throws -> T {
         // StoreLock appends .lock; retain the same lock inode as older clients.
-        let lock = try StoreLock(keychainLockFileURL.deletingPathExtension())
+        let url = usesKeychain(homeDirectory) ? keychainLockFileURL : homeDirectory.appendingPathComponent(".gemini/.agy-pool-auth.lock")
+        let lock = try StoreLock(url.deletingPathExtension(), timeout: timeout, isCancelled: isCancelled)
         return try withExtendedLifetime(lock) { try body() }
     }
 
@@ -418,23 +524,34 @@ public enum CLICredentialStore {
         _ account: ManagedAccount,
         homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser
     ) throws {
-        if homeDirectory.standardizedFileURL.path != FileManager.default.homeDirectoryForCurrentUser.standardizedFileURL.path {
-            try syncLocalFiles(account: account, homeDirectory: homeDirectory)
-            return
-        }
-        try withKeychainLock {
-            let original: String?
-            do {
-                original = try snapshotKeychainSecret()
-            } catch CLICredentialError.invalidPayload {
-                // Corrupt/unparseable pre-existing Keychain value: allow explicit switch to overwrite cleanly.
-                original = nil
-            }
+        _ = try switchIfUnchanged(account, expected: nil, homeDirectory: homeDirectory, timeout: nil, isCancelled: nil)
+    }
+
+    /// Returns false on an intervening login, logout, token change or owner-generation change.
+    public static func switchActiveCLIAccount(_ account: ManagedAccount, expected: GlobalSnapshot,
+        homeDirectory: URL = FileManager.default.homeDirectoryForCurrentUser,
+        timeout: TimeInterval? = nil, isCancelled: (() -> Bool)? = { Task.isCancelled }) throws -> Bool {
+        try switchIfUnchanged(account, expected: expected, homeDirectory: homeDirectory, timeout: timeout, isCancelled: isCancelled)
+    }
+
+    private static func switchIfUnchanged(_ account: ManagedAccount, expected: GlobalSnapshot?, homeDirectory: URL,
+        timeout: TimeInterval?, isCancelled: (() -> Bool)?) throws -> Bool {
+        try withKeychainLock(timeout: timeout, isCancelled: isCancelled, homeDirectory: homeDirectory) {
+            // nil means missing only. Unrecognized or unreadable secrets throw before ANY write.
+            let useKeychain = usesKeychain(homeDirectory)
+            let original = useKeychain ? try snapshotKeychainSecret() : nil
+            if let expected, try snapshotLocked(home: homeDirectory, original: original) != expected { return false }
+            if isCancelled?() == true { throw CancellationError() }
+            guard !account.token.refreshToken.isEmpty else { throw CLICredentialError.invalidPayload("Missing refresh token") }
             try syncLocalFiles(account: account, homeDirectory: homeDirectory) { payload in
+                guard useKeychain else {
+                    try recordGlobalOwnerLocked(email: account.email, refreshToken: account.token.refreshToken, home: homeDirectory)
+                    return
+                }
                 let staged = encodeGoKeyringValue(payload)
                 do {
                     try writeKeychainOnly(encodedValue: staged)
-                    try recordGlobalOwnerLocked(account)
+                    try recordGlobalOwnerLocked(email: account.email, refreshToken: account.token.refreshToken, home: homeDirectory)
                 } catch {
                     do {
                         let current = try readKeychainValue()
@@ -449,6 +566,7 @@ public enum CLICredentialStore {
                     throw error
                 }
             }
+            return true
         }
     }
 }

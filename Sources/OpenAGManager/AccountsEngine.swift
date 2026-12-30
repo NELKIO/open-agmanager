@@ -2,6 +2,25 @@ import Foundation
 import AppKit
 import OpenAGCore
 
+// Both sign-in flows use the same serialized listener lifecycle, including cancel/restart.
+extension OAuthLoopbackServer {
+    private static let lifecycle = DispatchQueue(label: "OpenAGManager.oauth.lifecycle")
+
+    func startInBackground() async throws {
+        try await withCheckedThrowingContinuation { (reply: CheckedContinuation<Void, Error>) in
+            Self.lifecycle.async { reply.resume(with: Result { try self.start() }) }
+        }
+    }
+
+    func stopInBackground() {
+        Self.lifecycle.async { self.stop() }
+    }
+
+    static func drainLifecycle() async {
+        await withCheckedContinuation { reply in lifecycle.async { reply.resume() } }
+    }
+}
+
 @MainActor
 final class AccountsEngine: ObservableObject {
     @Published var accounts: [ManagedAccount] = []
@@ -16,9 +35,32 @@ final class AccountsEngine: ObservableObject {
     @Published var isSigningIn: Bool = false
     @Published var pendingOAuthURL: String? = nil
     @Published var pendingOAuthCopyOnly: Bool = false
-    @Published var isAutoRotateWrapperInstalled: Bool = CLIShellWrapperInstaller.isShellIntegrationInstalled()
+    @Published private(set) var isAutoRotateWrapperInstalled = false
+    @Published private(set) var checkingWrapper = false
 
     private let store: AccountStore
+    private var transactionTail: Task<Void, Never>?
+
+    // Order file operations AND publication. A slow read cannot publish over a later write.
+    @discardableResult
+    private func transaction<T: Sendable>(
+        _ work: @escaping @Sendable (AccountStore) throws -> (AccountsDatabase, T)
+    ) async throws -> T {
+        let previous = transactionTail
+        let next = Task { [store] in
+            await previous?.value
+            let (db, result) = try await Task.detached { try work(store) }.value
+            setSortedAccounts(db.accounts)
+            return result
+        }
+        transactionTail = Task { _ = await next.result }
+        return try await next.value
+    }
+
+    private enum Conflict: LocalizedError {
+        case credentialChanged
+        var errorDescription: String? { "The account or CLI credential was removed or superseded. Retry with the current account." }
+    }
     private let autoRefreshEnabled: Bool
     private let logSink: (LogLevel, String) -> Void
     private var activeOAuthServer: OAuthLoopbackServer?
@@ -48,8 +90,16 @@ final class AccountsEngine: ObservableObject {
         self.autoRefreshEnabled = autoLoad
         self.logSink = logSink
         if autoLoad {
-            loadInitial()
-            startAutoRefresh()
+            checkingWrapper = true
+            Task { [weak self] in
+                let installed = await Task.detached { CLIShellWrapperInstaller.isShellIntegrationInstalled() }.value
+                self?.isAutoRotateWrapperInstalled = installed
+                self?.checkingWrapper = false
+            }
+            Task { [weak self] in
+                await self?.loadInitial()
+                self?.startAutoRefresh()
+            }
         }
     }
 
@@ -152,30 +202,31 @@ final class AccountsEngine: ObservableObject {
     }
 
     private func handleExternalCLIAccountRotation() {
-        guard let db = readAccounts() else { return }
-        setSortedAccounts(db.accounts)
-        refreshActiveCLIDetection()
+        Task { await loadInitial(importIfEmpty: false) }
     }
 
     func toggleAutoRotateWrapper() {
-        let currentlyInstalled = CLIShellWrapperInstaller.isShellIntegrationInstalled()
-        do {
-            if currentlyInstalled {
-                try CLIShellWrapperInstaller.uninstall()
-                isAutoRotateWrapperInstalled = false
-                logSink(.info, "Removed agy Auto-Rotate PTY wrapper from \(CLIShellWrapperInstaller.defaultRCFile.lastPathComponent)")
-            } else {
-                let bundled = Bundle.main.bundleURL
-                    .appendingPathComponent("Contents/Helpers/agy-pty").path
-                let helperPath = FileManager.default.isExecutableFile(atPath: bundled)
-                    ? bundled
-                    : CLIShellWrapperInstaller.defaultHelperPath
-                try CLIShellWrapperInstaller.install(helperPath: helperPath)
-                isAutoRotateWrapperInstalled = true
-                logSink(.success, "Installed agy Auto-Rotate PTY wrapper in \(CLIShellWrapperInstaller.defaultRCFile.lastPathComponent) & ~/.local/bin/agy-auto (open a new terminal or run `source ~/.zshrc`)")
+        guard !checkingWrapper else { return }
+        checkingWrapper = true
+        Task {
+            defer { checkingWrapper = false }
+            do {
+                isAutoRotateWrapperInstalled = try await Task.detached {
+                    if CLIShellWrapperInstaller.isShellIntegrationInstalled() {
+                        try CLIShellWrapperInstaller.uninstall()
+                        return false
+                    }
+                    let bundled = Bundle.main.bundleURL.appendingPathComponent("Contents/Helpers/agy-pty").path
+                    let helper = FileManager.default.isExecutableFile(atPath: bundled) ? bundled : CLIShellWrapperInstaller.defaultHelperPath
+                    try CLIShellWrapperInstaller.install(helperPath: helper)
+                    return true
+                }.value
+                logSink(.success, isAutoRotateWrapperInstalled
+                    ? "Installed agy Auto-Rotate wrapper. Open a new terminal or run `source ~/.zshrc`."
+                    : "Removed agy Auto-Rotate wrapper.")
+            } catch {
+                logSink(.error, "Failed to update agy Auto-Rotate wrapper: \(error.localizedDescription)")
             }
-        } catch {
-            logSink(.error, "Failed to update agy Auto-Rotate wrapper: \(error.localizedDescription)")
         }
     }
 
@@ -211,7 +262,8 @@ final class AccountsEngine: ObservableObject {
         }
 
         let outcome = await Self.fetchFreshAccountState(active)
-        try? mergeRefreshes([outcome], expectedTokens: [active.id: active.token.refreshToken])
+        do { try await mergeRefreshes([outcome], expectedTokens: [active.id: active.token.refreshToken]) }
+        catch { logSink(.error, "Active account save failed: \(error.localizedDescription)") }
     }
 
     private func setSortedAccounts(_ list: [ManagedAccount]) {
@@ -223,9 +275,17 @@ final class AccountsEngine: ObservableObject {
         onAccountsChanged?(sorted)
     }
 
-    func persistUpdatedToken(_ updated: ManagedAccount) {
-        if let db = try? store.updateToken(accountId: updated.id, email: updated.email, token: updated.token) {
-            setSortedAccounts(db.accounts)
+    func persistUpdatedToken(_ updated: ManagedAccount, expectedRefreshToken: String, expectedAccessToken: String? = nil) async {
+        do {
+            try await transaction { store in
+                let commit = try store.updateTokenChecked(accountId: updated.id, email: updated.email, token: updated.token,
+                    expectedRefreshToken: expectedRefreshToken, expectedAccessToken: expectedAccessToken)
+                // Never feed an unchanged/conflicting disk snapshot back into the proxy cache.
+                guard commit.committedTokenIDs.contains(updated.id) else { throw Conflict.credentialChanged }
+                return (commit.database, ())
+            }
+        } catch {
+            logSink(.error, "Could not persist refreshed token for \(updated.email): \(error.localizedDescription)")
         }
     }
 
@@ -239,22 +299,19 @@ final class AccountsEngine: ObservableObject {
         return account.token.refreshToken == rt
     }
 
-    private func readAccounts() -> AccountsDatabase? {
-        do { return try store.loadChecked() }
-        catch { logSink(.error, "Cannot read accounts.json: \(error.localizedDescription)"); return nil }
-    }
-
-    func loadInitial() {
-        guard var db = readAccounts() else { return }
-        if db.accounts.isEmpty && FileManager.default.fileExists(atPath: AccountStore.defaultAntigravityToolsDir.path) {
-            if let res = try? store.importFromAntigravityTools(), res.imported > 0 {
-                guard let imported = readAccounts() else { return }
-                db = imported
-                logSink(.success, "Imported \(res.imported) account(s) from Antigravity Tools")
+    func loadInitial(importIfEmpty: Bool = true) async {
+        do {
+            let count = try await transaction { store in
+                let db = try store.loadChecked()
+                if importIfEmpty, db.accounts.isEmpty, FileManager.default.fileExists(atPath: AccountStore.defaultAntigravityToolsDir.path) {
+                    let result = try store.importFromAntigravityTools()
+                    return (try store.loadChecked(), result.imported)
+                }
+                return (db, 0)
             }
-        }
-        setSortedAccounts(db.accounts)
-        refreshActiveCLIDetection()
+            if count > 0 { logSink(.success, "Imported \(count) account(s) from Antigravity Tools") }
+            refreshActiveCLIDetection()
+        } catch { logSink(.error, "Cannot read accounts.json: \(error.localizedDescription)") }
     }
 
     func logWarning(_ message: String) {
@@ -285,25 +342,35 @@ final class AccountsEngine: ObservableObject {
         }
     }
 
-    private func mergeRefreshes(_ outcomes: [RefreshOutcome], expectedTokens: [String: String]) throws {
-        let savedDB = try store.mergeExisting(outcomes.map(\.account), expectedRefreshTokens: expectedTokens)
-        let savedByID = Dictionary(uniqueKeysWithValues: savedDB.accounts.map { ($0.id, $0) })
+    private func mergeRefreshes(_ outcomes: [RefreshOutcome], expectedTokens: [String: String]) async throws {
+        let commit = try await transaction { store in
+            let rejected = Dictionary(outcomes.compactMap { outcome in
+                outcome.rejectedAccessToken.map { (outcome.account.id, $0) }
+            }, uniquingKeysWith: { first, _ in first })
+            let commit = try store.mergeExistingChecked(outcomes.map(\.account), expectedRefreshTokens: expectedTokens,
+                                                        expectedAccessTokens: rejected)
+            guard !commit.matchedIDs.isEmpty else { throw Conflict.credentialChanged }
+            return (commit.database, commit)
+        }
+        let savedByID = Dictionary(commit.database.accounts.map { ($0.id, $0) }, uniquingKeysWith: { first, _ in first })
         for outcome in outcomes {
             let fetched = outcome.account
             guard let saved = savedByID[fetched.id], saved.token.refreshToken == fetched.token.refreshToken,
                   (saved.quota?.lastUpdated ?? 0) <= (fetched.quota?.lastUpdated ?? 0) else { continue }
             transientRefreshErrors[saved.id] = outcome.transientError
         }
-        setSortedAccounts(savedDB.accounts)
+        if !commit.conflictedIDs.isEmpty { throw Conflict.credentialChanged }
     }
 
-    private func upsertSignIn(_ outcome: RefreshOutcome) throws {
-        let db = try store.upsert(outcome.account)
+    private func upsertSignIn(_ outcome: RefreshOutcome) async throws {
+        let db = try await transaction { store in
+            let db = try store.upsert(outcome.account)
+            return (db, db)
+        }
         let key = outcome.account.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased()
         if let saved = db.accounts.first(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }) {
             transientRefreshErrors[saved.id] = outcome.transientError
         }
-        setSortedAccounts(db.accounts)
     }
 
     private func isBusy(_ id: String) -> Bool {
@@ -338,7 +405,7 @@ final class AccountsEngine: ObservableObject {
         let outcome = await Self.fetchFreshAccountState(account)
         let updated = outcome.account
         do {
-            try mergeRefreshes([outcome], expectedTokens: [account.id: account.token.refreshToken])
+            try await mergeRefreshes([outcome], expectedTokens: [account.id: account.token.refreshToken])
             if let err = outcome.transientError ?? updated.lastError {
                 logSink(.warning, "\(account.email): \(err)")
             } else if updated.quota?.needsVerification == true {
@@ -363,7 +430,8 @@ final class AccountsEngine: ObservableObject {
             warmingUpIds.remove(accountId)
             retryPendingImport(for: accountId)
         }
-        let originalRT = account.token.refreshToken
+        let originalToken = account.token
+        let originalRT = originalToken.refreshToken
 
         let targets = GoogleAPIClient.warmUpTargets(for: account, scope: scope)
         let targetDesc = targets.map(\.groupLabel).joined(separator: " + ")
@@ -399,13 +467,12 @@ final class AccountsEngine: ObservableObject {
             try? await Task.sleep(nanoseconds: 600_000_000)
             refreshingIds.insert(account.id)
             defer { refreshingIds.remove(account.id) }
-            let outcome = await Self.fetchFreshAccountState(account)
+            let outcome = await Self.fetchFreshAccountState(account, storedToken: originalToken)
             // Commit the token and quota together: an earlier token write would invalidate originalRT.
-            try? mergeRefreshes([outcome], expectedTokens: [account.id: originalRT])
+            do { try await mergeRefreshes([outcome], expectedTokens: [account.id: originalRT]) }
+            catch { logSink(.error, "Warm-up save failed: \(error.localizedDescription)") }
         } else {
-            if let db = try? store.updateToken(accountId: account.id, email: account.email, token: account.token, expectedRefreshToken: originalRT) {
-                setSortedAccounts(db.accounts)
-            }
+            await persistUpdatedToken(account, expectedRefreshToken: originalRT)
             let errText = result.errors.joined(separator: "; ")
             logSink(.error, "Warm-up failed for \(account.email): \(errText)")
         }
@@ -421,7 +488,8 @@ final class AccountsEngine: ObservableObject {
             return
         }
 
-        let expectedTokens = Dictionary(uniqueKeysWithValues: eligible.map { ($0.id, $0.token.refreshToken) })
+        let originals = Dictionary(eligible.map { ($0.id, $0.token) }, uniquingKeysWith: { first, _ in first })
+        let expectedTokens = originals.mapValues(\.refreshToken)
         isWarmingUpAll = true
         for acc in eligible {
             warmingUpIds.insert(acc.id)
@@ -484,9 +552,8 @@ final class AccountsEngine: ObservableObject {
         let okOutcomes = outcomes.filter(\.succeeded)
         for item in outcomes where !item.succeeded {
             let acc = item.account
-            if let originalRT = expectedTokens[acc.id], acc.token.refreshToken != originalRT,
-               let db = try? store.updateToken(accountId: acc.id, email: acc.email, token: acc.token, expectedRefreshToken: originalRT) {
-                setSortedAccounts(db.accounts)
+            if let original = originals[acc.id], acc.token != original {
+                await persistUpdatedToken(acc, expectedRefreshToken: original.refreshToken)
             }
             logSink(.warning, "Warm-up failed for \(item.account.email): \(item.errors.joined(separator: "; "))")
         }
@@ -508,7 +575,7 @@ final class AccountsEngine: ObservableObject {
             for item in okOutcomes {
                 let acc = item.account
                 group.addTask {
-                    await Self.fetchFreshAccountState(acc)
+                    await Self.fetchFreshAccountState(acc, storedToken: originals[acc.id])
                 }
             }
             var out: [RefreshOutcome] = []
@@ -518,7 +585,7 @@ final class AccountsEngine: ObservableObject {
             return out
         }
 
-        do { try mergeRefreshes(refreshedOutcomes, expectedTokens: expectedTokens) }
+        do { try await mergeRefreshes(refreshedOutcomes, expectedTokens: expectedTokens) }
         catch { logSink(.error, "Warm-up save failed: \(error.localizedDescription)"); return }
         if refreshedOutcomes.contains(where: { $0.transientError == nil && $0.account.lastError == nil }) {
             lastRefreshCompletedAt = Date()
@@ -571,8 +638,8 @@ final class AccountsEngine: ObservableObject {
             return out
         }
 
-        let expectedTokens = Dictionary(uniqueKeysWithValues: snapshot.map { ($0.id, $0.token.refreshToken) })
-        do { try mergeRefreshes(outcomes, expectedTokens: expectedTokens) }
+        let expectedTokens = Dictionary(snapshot.map { ($0.id, $0.token.refreshToken) }, uniquingKeysWith: { first, _ in first })
+        do { try await mergeRefreshes(outcomes, expectedTokens: expectedTokens) }
         catch { logSink(.error, "Refresh save failed: \(error.localizedDescription)"); return }
         let okCount = outcomes.filter { $0.transientError == nil && $0.account.lastError == nil }.count
         if okCount > 0 {
@@ -590,6 +657,7 @@ final class AccountsEngine: ObservableObject {
     private struct RefreshOutcome: Sendable {
         let account: ManagedAccount
         let transientError: String?
+        var rejectedAccessToken: String?
     }
 
     nonisolated static func isPermanentAuthError(_ error: Error) -> Bool {
@@ -598,8 +666,9 @@ final class AccountsEngine: ObservableObject {
         return desc.contains("invalid_grant") || desc.contains("invalid_client") || desc.contains("token has been expired or revoked")
     }
 
-    nonisolated private static func fetchFreshAccountState(_ account: ManagedAccount) async -> RefreshOutcome {
+    nonisolated private static func fetchFreshAccountState(_ account: ManagedAccount, storedToken: OAuthTokenData? = nil) async -> RefreshOutcome {
         var acc = account
+        var rejected: String?
 
         func attemptFetch() async throws -> AccountQuota {
             var token = acc.token
@@ -612,6 +681,9 @@ final class AccountsEngine: ObservableObject {
             } catch GoogleAPIError.unauthorized {
                 // Retry once with a fresh token
                 let fresh = try await GoogleAPIClient.refreshAccessToken(refreshToken: token.refreshToken)
+                // A warm-up may already have rotated the credential in memory. CAS against
+                // the originating disk token, never the intermediate token rejected upstream.
+                rejected = (storedToken ?? account.token).accessToken
                 acc.token = fresh
                 return try await GoogleAPIClient.fetchQuota(accessToken: fresh.accessToken, preserving: acc.quota)
             }
@@ -631,7 +703,8 @@ final class AccountsEngine: ObservableObject {
                     ? (quota.forbiddenReason ?? "Forbidden (403)")
                     : nil
                 acc.lastErrorAt = acc.lastError == nil ? nil : Int64(Date().timeIntervalSince1970)
-                return RefreshOutcome(account: acc, transientError: nil)
+                acc.authResultAt = Int64(Date().timeIntervalSince1970)
+                return RefreshOutcome(account: acc, transientError: nil, rejectedAccessToken: rejected)
             } catch {
                 lastError = error
                 if attempt == 0 && !isPermanentAuthError(error) && !Task.isCancelled {
@@ -650,11 +723,11 @@ final class AccountsEngine: ObservableObject {
                 acc.lastError = nil
                 acc.lastErrorAt = nil
             }
-            return RefreshOutcome(account: acc, transientError: errMsg)
+            return RefreshOutcome(account: acc, transientError: errMsg, rejectedAccessToken: rejected)
         }
         acc.lastError = errMsg
         acc.lastErrorAt = permanent ? Int64(Date().timeIntervalSince1970) : nil
-        return RefreshOutcome(account: acc, transientError: nil)
+        return RefreshOutcome(account: acc, transientError: nil, rejectedAccessToken: rejected)
     }
 
     // MARK: - Switch Active CLI Account
@@ -664,36 +737,38 @@ final class AccountsEngine: ObservableObject {
         isSwitchingId = accountId
         defer { isSwitchingId = nil }
 
-        let originalRT = account.token.refreshToken
+        let original = account
         logSink(.step, "Switching agy CLI to \(account.email)…")
         do {
+            let owner = try await Task.detached { try CLICredentialStore.globalSnapshot(timeout: 5) }.value
             if account.token.isExpiredOrExpiringSoon {
                 let fresh = try await GoogleAPIClient.refreshAccessToken(refreshToken: account.token.refreshToken)
                 account.token = fresh
             }
             account.lastUsed = Int64(Date().timeIntervalSince1970)
             let accToWrite = account
-            try await Task.detached(priority: .userInitiated) {
-                try CLICredentialStore.switchActiveCLIAccount(accToWrite)
-            }.value
-
-            // Keychain switch already committed; persistence failure is a separate outcome.
+            try Task.checkCancellation()
+            guard accounts.contains(where: { $0.id == original.id && $0.token == original.token }) else {
+                throw Conflict.credentialChanged
+            }
+            let switched = try await transaction { store in
+                // Persist rotation before touching the CLI. Keep the account lock through the
+                // owner CAS so even another process cannot delete/reimport between check and switch.
+                let commit = try store.updateTokenChecked(accountId: original.id, email: original.email,
+                    token: accToWrite.token, lastUsed: accToWrite.lastUsed,
+                    expectedRefreshToken: original.token.refreshToken, expectedAccessToken: original.token.accessToken)
+                guard commit.committedTokenIDs.contains(original.id) else { throw Conflict.credentialChanged }
+                let lock = try StoreLock(store.fileURL, timeout: 5)
+                defer { withExtendedLifetime(lock) {} }
+                let current = try JSONDecoder().decode(AccountsDatabase.self, from: Data(contentsOf: store.fileURL))
+                guard let live = current.accounts.first(where: { $0.id == original.id }),
+                      live.email == original.email, live.token == accToWrite.token else { throw Conflict.credentialChanged }
+                let result = Result { try CLICredentialStore.switchActiveCLIAccount(live, expected: owner, timeout: 5) }
+                return (current, result)
+            }
+            guard try switched.get() else { throw Conflict.credentialChanged }
             activeCLIDetectionGeneration += 1
             activeCLIRefreshToken = account.token.refreshToken
-            let db: AccountsDatabase
-            do {
-                db = try store.updateToken(
-                    accountId: account.id,
-                    email: account.email,
-                    token: account.token,
-                    lastUsed: account.lastUsed,
-                    expectedRefreshToken: originalRT
-                )
-            } catch {
-                logSink(.error, "CLI switched, but accounts.json update failed: \(error.localizedDescription)")
-                return
-            }
-            setSortedAccounts(db.accounts)
             logSink(.success, "Switched agy CLI active account to \(account.email) (Keychain + ~/.gemini synced)")
             Task { [weak self] in
                 await self?.refreshActiveCLIAccountIfStale(minInterval: 45)
@@ -722,12 +797,11 @@ final class AccountsEngine: ObservableObject {
         await switchToCLI(accountId: target.id)
     }
 
-    func toggleAccountDisabled(id: String) {
+    func toggleAccountDisabled(id: String) async {
         guard let acc = accounts.first(where: { $0.id == id }) else { return }
         let nextDisabled = !acc.isDisabled
         do {
-            let db = try store.setDisabled(id: id, disabled: nextDisabled)
-            setSortedAccounts(db.accounts)
+            try await transaction { (try $0.setDisabled(id: id, disabled: nextDisabled), ()) }
             if nextDisabled {
                 logSink(.info, "Disabled \(acc.email) in Proxy pool, Smart Rotate & Warm Up All")
             } else {
@@ -738,23 +812,23 @@ final class AccountsEngine: ObservableObject {
         }
     }
 
-    func useOnlyAccount(id: String) {
+    func useOnlyAccount(id: String) async {
         guard let acc = accounts.first(where: { $0.id == id }) else { return }
         do {
-            let db = try store.setExclusiveEnabled(id: id)
-            setSortedAccounts(db.accounts)
-            let pausedCount = db.accounts.filter(\.isDisabled).count
+            let pausedCount = try await transaction { store in
+                let db = try store.setExclusiveEnabled(id: id)
+                return (db, db.accounts.filter(\.isDisabled).count)
+            }
             logSink(.success, "Exclusive mode: only \(acc.email) is active (\(pausedCount) other account(s) paused)")
         } catch {
             logSink(.error, "Failed to set exclusive account: \(error.localizedDescription)")
         }
     }
 
-    func enableAllAccounts() {
+    func enableAllAccounts() async {
         do {
-            let db = try store.enableAllAccounts()
-            setSortedAccounts(db.accounts)
-            logSink(.success, "Re-enabled all \(db.accounts.count) account(s) in Proxy pool & Smart Rotate")
+            try await transaction { (try $0.enableAllAccounts(), ()) }
+            logSink(.success, "Re-enabled all \(accounts.count) account(s) in Proxy pool & Smart Rotate")
         } catch {
             logSink(.error, "Failed to enable all accounts: \(error.localizedDescription)")
         }
@@ -770,7 +844,7 @@ final class AccountsEngine: ObservableObject {
         pendingOAuthCopyOnly = !openBrowser
         defer {
             if activeOAuthSessionId == sessionId {
-                activeOAuthServer?.stop()
+                activeOAuthServer?.stopInBackground()
                 activeOAuthServer = nil
                 activeOAuthSessionId = nil
                 pendingOAuthURL = nil
@@ -790,13 +864,13 @@ final class AccountsEngine: ObservableObject {
         }
 
         let server = OAuthLoopbackServer()
+        activeOAuthServer = server
         do {
-            try server.start()
-            guard activeOAuthSessionId == sessionId else {
-                server.stop()
+            try await server.startInBackground()
+            guard !Task.isCancelled, activeOAuthSessionId == sessionId else {
+                server.stopInBackground()
                 return
             }
-            activeOAuthServer = server
             guard let authURL = GoogleAPIClient.buildAuthURL(redirectURI: server.redirectURI, state: server.state) else {
                 throw GoogleAPIError.invalidResponse("Google OAuth client credentials not found")
             }
@@ -807,7 +881,10 @@ final class AccountsEngine: ObservableObject {
                 NSWorkspace.shared.open(authURL)
             } else {
                 NSPasteboard.general.clearContents()
-                NSPasteboard.general.setString(authURL.absoluteString, forType: .string)
+                guard NSPasteboard.general.setString(authURL.absoluteString, forType: .string) else {
+                    logSink(.error, "Could not copy OAuth link")
+                    return
+                }
                 logSink(.step, "Copied Google OAuth link to clipboard (listening on 127.0.0.1:\(server.port))…")
             }
 
@@ -822,7 +899,7 @@ final class AccountsEngine: ObservableObject {
             let outcome = await Self.fetchFreshAccountState(acc)
             acc = outcome.account
             guard !Task.isCancelled, activeOAuthSessionId == sessionId else { return }
-            try upsertSignIn(outcome)
+            try await upsertSignIn(outcome)
             logSink(.success, "Added account \(acc.email) [\(acc.tierBadgeText ?? "—")]")
         } catch OAuthLoopbackError.cancelled {
             // Already logged by cancelOAuthSignIn()
@@ -835,13 +912,13 @@ final class AccountsEngine: ObservableObject {
     func copyPendingOAuthURL() {
         guard let url = pendingOAuthURL else { return }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url, forType: .string)
+        guard NSPasteboard.general.setString(url, forType: .string) else { logSink(.error, "Copy failed"); return }
         logSink(.info, "Copied OAuth sign-in link to clipboard")
     }
 
     func cancelOAuthSignIn() {
         activeOAuthSessionId = nil
-        activeOAuthServer?.stop()
+        activeOAuthServer?.stopInBackground()
         activeOAuthServer = nil
         pendingOAuthURL = nil
         pendingOAuthCopyOnly = false
@@ -859,7 +936,7 @@ final class AccountsEngine: ObservableObject {
             var acc = ManagedAccount(email: info.email, name: info.name, token: token)
             let outcome = await Self.fetchFreshAccountState(acc)
             acc = outcome.account
-            try upsertSignIn(outcome)
+            try await upsertSignIn(outcome)
             logSink(.success, "Added account \(acc.email) [\(acc.tierBadgeText ?? "—")]")
         } catch {
             logSink(.error, "Import refresh token failed: \(error.localizedDescription)")
@@ -869,8 +946,10 @@ final class AccountsEngine: ObservableObject {
     func importFromAntigravityTools() async {
         logSink(.step, "Importing accounts from ~/.antigravity_tools/accounts…")
         do {
-            let res = try store.importFromAntigravityTools()
-            setSortedAccounts(try store.loadChecked().accounts)
+            let res = try await transaction { store in
+                let res = try store.importFromAntigravityTools()
+                return (try store.loadChecked(), res)
+            }
             refreshActiveCLIDetection()
             logSink(.success, "Antigravity Tools import: \(res.imported) added, \(res.updated) updated (total \(res.total))")
         } catch {
@@ -880,28 +959,30 @@ final class AccountsEngine: ObservableObject {
 
     // MARK: - Batch Export & Import (agy accounts only)
 
-    func exportAccountsToFile(_ url: URL) {
+    func exportAccountsToFile(_ url: URL) async {
         do {
-            let count = try store.exportToFile(url)
+            let count = try await Task.detached { [store] in try store.exportToFile(url) }.value
             logSink(.success, "Exported \(count) agy account(s) to \(url.lastPathComponent) (0600)")
         } catch {
             logSink(.error, "Export failed: \(error.localizedDescription)")
         }
     }
 
-    func copyAccountsExportJSON() {
+    func copyAccountsExportJSON() async {
+        let snapshot = accounts
         do {
-            let data = try AccountStore.exportAccountsJSON(accounts)
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            NSPasteboard.general.copyConcealed(text)
-            logSink(.success, "Copied \(accounts.count) agy account(s) as JSON to clipboard")
+            let text = try await Task.detached {
+                String(decoding: try AccountStore.exportAccountsJSON(snapshot), as: UTF8.self)
+            }.value
+            guard NSPasteboard.general.copyConcealed(text) else { logSink(.error, "Copy failed"); return }
+            logSink(.success, "Copied \(snapshot.count) agy account(s) as JSON to clipboard")
         } catch {
             logSink(.error, "Copy export failed: \(error.localizedDescription)")
         }
     }
 
     func importAccountsBatch(from data: Data, sourceLabel: String) async {
-        let entries = AccountStore.parseImportEntries(from: data)
+        let entries = await Task.detached { AccountStore.parseImportEntries(from: data) }.value
         guard !entries.isEmpty else {
             logSink(.warning, "No agy accounts or refresh tokens found in \(sourceLabel)")
             return
@@ -917,7 +998,7 @@ final class AccountsEngine: ObservableObject {
 
         if !named.isEmpty {
             do {
-                let res = try store.importNamedEntries(named)
+                let res = try await store.importValidatedNamedEntries(named)
                 addedCount += res.imported
                 updatedCount += res.updated
                 for item in named {
@@ -925,9 +1006,12 @@ final class AccountsEngine: ObservableObject {
                         touchedEmails.insert(e)
                     }
                 }
-                setSortedAccounts(try store.loadChecked().accounts)
+                try await transaction { (try $0.loadChecked(), ()) }
+            } catch AccountStore.ImportError.identityMismatch {
+                logSink(.error, "Batch rejected: Google identity does not match the supplied email. Existing credentials preserved.")
+                return
             } catch {
-                logSink(.error, "Batch import save failed: \(error.localizedDescription)")
+                logSink(.error, "Batch import validation or save failed: \(error.localizedDescription)")
                 return
             }
         }
@@ -941,8 +1025,7 @@ final class AccountsEngine: ObservableObject {
                 let key = info.email.lowercased()
                 guard !touchedEmails.contains(key) else { continue }
                 let existed = accounts.contains { $0.email.lowercased() == key }
-                let db = try store.upsert(acc)
-                setSortedAccounts(db.accounts)
+                try await transaction { (try $0.upsert(acc), ()) }
                 touchedEmails.insert(info.email.lowercased())
                 if existed { updatedCount += 1 } else { addedCount += 1 }
             } catch {
@@ -979,11 +1062,10 @@ final class AccountsEngine: ObservableObject {
         refreshActiveCLIDetection()
     }
 
-    func deleteAccount(id: String) {
+    func deleteAccount(id: String) async {
         let email = accounts.first(where: { $0.id == id })?.email ?? id
         do {
-            let db = try store.delete(id: id)
-            setSortedAccounts(db.accounts)
+            try await transaction { (try $0.delete(id: id), ()) }
             logSink(.info, "Removed account \(email)")
         } catch {
             logSink(.error, "Failed to remove \(email): \(error.localizedDescription)")
@@ -1006,7 +1088,7 @@ final class AccountsEngine: ObservableObject {
             return
         }
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(safe, forType: .string)
+        guard NSPasteboard.general.setString(safe, forType: .string) else { logSink(.error, "Copy failed"); return }
         logSink(.info, "Copied Google account verification link to clipboard")
     }
 
@@ -1025,7 +1107,8 @@ final class AccountsEngine: ObservableObject {
         defer { refreshingIds.remove(accountId) }
         let outcome = await Self.fetchFreshAccountState(account)
         let updated = outcome.account
-        try? mergeRefreshes([outcome], expectedTokens: [account.id: account.token.refreshToken])
+        do { try await mergeRefreshes([outcome], expectedTokens: [account.id: account.token.refreshToken]) }
+        catch { logSink(.error, "Verification save failed: \(error.localizedDescription)"); return }
 
         if outcome.transientError == nil, let freshURL = updated.quota?.validationURL {
             if openInBrowser {

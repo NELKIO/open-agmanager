@@ -70,7 +70,8 @@ public enum TOTPGenerator {
 // MARK: - Local-Only Credentials Vault (NEVER exported in token JSON, stored 0600 in App Support)
 
 public struct CodexLoginCredential: Codable, Equatable, Identifiable, Sendable {
-    public var id: String { email.lowercased() }
+    public var id: String { accountId.map { "account:\($0)" } ?? email.lowercased() }
+    public private(set) var accountId: String?
     public var email: String
     public var password: String
     public var totpSecret: String
@@ -84,8 +85,10 @@ public struct CodexLoginCredential: Codable, Equatable, Identifiable, Sendable {
         totpSecret: String = "",
         emailCodeURL: String? = nil,
         notes: String? = nil,
-        updatedAt: Int64 = Int64(Date().timeIntervalSince1970)
+        updatedAt: Int64 = Int64(Date().timeIntervalSince1970),
+        accountId: String? = nil
     ) {
+        self.accountId = accountId
         self.email = email.trimmingCharacters(in: .whitespacesAndNewlines)
         self.password = password
         self.totpSecret = totpSecret
@@ -125,7 +128,27 @@ public final class CodexVaultStore: @unchecked Sendable {
         guard let email = email?.trimmingCharacters(in: .whitespacesAndNewlines), !email.isEmpty else {
             return nil
         }
-        return loadAll().first(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame })
+        return loadAll().first(where: { $0.accountId == nil && $0.email.caseInsensitiveCompare(email) == .orderedSame })
+    }
+
+    /// Supply the account's actual email, never its display label. Legacy entries
+    /// are promoted on the first ID-keyed save, not during a read.
+    public func credential(forAccountId id: String, email: String? = nil) -> CodexLoginCredential? {
+        guard !id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { return nil }
+        let all = loadAll()
+        if let match = all.first(where: { $0.accountId == id }) { return match }
+        guard let email, email.contains("@") else { return nil }
+        let clean = email.trimmingCharacters(in: .whitespacesAndNewlines)
+        return all.first { $0.accountId == nil && $0.email.caseInsensitiveCompare(clean) == .orderedSame }
+    }
+
+    public func remove(accountId: String) throws {
+        try withVaultLock {
+            var all = try readLocked()
+            guard all.contains(where: { $0.accountId == accountId }) else { return }
+            all.removeAll { $0.accountId == accountId }
+            try writeLocked(all)
+        }
     }
 
     public func upsert(_ cred: CodexLoginCredential) throws {
@@ -138,7 +161,12 @@ public final class CodexVaultStore: @unchecked Sendable {
         return try withVaultLock {
             var all = try readLocked()
             for cred in creds {
-                if let idx = all.firstIndex(where: { $0.email.caseInsensitiveCompare(cred.email) == .orderedSame }) {
+                if let id = cred.accountId, id.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty {
+                    throw POSIXError(.EINVAL)
+                }
+                let legacy = all.firstIndex { $0.accountId == nil && $0.email.caseInsensitiveCompare(cred.email) == .orderedSame }
+                let scoped = cred.accountId.flatMap { id in all.firstIndex { $0.accountId == id } }
+                if let idx = scoped ?? (cred.accountId == nil || cred.email.contains("@") ? legacy : nil) {
                     all[idx] = cred
                 } else {
                     all.append(cred)
@@ -154,7 +182,7 @@ public final class CodexVaultStore: @unchecked Sendable {
         try withVaultLock {
             var all = try readLocked()
             let count = all.count
-            all.removeAll { $0.email.caseInsensitiveCompare(clean) == .orderedSame }
+            all.removeAll { $0.accountId == nil && $0.email.caseInsensitiveCompare(clean) == .orderedSame }
             if all.count != count { try writeLocked(all) }
         }
     }
@@ -268,8 +296,13 @@ public enum CodexBrowserProfileManager {
         rootURL.appendingPathComponent(sanitizedProfileFolderName(for: accountId), isDirectory: true)
     }
 
-    /// Returns `true` when the isolated profile has saved browser cookies (meaning a trusted ChatGPT session was established).
-    public static func hasSavedSession(
+    /// Compatibility alias only. A cookie database does not verify a ChatGPT session.
+    public static func hasSavedSession(for accountId: String, rootURL: URL = defaultProfilesRootURL) -> Bool {
+        hasBrowserProfileData(for: accountId, rootURL: rootURL)
+    }
+
+    /// Local profile data exists; sign-in and server-side session validity are unknown.
+    public static func hasBrowserProfileData(
         for accountId: String,
         rootURL: URL = defaultProfilesRootURL
     ) -> Bool {

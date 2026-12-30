@@ -23,6 +23,11 @@ private final class AsyncClientConnection: @unchecked Sendable {
     private let stateLock = NSLock()
     private var _isClosed = false
     private var _didFinish = false
+    private var receivedFIN = false
+    private var cancelRequest: (@Sendable () -> Void)?
+    private weak var upstream: UpstreamStreamDelegate?
+    private enum Delivery { case awaitingHeaders, sse, other }
+    private var delivery = Delivery.awaitingHeaders
 
     init(connection: NWConnection, queue: DispatchQueue) {
         self.connection = connection
@@ -47,11 +52,67 @@ private final class AsyncClientConnection: @unchecked Sendable {
     private func markClosed() {
         stateLock.lock()
         _isClosed = true
+        let cancel = cancelRequest
+        let active = upstream
+        cancelRequest = nil
+        upstream = nil
         stateLock.unlock()
+        cancel?()
+        active?.cancel()
+    }
+
+    func onClose(_ cancel: @escaping @Sendable () -> Void) {
+        let closed = stateLock.withLock {
+            if !_isClosed { cancelRequest = cancel }
+            return _isClosed
+        }
+        if closed { cancel() }
+    }
+
+    func observeUpstream(_ delegate: UpstreamStreamDelegate) {
+        let closed = stateLock.withLock {
+            upstream = delegate
+            return _isClosed
+        }
+        if closed { delegate.cancel() }
+    }
+
+    // Only one HTTP request per connection. A read-side FIN is ambiguous:
+    // shutdown(SHUT_WR) is valid. Confirm a lost reader via harmless interim
+    // responses / SSE comments, never by rejecting the FIN itself.
+    func observePeer() {
+        guard !isClosed else { return }
+        // Network.framework can deliver the final request bytes and FIN together.
+        // A second receive after EOF can report ENOTCONN even with a live reader.
+        if stateLock.withLock({ receivedFIN }) { scheduleProbe(); return }
+        connection.receive(minimumIncompleteLength: 1, maximumLength: 4096) { [weak self] _, _, eof, error in
+            guard let self, !self.isClosed else { return }
+            if error != nil { self.markClosed() }
+            else if eof { self.scheduleProbe() }
+            else { self.observePeer() }
+        }
+    }
+
+    private func scheduleProbe() {
+        queue.asyncAfter(deadline: .now() + 0.5) { [weak self] in
+            guard let self else { return }
+            self.stateLock.withLock {
+                guard !self._isClosed else { return }
+                let probe: String
+                switch self.delivery {
+                case .awaitingHeaders: probe = "HTTP/1.1 102 Processing\r\n\r\n"
+                case .sse: probe = "3\r\n:\n\n\r\n"
+                case .other: return
+                }
+                self.connection.send(content: Data(probe.utf8), completion: .contentProcessed { [weak self] error in
+                    if error != nil { self?.markClosed() } else { self?.scheduleProbe() }
+                })
+            }
+        }
     }
 
     func readChunk(maxLength: Int = 65536, timeoutSeconds: TimeInterval = 30) async -> Data? {
-        if isClosed { return nil }
+        if stateLock.withLock({ _isClosed || receivedFIN }) { return nil }
         return await withCheckedContinuation { cont in
             final class ResumeGate: @unchecked Sendable {
                 private let lock = NSLock()
@@ -101,29 +162,29 @@ private final class AsyncClientConnection: @unchecked Sendable {
                     _ = gate.tryResume(cont, with: nil)
                     return
                 }
-                if let data = content, !data.isEmpty {
-                    _ = gate.tryResume(cont, with: data)
-                    return
-                }
-                if isComplete {
-                    self?.markClosed()
-                }
-                _ = gate.tryResume(cont, with: nil)
+                if isComplete, let self { self.stateLock.withLock { self.receivedFIN = true } }
+                _ = gate.tryResume(cont, with: content?.isEmpty == false ? content : nil)
             }
         }
     }
 
     @discardableResult
-    func sendAll(_ data: Data) async -> Bool {
+    func sendAll(_ data: Data, startsSSE: Bool = false, finishes: Bool = false, interim: Bool = false,
+                 atEventBoundary: Bool? = nil) async -> Bool {
         guard !data.isEmpty else { return !isClosed }
         if isClosed { return false }
         return await withCheckedContinuation { cont in
+            stateLock.lock()
+            defer { stateLock.unlock() }
+            if let atEventBoundary { delivery = atEventBoundary ? .sse : .other }
+            else if startsSSE { delivery = .sse }
+            else if !interim && (delivery == .awaitingHeaders || finishes) { delivery = .other }
             connection.send(content: data, completion: .contentProcessed { [weak self] error in
                 if error != nil {
                     self?.markClosed()
                     cont.resume(returning: false)
                 } else {
-                    cont.resume(returning: true)
+                    cont.resume(returning: self?.isClosed == false)
                 }
             })
         }
@@ -137,6 +198,8 @@ private final class AsyncClientConnection: @unchecked Sendable {
             let closed = _isClosed
             _didFinish = true
             _isClosed = true
+            cancelRequest = nil
+            upstream = nil
             return (false, closed)
         }
         if state.didFinish { return }
@@ -166,12 +229,27 @@ private final class AsyncClientConnection: @unchecked Sendable {
 // MARK: - Buffered Upstream Chunk Stream (with immediate task.cancel() on termination)
 
 private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @unchecked Sendable {
-    private let lock = NSLock()
+    private let lock = NSCondition()
     private var responseContinuation: CheckedContinuation<(Int, [String: String], AsyncThrowingStream<Data, Error>), Error>?
     private var chunkContinuation: AsyncThrowingStream<Data, Error>.Continuation?
     private var hasResponded = false
     private var isCancelled = false
     private weak var task: URLSessionDataTask?
+    private var bufferedBytes = 0
+    private var suspended = false
+    private let highWater = 2 * 1024 * 1024
+    private let lowWater = 512 * 1024
+
+    func consumed(_ count: Int) {
+        lock.withLock {
+            bufferedBytes -= count
+            if suspended && bufferedBytes <= lowWater && !isCancelled {
+                suspended = false
+                lock.broadcast()
+                task?.resume()
+            }
+        }
+    }
 
     func attach(
         task: URLSessionDataTask,
@@ -192,6 +270,7 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
     func cancel() {
         lock.lock()
         isCancelled = true
+        lock.broadcast()
         let respCont = responseContinuation
         responseContinuation = nil
         let chunkCont = chunkContinuation
@@ -245,12 +324,20 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
     }
 
     func urlSession(_ session: URLSession, dataTask: URLSessionDataTask, didReceive data: Data) {
+        guard !data.isEmpty else { return }
         lock.lock()
-        let cont = chunkContinuation
-        lock.unlock()
-        if !data.isEmpty {
-            cont?.yield(data)
+        // Already scheduled URLSession callbacks may arrive after suspend().
+        // Gate those too, so overshoot is limited to one callback, not the
+        // entire queue. Only the dedicated serial delegate queue can wait.
+        while suspended && !isCancelled { lock.wait() }
+        guard let cont = chunkContinuation, !isCancelled else { lock.unlock(); return }
+        bufferedBytes += data.count
+        if !suspended && bufferedBytes >= highWater {
+            suspended = true
+            dataTask.suspend()
         }
+        lock.unlock()
+        cont.yield(data)
     }
 
     func urlSession(_ session: URLSession, task: URLSessionTask, didCompleteWithError error: Error?) {
@@ -267,12 +354,7 @@ private final class UpstreamStreamDelegate: NSObject, URLSessionDataDelegate, @u
             let err = error ?? URLError(.badServerResponse)
             respCont?.resume(throwing: err)
         } else if let error {
-            let nsErr = error as NSError
-            if nsErr.domain == NSURLErrorDomain && nsErr.code == NSURLErrorCancelled {
-                chunkCont?.finish()
-            } else {
-                chunkCont?.finish(throwing: error)
-            }
+            chunkCont?.finish(throwing: error)
         } else {
             chunkCont?.finish()
         }
@@ -563,8 +645,16 @@ public final class LocalProxyServer: @unchecked Sendable {
     private var currentCodexModels: [CatalogModel]
     private var boundPort: UInt16 = 0
     private var activeConnections: [UUID: (client: AsyncClientConnection, task: Task<Void, Never>)] = [:]
-    private var inFlightAccountRefreshes: [String: (id: UUID, task: Task<OAuthTokenData, Error>)] = [:]
-    /// Per-(accountId, promptCacheKey) sticky routing token returned by Codex via `x-codex-turn-state`.
+    private struct AccountRefresh {
+        let id: UUID
+        let email: String
+        let original: OAuthTokenData
+        let rejected: String?
+        let task: Task<OAuthTokenData, Error>
+    }
+    private var inFlightAccountRefreshes: [String: AccountRefresh] = [:]
+    private let lifecycleQueue = DispatchQueue(label: "com.nelkio.openagmanager.proxy.lifecycle")
+    /// Per-(accountId, conversation) sticky routing token returned by Codex via `x-codex-turn-state`.
     private struct TurnKey: Hashable { let account: String; let session: String }
     private var codexTurnStates: [TurnKey: (token: String, updatedAt: Date, sequence: UInt64)] = [:]
     private var turnSequence: UInt64 = 0
@@ -591,9 +681,12 @@ public final class LocalProxyServer: @unchecked Sendable {
     private let codexStore: CodexAuthStore
     private let codexResponsesURL: URL
     private let antigravityEndpoint: URL?
+    private let refreshToken: @Sendable (String) async throws -> OAuthTokenData
 
     public var onRequestLog: (@Sendable (ProxyRequestLog) -> Void)?
     public var onAccountTokenRefreshed: (@Sendable (ManagedAccount) -> Void)?
+    /// Updated account, original refresh token and (for a forced refresh) rejected access token.
+    public var onAccountTokenRefreshedWithExpected: (@Sendable (ManagedAccount, String, String?) -> Void)?
     public var onCodexAccountsChanged: (@Sendable () -> Void)?
     public var onUnexpectedStop: (@Sendable (String) -> Void)?
 
@@ -642,7 +735,10 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     init(config: ProxyConfig, accounts: [ManagedAccount], codexModels: [CatalogModel] = [],
          codexStore: CodexAuthStore = CodexAuthStore(), codexResponsesURL: URL = CodexAuthStore.responsesEndpoint,
-         antigravityEndpoint: URL?) {
+         antigravityEndpoint: URL?, refreshToken: @escaping @Sendable (String) async throws -> OAuthTokenData = {
+             try await GoogleAPIClient.refreshAccessToken(refreshToken: $0)
+         }) {
+        self.refreshToken = refreshToken
         self.antigravityEndpoint = antigravityEndpoint
         self.currentConfig = config
         self.currentAccounts = accounts
@@ -682,8 +778,13 @@ public final class LocalProxyServer: @unchecked Sendable {
     public func updateAccounts(_ accounts: [ManagedAccount]) {
         lock.lock()
         self.currentAccounts = accounts
+        let obsolete = inFlightAccountRefreshes.filter { id, refresh in
+            !accounts.contains { $0.id == id && $0.email == refresh.email && $0.isHealthyForUse && $0.token == refresh.original }
+        }
+        for id in obsolete.keys { inFlightAccountRefreshes[id] = nil }
         pools.antigravity.retainAccounts(Set(accounts.filter(\.isHealthyForUse).map(\.id)))
         lock.unlock()
+        for refresh in obsolete.values { refresh.task.cancel() }
     }
 
     public func updateCodexModels(_ models: [CatalogModel]) {
@@ -697,6 +798,21 @@ public final class LocalProxyServer: @unchecked Sendable {
     }
 
     // MARK: - Start / Stop
+
+    public func startAsync(port: Int? = nil) async throws {
+        try await withCheckedThrowingContinuation { (continuation: CheckedContinuation<Void, Error>) in
+            lifecycleQueue.async { continuation.resume(with: Result { try self.start(port: port) }) }
+        }
+    }
+
+    public func stopAsync() async {
+        await withCheckedContinuation { continuation in
+            lifecycleQueue.async {
+                self.stop()
+                continuation.resume()
+            }
+        }
+    }
 
     public func start(port overridePort: Int? = nil) throws {
         lock.lock()
@@ -854,6 +970,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             }
             await self.handleConnection(client)
         }
+        client.onClose { task.cancel() }
         activeConnections[id] = (client, task)
     }
 
@@ -864,23 +981,20 @@ public final class LocalProxyServer: @unchecked Sendable {
     }
 
     private func handleListenerFailed(_ failedListener: NWListener, reason: String) {
-        lock.lock()
-        guard listener === failedListener, running else {
-            lock.unlock()
-            return
-        }
-        running = false
-        boundPort = 0
-        listener = nil
-        listenerCancelled = nil
-        resetRoutingLocked()
-        let callback = onUnexpectedStop
-        lock.unlock()
-        callback?(reason)
+        teardown(failedListener: failedListener, reason: reason)
     }
 
     public func stop() {
+        teardown(failedListener: nil, reason: nil)
+    }
+
+    private func teardown(failedListener: NWListener?, reason: String?) {
         lock.lock()
+        if let failedListener, listener !== failedListener || !running {
+            lock.unlock()
+            return
+        }
+        let callback = onUnexpectedStop
         startEpoch &+= 1
         let activeListener = listener ?? pendingListener
         let cancelled = listenerCancelled
@@ -906,7 +1020,8 @@ public final class LocalProxyServer: @unchecked Sendable {
             refresh.task.cancel()
         }
         // Network.framework releases the bound socket asynchronously.
-        _ = cancelled?.wait(timeout: .now() + 1.5)
+        if let reason { callback?(reason) }
+        else { _ = cancelled?.wait(timeout: .now() + 1.5) }
     }
 
     deinit {
@@ -915,12 +1030,13 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - Upstream Buffered Streaming Helper
 
-    private static func openUpstreamStream(for request: URLRequest) async throws -> (Int, AsyncThrowingStream<Data, Error>) {
-        let (status, _, stream) = try await openUpstreamStreamWithHeaders(for: request)
-        return (status, stream)
+    private struct UpstreamBody {
+        let chunks: AsyncThrowingStream<Data, Error>
+        let delegate: UpstreamStreamDelegate
     }
 
-    private static func openUpstreamStreamWithHeaders(for request: URLRequest) async throws -> (Int, [String: String], AsyncThrowingStream<Data, Error>) {
+    private func openUpstreamStream(for request: URLRequest, client: AsyncClientConnection,
+                                    account: ManagedAccount? = nil) async throws -> (Int, [String: String], UpstreamBody) {
         let cfg = URLSessionConfiguration.ephemeral
         cfg.timeoutIntervalForRequest = 600
         cfg.timeoutIntervalForResource = 3600
@@ -931,74 +1047,106 @@ public final class LocalProxyServer: @unchecked Sendable {
         let session = URLSession(configuration: cfg, delegate: delegate, delegateQueue: nil)
         let task = session.dataTask(with: request)
 
+        client.observeUpstream(delegate)
         return try await withTaskCancellationHandler {
-            try await withCheckedThrowingContinuation { cont in
+            let (status, headers, chunks) = try await withCheckedThrowingContinuation { cont in
                 delegate.attach(task: task, responseContinuation: cont)
-                task.resume()
+                // Serialize credential revalidation and the request handoff with updateAccounts().
+                if let account {
+                    let sent = lock.withLock {
+                        guard !Task.isCancelled, currentAccounts.contains(where: {
+                            $0.id == account.id && $0.email == account.email && $0.isHealthyForUse && $0.token == account.token
+                        }) else { return false }
+                        task.resume()
+                        return true
+                    }
+                    if !sent { delegate.cancel(); session.invalidateAndCancel() }
+                } else { task.resume() }
             }
+            return (status, headers, UpstreamBody(chunks: chunks, delegate: delegate))
         } onCancel: {
             delegate.cancel()
             session.invalidateAndCancel()
         }
     }
 
-    /// Reads buffered upstream chunks, splits SSE lines cleanly across chunk boundaries,
-    /// and invokes `onPayload` for every `data:` JSON payload (ignoring empty lines and `[DONE]`).
-    /// Returns `false` if aborted early because the downstream client disconnected.
-    @discardableResult
-    private static func streamSSEPayloads(
-        from stream: AsyncThrowingStream<Data, Error>,
-        client: AsyncClientConnection,
-        onPayload: (Data) async -> Bool
-    ) async throws -> Bool {
-        var lineBuffer = Data()
-        let maxLineBytes = 16 * 1024 * 1024 // 16 MB safety cap per SSE line
+    private enum SSEAction { case proceed, terminal, downstreamClosed, upstreamError }
 
-        for try await chunk in stream {
-            if client.isClosed || Task.isCancelled {
-                return false
-            }
-            lineBuffer.append(chunk)
-            while let nlIdx = lineBuffer.firstIndex(of: 0x0A) {
-                let rawLine = lineBuffer[..<nlIdx]
-                if rawLine.count > maxLineBytes { throw URLError(.dataLengthExceedsMaximum) }
-                lineBuffer.removeSubrange(...nlIdx)
-                let line = String(data: rawLine, encoding: .utf8)?
-                    .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-                if line.hasPrefix("data:") {
-                    let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                    if !jsonStr.isEmpty && jsonStr != "[DONE]",
-                       let payload = jsonStr.data(using: .utf8) {
-                        let keepGoing = await onPayload(payload)
-                        if !keepGoing || client.isClosed || Task.isCancelled {
-                            return false
-                        }
-                    }
-                }
-            }
-            if lineBuffer.count > maxLineBytes { throw URLError(.dataLengthExceedsMaximum) }
+    struct SSEParser {
+        private var line = Data()
+        private var event = Data()
+        private var afterCR = false
+        private var hasData = false
+        private let maxLineBytes = 16 * 1024 * 1024
+        private let maxEventBytes = 32 * 1024 * 1024
+        var atEventBoundary: Bool { line.isEmpty && !hasData && !afterCR }
+
+        mutating func finish() throws -> Data? {
+            let end = Data("\n\n".utf8)
+            var cursor = end.startIndex
+            return try next(in: end, cursor: &cursor)
         }
 
-        // Flush any trailing line without terminating newline
-        if !lineBuffer.isEmpty && !client.isClosed && !Task.isCancelled {
-            let line = String(data: lineBuffer, encoding: .utf8)?
-                .trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
-            if line.hasPrefix("data:") {
-                let jsonStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if !jsonStr.isEmpty && jsonStr != "[DONE]",
-                   let payload = jsonStr.data(using: .utf8) {
-                    let keepGoing = await onPayload(payload)
-                    if !keepGoing { return false }
+        mutating func next(in chunk: Data, cursor: inout Data.Index) throws -> Data? {
+            while cursor < chunk.endIndex {
+                if afterCR {
+                    afterCR = false
+                    if chunk[cursor] == 10 { cursor += 1; continue }
+                }
+                let end = chunk[cursor...].firstIndex { $0 == 10 || $0 == 13 } ?? chunk.endIndex
+                guard end - cursor <= maxLineBytes - line.count else { throw URLError(.dataLengthExceedsMaximum) }
+                line.append(chunk[cursor..<end])
+                cursor = end
+                if end == chunk.endIndex { break }
+                afterCR = chunk[end] == 13
+                cursor += 1
+                if line.isEmpty {
+                    guard hasData else { continue }
+                    hasData = false
+                    let payload = event
+                    event = Data()
+                    if !payload.isEmpty { return payload }
+                } else {
+                    defer { line.removeAll(keepingCapacity: true) }
+                    guard line.starts(with: "data:".utf8) || line.elementsEqual("data".utf8) else { continue }
+                    var value = line.dropFirst(5)
+                    if value.first == 32 { value = value.dropFirst() }
+                    if hasData { event.append(10) }
+                    guard value.count <= maxEventBytes - event.count else { throw URLError(.dataLengthExceedsMaximum) }
+                    event.append(value)
+                    hasData = true
                 }
             }
+            return nil
         }
-        return !client.isClosed && !Task.isCancelled
     }
 
-    private static func collectErrorBody(from stream: AsyncThrowingStream<Data, Error>, limit: Int = 65536) async -> Data {
+    private static func streamSSEPayloads(
+        from stream: UpstreamBody, client: AsyncClientConnection,
+        onPayload: (Data) async throws -> SSEAction
+    ) async throws -> SSEAction {
+        var parser = SSEParser()
+        for try await chunk in stream.chunks {
+            defer { stream.delegate.consumed(chunk.count) }
+            var cursor = chunk.startIndex
+            while let payload = try parser.next(in: chunk, cursor: &cursor) {
+                if client.isClosed || Task.isCancelled { return .downstreamClosed }
+                let action = try await onPayload(payload)
+                if action != .proceed { return action }
+            }
+        }
+        // Some compatible servers end a final data line with EOF instead of a blank line.
+        if !client.isClosed && !Task.isCancelled {
+            if let payload = try parser.finish() { return try await onPayload(payload) }
+        }
+        return client.isClosed || Task.isCancelled ? .downstreamClosed : .proceed
+    }
+
+    private static func collectErrorBody(from stream: UpstreamBody, limit: Int = 65536) async -> Data {
         var out = Data()
         do {
-            for try await chunk in stream {
+            for try await chunk in stream.chunks {
+                defer { stream.delegate.consumed(chunk.count) }
                 out.append(chunk)
                 if out.count >= limit { break }
             }
@@ -1019,6 +1167,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         var firstTokenAt: CFAbsoluteTime?
         var firstResponseAt: CFAbsoluteTime?
         var sawCodexTerminal = false
+        var generationStarted = false
         private var isAnthropicCacheAccounting: Bool = false
         private var anthropicBaseInput: Int?
 
@@ -1049,8 +1198,14 @@ public final class LocalProxyServer: @unchecked Sendable {
                 detectFirstTokenEvent(obj)
             }
 
-            if let type = obj["type"] as? String, type == "response.completed" || type == "response.incomplete" {
-                sawCodexTerminal = true
+            if CodexTranslators.validTerminal(obj) { sawCodexTerminal = true }
+            if let type = obj["type"] as? String, type.hasPrefix("response.") {
+                if type.hasSuffix(".delta") || type.hasSuffix(".done") || type.hasSuffix(".added") || sawCodexTerminal {
+                    generationStarted = true
+                }
+                if let response = obj["response"] as? [String: Any], (response["output"] as? [Any])?.isEmpty == false {
+                    generationStarted = true
+                }
             }
             // 1. Antigravity / Gemini: response.usageMetadata (or top-level usageMetadata)
             if let resp = obj["response"] as? [String: Any] {
@@ -1315,9 +1470,9 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         // Optional API key check
-        if config.requireAuth && !config.apiKey.isEmpty {
+        if config.requireAuth {
             let provided = extractAPIKey(from: req.headers)
-            if provided != config.apiKey {
+            if !config.hasValidAuthentication || provided != config.apiKey {
                 await writeErrorJSON(to: client, status: 401, message: "Invalid API key", isAnthropic: cleanPath.contains("messages"))
                 await client.finishAndClose()
                 return
@@ -1383,6 +1538,8 @@ public final class LocalProxyServer: @unchecked Sendable {
             return
         }
 
+        // Local responses do not need a competing receive or liveness probes.
+        client.observePeer()
         let requestedModel = (bodyObj["model"] as? String) ?? ""
         let requestedEffort = ProxyTranslators.extractRequestedEffort(from: bodyObj)
         let isStream = (bodyObj["stream"] as? Bool) == true
@@ -1462,42 +1619,46 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     // MARK: - Antigravity Pool Execution (with automatic failover)
 
-    private func refreshGoogleAccountToken(_ candidate: ManagedAccount, force: Bool) async throws -> ManagedAccount {
-        var account = candidate
-        let refreshID = UUID()
-        let rt = account.token.refreshToken
-        let (task, isOwner): (Task<OAuthTokenData, Error>?, Bool) = lock.withLock {
-            if let cached = currentAccounts.first(where: { $0.id == candidate.id }),
-               (!force || cached.token.accessToken != candidate.token.accessToken),
-               !cached.token.isExpiredOrExpiringSoon {
-                account.token = cached.token
-                return (nil, false)
+    func refreshGoogleAccountToken(_ candidate: ManagedAccount, force: Bool) async throws -> ManagedAccount {
+        let resolution: (ManagedAccount, AccountRefresh?) = try lock.withLock {
+            guard let cached = currentAccounts.first(where: { $0.id == candidate.id && $0.email == candidate.email && $0.isHealthyForUse }),
+                  cached.token.refreshToken == candidate.token.refreshToken, !Task.isCancelled else { throw CancellationError() }
+            if (!force || cached.token.accessToken != candidate.token.accessToken), !cached.token.isExpiredOrExpiringSoon {
+                return (cached, nil)
             }
-            if let existing = inFlightAccountRefreshes[candidate.id] {
-                return (existing.task, false)
+            if let existing = inFlightAccountRefreshes[candidate.id], existing.original == cached.token {
+                return (cached, existing)
             }
-            let created = Task<OAuthTokenData, Error> {
-                try await GoogleAPIClient.refreshAccessToken(refreshToken: rt)
-            }
-            inFlightAccountRefreshes[candidate.id] = (refreshID, created)
-            return (created, true)
+            let refresh = AccountRefresh(id: UUID(), email: cached.email, original: cached.token,
+                rejected: force ? candidate.token.accessToken : nil, task: Task { [refreshToken] in
+                    try Task.checkCancellation()
+                    return try await refreshToken(cached.token.refreshToken)
+                })
+            inFlightAccountRefreshes[candidate.id] = refresh
+            return (cached, refresh)
         }
-        guard let task else { return account }
-        defer {
-            if isOwner {
-                lock.withLock {
-                    if inFlightAccountRefreshes[candidate.id]?.id == refreshID {
-                        inFlightAccountRefreshes[candidate.id] = nil
-                    }
-                }
-            }
+        guard let refresh = resolution.1 else { return resolution.0 }
+        let result = await refresh.task.result
+        // The first waiter to resume owns the commit, even if its client disconnected.
+        // Siblings may only consume that exact committed credential.
+        let (account, committed): (ManagedAccount, Bool) = try lock.withLock {
+            let owner = inFlightAccountRefreshes[candidate.id]?.id == refresh.id
+            if owner { inFlightAccountRefreshes[candidate.id] = nil }
+            let refreshed = try result.get()
+            guard !refresh.task.isCancelled,
+                  let index = currentAccounts.firstIndex(where: { $0.id == candidate.id && $0.email == refresh.email && $0.isHealthyForUse }),
+                  currentAccounts[index].token == (owner ? refresh.original : refreshed) else { throw CancellationError() }
+            if owner { currentAccounts[index].token = refreshed }
+            return (currentAccounts[index], owner)
         }
-
-        let refreshed = try await task.value
-        account.token = refreshed
-        if isOwner, updateCachedAccount(account, refreshID: refreshID) {
-            onAccountTokenRefreshed?(account)
+        guard isCurrent(account) else { throw CancellationError() }
+        if committed {
+            if let callback = onAccountTokenRefreshedWithExpected {
+                callback(account, refresh.original.refreshToken, refresh.rejected)
+            } else { onAccountTokenRefreshed?(account) }
         }
+        try Task.checkCancellation()
+        guard isCurrent(account) else { throw CancellationError() }
         return account
     }
 
@@ -1543,7 +1704,7 @@ public final class LocalProxyServer: @unchecked Sendable {
     ) async {
         var ranked = AccountRotation.rankedHealthyAccounts(accounts, modelHint: resolvedModel)
         let agGroupKey = resolvedModel.lowercased().contains("claude") || resolvedModel.lowercased().contains("gpt") ? "3p" : "gemini"
-        let agSessionKey = "ag|\(resolvedModel)|" + CodexTranslators.derivePromptCacheKey(
+        let agSessionKey = "ag|\(resolvedModel)|" + CodexTranslators.conversationKey(
             from: bodyObj,
             headers: originalHeaders,
             resolvedModel: resolvedModel
@@ -1629,9 +1790,17 @@ public final class LocalProxyServer: @unchecked Sendable {
                     continue
                 }
 
-                let envelope = isAnthropic
-                    ? ProxyTranslators.anthropicToAntigravity(body: bodyObj, resolvedModel: resolvedModel, projectId: account.quota?.projectId)
-                    : ProxyTranslators.openAIToAntigravity(body: bodyObj, resolvedModel: resolvedModel, projectId: account.quota?.projectId)
+                let namespace = agSessionKey + "|" + account.id
+                guard let envelope = try? ProxyTranslators.checkedAntigravityRequest(
+                    body: bodyObj, isAnthropic: isAnthropic, resolvedModel: resolvedModel,
+                    projectId: account.quota?.projectId, namespace: namespace
+                ) else {
+                    let message = "Tool schema exceeds the Gemini expansion limit"
+                    await writeErrorJSON(to: client, status: 400, message: message, isAnthropic: isAnthropic)
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email,
+                            status: 400, startTime: startTime, isStream: isStream, error: message)
+                    return
+                }
 
                 guard let payloadData = try? JSONSerialization.data(withJSONObject: envelope, options: [.sortedKeys, .withoutEscapingSlashes]) else {
                     await writeErrorJSON(to: client, status: 500, message: "Failed to encode upstream payload", isAnthropic: isAnthropic)
@@ -1647,7 +1816,7 @@ public final class LocalProxyServer: @unchecked Sendable {
                 while endpointIdx < endpoints.count {
                     let endpoint = endpoints[endpointIdx]
                     if client.isClosed || Task.isCancelled { return }
-                    guard lock.withLock({ currentAccounts.contains { $0.id == account.id && $0.isHealthyForUse } }) else {
+                    guard isCurrent(account) else {
                         shouldTryNextAccount = true
                         break
                     }
@@ -1659,9 +1828,12 @@ public final class LocalProxyServer: @unchecked Sendable {
                     urlReq.httpBody = payloadData
 
                     var sseHeadersSent = false
+                    var usage = UsageTracker()
                     do {
+                        let (statusCode, _, stream) = try await openUpstreamStream(for: urlReq, client: client, account: account)
+                        defer { stream.delegate.cancel() }
                         if isStream {
-                            let (status, stream) = try await Self.openUpstreamStream(for: urlReq)
+                            let status = statusCode
                             if status == 401 {
                                 let errBytes = await Self.collectErrorBody(from: stream, limit: 1024)
                                 recordFailoverError(401, String(data: errBytes, encoding: .utf8) ?? "HTTP 401")
@@ -1704,45 +1876,34 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 return
                             }
 
-                            guard await writeSSEHeaders(to: client) else { return }
+                            guard await writeSSEHeaders(to: client) else { throw CancellationError() }
                             sseHeadersSent = true
-                            let anthropicConv = isAnthropic ? ProxyTranslators.AnthropicSSEConverter(requestedModel: requestedModel) : nil
-                            let openAIConv = isAnthropic ? nil : ProxyTranslators.OpenAISSEConverter(requestedModel: requestedModel)
-                            var usage = UsageTracker()
-                            var producedEvents = false
-
-                            let completed = try await Self.streamSSEPayloads(from: stream, client: client) { chunkData in
+                            let anthropicConv = isAnthropic ? ProxyTranslators.AnthropicSSEConverter(requestedModel: requestedModel, namespace: namespace) : nil
+                            let openAIConv = isAnthropic ? nil : ProxyTranslators.OpenAISSEConverter(requestedModel: requestedModel, namespace: namespace)
+                            let action = try await Self.streamSSEPayloads(from: stream, client: client) { chunkData in
+                                if chunkData == Data("[DONE]".utf8) { return .terminal }
                                 usage.absorbJSON(chunkData, detectFirstToken: true)
                                 let outEvents = isAnthropic
                                     ? (anthropicConv?.processAntigravityChunk(chunkData) ?? [])
                                     : (openAIConv?.processAntigravityChunk(chunkData) ?? [])
                                 let chunkErr = anthropicConv?.failedErrorMessage ?? openAIConv?.failedErrorMessage
-                                if !outEvents.isEmpty { producedEvents = true }
-                                for ev in outEvents {
-                                    if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
-                                        return false
-                                    }
-                                }
-                                return chunkErr == nil
+                                guard await self.deliverEvents(outEvents, to: client) else { return .downstreamClosed }
+                                return chunkErr == nil ? .proceed : .upstreamError
                             }
                             let streamErr = anthropicConv?.failedErrorMessage ?? openAIConv?.failedErrorMessage
-                            if completed && streamErr == nil {
-                                guard producedEvents else { throw URLError(.badServerResponse) }
+                            var delivered = action != .downstreamClosed
+                            if delivered && streamErr == nil {
+                                guard anthropicConv?.sawTerminal == true || openAIConv?.sawTerminal == true else { throw URLError(.badServerResponse) }
+                                delivered = await deliverEvents(anthropicConv?.finish() ?? openAIConv?.finish() ?? [], to: client)
+                            }
+                            if delivered { delivered = await finishChunkedStream(to: client) }
+                            if streamErr != nil { outcome = .failed }
+                            else if delivered {
                                 outcome = .succeeded
                                 lock.withLock { if pools === routing { stickyAntigravityAccountByGroup[agGroupKey] = account.id } }
-                                let finalEvents = isAnthropic
-                                    ? (anthropicConv?.finish() ?? [])
-                                    : (openAIConv?.finish() ?? [])
-                                for ev in finalEvents {
-                                    if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
-                                }
-                                await finishChunkedStream(to: client)
-                            } else if streamErr != nil {
-                                outcome = .failed
-                                await finishChunkedStream(to: client)
                             }
-                            let finalStatus = streamErr != nil ? (anthropicConv?.failedErrorCode ?? openAIConv?.failedErrorCode ?? 502) : (completed ? 200 : 499)
-                            let finalError = streamErr.map { String($0.prefix(120)) } ?? (completed ? nil : "Client disconnected")
+                            let finalStatus = !delivered ? 499 : (streamErr == nil ? 200 : (anthropicConv?.failedErrorCode ?? openAIConv?.failedErrorCode ?? 502))
+                            let finalError = delivered ? streamErr.map { String($0.prefix(120)) } : "Client disconnected"
                             emitLog(
                                 method: "POST",
                                 path: path,
@@ -1757,8 +1918,14 @@ public final class LocalProxyServer: @unchecked Sendable {
                             )
                             return
                         } else {
-                            let (data, resp) = try await Self.upstreamSession.data(for: urlReq)
-                            var status = (resp as? HTTPURLResponse)?.statusCode ?? 502
+                            var data = Data()
+                            for try await chunk in stream.chunks {
+                                try Task.checkCancellation()
+                                data.append(chunk)
+                                stream.delegate.consumed(chunk.count)
+                            }
+                            try Task.checkCancellation()
+                            var status = statusCode
                             var embeddedMessage: String?
                             if (200..<300).contains(status) {
                                 guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
@@ -1767,6 +1934,14 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 if let error = ProxyTranslators.upstreamError(root) {
                                     status = Self.antigravityErrorStatus(code: error.code, status: error.status)
                                     embeddedMessage = error.message
+                                } else {
+                                    usage.absorbDict(root)
+                                    guard ProxyTranslators.antigravityTerminalReason(root) != nil else {
+                                        await writeErrorJSON(to: client, status: 502, message: "Incomplete Antigravity response", isAnthropic: isAnthropic)
+                                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email,
+                                                status: 502, startTime: startTime, usage: usage, isStream: false, error: "Incomplete Antigravity response")
+                                        return
+                                    }
                                 }
                             }
                             if status == 401 {
@@ -1807,21 +1982,22 @@ public final class LocalProxyServer: @unchecked Sendable {
                                 return
                             }
 
-                            outcome = .succeeded
-                            lock.withLock { if pools === routing { stickyAntigravityAccountByGroup[agGroupKey] = account.id } }
-                            var usage = UsageTracker()
-                            usage.absorbJSON(data)
                             let translated = isAnthropic
-                                ? ProxyTranslators.antigravityToAnthropicResponse(data, requestedModel: requestedModel)
-                                : ProxyTranslators.antigravityToOpenAIResponse(data, requestedModel: requestedModel)
-                            await writeJSONResponse(to: client, status: 200, body: translated)
-                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 200, startTime: startTime, usage: usage, isStream: false)
+                                ? ProxyTranslators.antigravityToAnthropicResponse(data, requestedModel: requestedModel, namespace: namespace)
+                                : ProxyTranslators.antigravityToOpenAIResponse(data, requestedModel: requestedModel, namespace: namespace)
+                            let delivered = await writeJSONResponse(to: client, status: 200, body: translated)
+                            if delivered {
+                                outcome = .succeeded
+                                lock.withLock { if pools === routing { stickyAntigravityAccountByGroup[agGroupKey] = account.id } }
+                            }
+                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: delivered ? 200 : 499, startTime: startTime, usage: usage, isStream: false, error: delivered ? nil : "Client disconnected")
                             return
                         }
                     } catch {
-                        if sseHeadersSent {
-                            await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic)
-                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: 502, startTime: startTime, error: error.localizedDescription)
+                        if sseHeadersSent || client.isClosed || Task.isCancelled {
+                            if sseHeadersSent { await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic) }
+                            let closed = client.isClosed || Task.isCancelled
+                            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: account.email, status: closed ? 499 : 502, startTime: startTime, usage: usage, isStream: isStream, error: closed ? "Client disconnected" : error.localizedDescription)
                             return
                         }
                         recordFailoverError(502, error.localizedDescription)
@@ -1844,7 +2020,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         await writeErrorJSON(to: client, status: lastStatus, message: String(lastErrorMsg.prefix(400)), isAnthropic: isAnthropic)
-        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: "Antigravity Pool", status: lastStatus, startTime: startTime, error: String(lastErrorMsg.prefix(120)))
+        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: resolvedModel, route: "Antigravity Pool", status: lastStatus, startTime: startTime, isStream: isStream, error: String(lastErrorMsg.prefix(120)))
     }
 
     // MARK: - Native Codex (ChatGPT Multi-Account Pool with Auto-Failover)
@@ -1913,7 +2089,7 @@ public final class LocalProxyServer: @unchecked Sendable {
             headers: originalHeaders,
             resolvedModel: resolvedModel
         )
-        let sessionKey = "\(resolvedModel)|\(promptCacheKey)"
+        let sessionKey = CodexTranslators.conversationKey(from: bodyObj, headers: originalHeaders, resolvedModel: resolvedModel)
         let payloadObj = isAnthropic
             ? CodexTranslators.anthropicToCodexResponses(bodyObj, resolvedModel: resolvedModel, promptCacheKey: promptCacheKey)
             : CodexTranslators.openAIToCodexResponses(bodyObj, resolvedModel: resolvedModel, promptCacheKey: promptCacheKey)
@@ -1982,10 +2158,13 @@ public final class LocalProxyServer: @unchecked Sendable {
 
                 let routeLabel = "Codex (\(auth.email ?? candidate.displayEmail))"
                 var sseHeadersSent = false
+                var usage = UsageTracker()
+                var headerQuota: CodexQuotaSnapshot?
                 do {
-                    let (status, respHeaders, stream) = try await Self.openUpstreamStreamWithHeaders(for: req)
+                    let (status, respHeaders, stream) = try await openUpstreamStream(for: req, client: client)
+                    defer { stream.delegate.cancel() }
                     // Merge partial headers under the store lock, not against the pre-request snapshot.
-                    let headerQuota = CodexAuthStore.parseRateLimitHeaders(respHeaders, existing: nil)
+                    headerQuota = CodexAuthStore.parseRateLimitHeaders(respHeaders, existing: nil)
 
                     if status == 401 {
                         let initialErrData = await Self.collectErrorBody(from: stream)
@@ -2145,146 +2324,86 @@ public final class LocalProxyServer: @unchecked Sendable {
                             || m.contains("usage_limit_reached") || m.contains("quota_exceeded")
                     }
 
-                    var usage = UsageTracker()
                     if isStream {
-                        guard await writeSSEHeaders(to: client) else { return }
+                        guard await writeSSEHeaders(to: client) else { throw CancellationError() }
                         sseHeadersSent = true
-                        let aConv = isAnthropic ? CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: requestedModel) : nil
-                        let oConv = isAnthropic ? nil : CodexTranslators.CodexToOpenAISSEConverter(requestedModel: requestedModel)
-
-                        let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
-                            usage.absorbJSON(d, detectFirstToken: true)
-                            let outEvents = isAnthropic
-                                ? (aConv?.processEvent(d) ?? [])
-                                : (oConv?.processEvent(d) ?? [])
-                            let streamErr = aConv?.failedErrorMessage ?? oConv?.failedErrorMessage
-                            for ev in outEvents {
-                                if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
-                                    return false
-                                }
-                            }
-                            return streamErr == nil
-                        }
-                        let streamErr = aConv?.failedErrorMessage ?? oConv?.failedErrorMessage
-                        let streamErrCode = aConv?.failedErrorCode ?? oConv?.failedErrorCode
-                        if completed && streamErr == nil {
-                            guard usage.sawCodexTerminal else { throw URLError(.badServerResponse) }
-                            outcome = .succeeded
-                            storeCodexTurnState(respHeaders["x-codex-turn-state"], key: turnKey, sequence: turnNumber, routing: routing)
-                            let finalEvents = isAnthropic ? (aConv?.finish() ?? []) : (oConv?.finish() ?? [])
-                            for ev in finalEvents {
-                                if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
-                            }
-                            codexStore.recordSuccess(accountId: candidate.id, quotaUpdate: headerQuota)
-                            onCodexAccountsChanged?()
-                        } else if let errMsg = streamErr {
-                            if isCodexStreamUsageLimit(code: streamErrCode, message: errMsg) {
-                                outcome = .failed
-                                codexStore.recordRateLimit(accountId: candidate.id, resetAt: nil, error: errMsg, quotaUpdate: headerQuota)
-                                onCodexAccountsChanged?()
-                            } else if let headerQuota {
-                                codexStore.updateQuota(accountId: candidate.id, quota: headerQuota, preserveCooldown: true)
-                                onCodexAccountsChanged?()
-                            }
-                        } else if let headerQuota {
-                            codexStore.updateQuota(accountId: candidate.id, quota: headerQuota, preserveCooldown: true)
-                            onCodexAccountsChanged?()
-                        }
-                        let finalStatus = streamErr != nil ? (isCodexStreamUsageLimit(code: streamErrCode, message: streamErr!) ? 429 : 502) : (completed ? 200 : 499)
-                        let finalError = streamErr.map { String($0.prefix(120)) } ?? (completed ? nil : "Client disconnected")
-                        emitLog(
-                            method: "POST",
-                            path: path,
-                            reqModel: requestedModel,
-                            resModel: loggedModel,
-                            route: routeLabel,
-                            status: finalStatus,
-                            startTime: startTime,
-                            usage: usage,
-                            isStream: true,
-                            error: finalError
-                        )
-                        if completed || streamErr != nil {
-                            await finishChunkedStream(to: client)
-                        }
-                    } else {
-                        let agg = CodexTranslators.CodexResponseAggregator()
-                        let completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
-                            usage.absorbJSON(d)
-                            agg.processEvent(d)
-                            return !client.isClosed && agg.failedErrorMessage == nil
-                        }
-                        if let errMsg = agg.failedErrorMessage {
-                            let isLimit = isCodexStreamUsageLimit(code: agg.failedErrorCode, message: errMsg)
-                            if isLimit {
-                                if rateLimitedFallback == nil { rateLimitedFallback = (429, errMsg, routeLabel) }
-                                outcome = .failed
-                                codexStore.recordRateLimit(accountId: candidate.id, resetAt: nil, error: errMsg, quotaUpdate: headerQuota)
-                            } else if let headerQuota {
-                                codexStore.updateQuota(accountId: candidate.id, quota: headerQuota, preserveCooldown: true)
-                            }
-                            onCodexAccountsChanged?()
-                            let errStatus = isLimit ? 429 : 502
-                            lastStatus = errStatus
-                            lastErrorMsg = errMsg
-                            lastRoute = routeLabel
-                            if hasMoreCandidates {
-                                break // Fail over cleanly since no HTTP response headers were sent yet
-                            }
-                            await writeErrorJSON(to: client, status: errStatus, message: String(errMsg.prefix(400)), isAnthropic: isAnthropic)
-                            emitLog(
-                                method: "POST",
-                                path: path,
-                                reqModel: requestedModel,
-                                resModel: loggedModel,
-                                route: routeLabel,
-                                status: errStatus,
-                                startTime: startTime,
-                                usage: usage,
-                                isStream: false,
-                                error: String(errMsg.prefix(120))
-                            )
-                            return
-                        }
-                        if completed {
-                            guard usage.sawCodexTerminal else { throw URLError(.badServerResponse) }
-                            outcome = .succeeded
-                            storeCodexTurnState(respHeaders["x-codex-turn-state"], key: turnKey, sequence: turnNumber, routing: routing)
-                            codexStore.recordSuccess(accountId: candidate.id, quotaUpdate: headerQuota)
-                            onCodexAccountsChanged?()
-                            let outData = isAnthropic
-                                ? agg.buildAnthropicJSON(requestedModel: requestedModel)
-                                : agg.buildOpenAIJSON(requestedModel: requestedModel)
-                            await writeJSONResponse(to: client, status: 200, body: outData)
-                        }
-                        emitLog(
-                            method: "POST",
-                            path: path,
-                            reqModel: requestedModel,
-                            resModel: loggedModel,
-                            route: routeLabel,
-                            status: completed ? 200 : 499,
-                            startTime: startTime,
-                            usage: usage,
-                            isStream: false,
-                            error: completed ? nil : "Client disconnected"
-                        )
                     }
+                    let aConv = isStream && isAnthropic ? CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: requestedModel) : nil
+                    let oConv = isStream && !isAnthropic ? CodexTranslators.CodexToOpenAISSEConverter(requestedModel: requestedModel) : nil
+                    let agg = isStream ? nil : CodexTranslators.CodexResponseAggregator()
+                    let action = try await Self.streamSSEPayloads(from: stream, client: client) { data in
+                        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                            throw URLError(.cannotParseResponse)
+                        }
+                        usage.absorbDict(root, detectFirstToken: true)
+                        agg?.processEvent(data)
+                        let events = aConv?.processEvent(data) ?? oConv?.processEvent(data) ?? []
+                        guard await self.deliverEvents(events, to: client) else { return .downstreamClosed }
+                        if (agg?.failedErrorMessage ?? aConv?.failedErrorMessage ?? oConv?.failedErrorMessage) != nil { return .upstreamError }
+                        return usage.sawCodexTerminal ? .terminal : .proceed
+                    }
+                    stream.delegate.cancel()
+                    guard action != .proceed else { throw URLError(.badServerResponse) }
+                    let failure = agg?.failedErrorMessage ?? aConv?.failedErrorMessage ?? oConv?.failedErrorMessage
+                    let code = agg?.failedErrorCode ?? aConv?.failedErrorCode ?? oConv?.failedErrorCode
+                    let limited = failure.map { isCodexStreamUsageLimit(code: code, message: $0) } ?? false
+                    var delivered = action != .downstreamClosed
+                    if let failure, limited {
+                        outcome = .failed
+                        let body = agg?.failureBody ?? aConv?.failureBody ?? oConv?.failureBody ?? Data()
+                        let reset = CodexAuthStore.parseRateLimitErrorResetAt(body: body, headers: respHeaders)
+                        codexStore.recordRateLimit(accountId: candidate.id, resetAt: reset, error: failure, quotaUpdate: headerQuota)
+                    } else if usage.sawCodexTerminal {
+                        codexStore.recordSuccess(accountId: candidate.id, quotaUpdate: headerQuota)
+                    } else if let headerQuota {
+                        codexStore.updateQuota(accountId: candidate.id, quota: headerQuota, preserveCooldown: true)
+                    }
+                    onCodexAccountsChanged?()
+                    let statusCode = limited ? 429 : (failure == nil ? 200 : 502)
+                    if let failure, !isStream, delivered {
+                        if limited && !usage.generationStarted && (usage.outputTokens ?? 0) == 0 && hasMoreCandidates && !Task.isCancelled {
+                            rateLimitedFallback = rateLimitedFallback ?? (429, failure, routeLabel)
+                            break
+                        }
+                        delivered = await writeErrorJSON(to: client, status: statusCode, message: String(failure.prefix(400)), isAnthropic: isAnthropic)
+                    } else if action == .terminal {
+                        if let agg {
+                            let data = isAnthropic ? agg.buildAnthropicJSON(requestedModel: requestedModel) : agg.buildOpenAIJSON(requestedModel: requestedModel)
+                            delivered = await writeJSONResponse(to: client, status: 200, body: data)
+                        } else {
+                            delivered = await deliverEvents(aConv?.finish() ?? oConv?.finish() ?? [], to: client)
+                        }
+                    }
+                    if delivered && isStream { delivered = await finishChunkedStream(to: client) }
+                    if delivered && action == .terminal {
+                        outcome = .succeeded
+                        storeCodexTurnState(respHeaders["x-codex-turn-state"], key: turnKey, sequence: turnNumber, routing: routing)
+                    }
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel,
+                            status: delivered ? statusCode : 499, startTime: startTime, usage: usage, isStream: isStream,
+                            error: delivered ? failure.map { String($0.prefix(120)) } : "Client disconnected")
                     return
                 } catch {
+                    if let headerQuota {
+                        codexStore.updateQuota(accountId: candidate.id, quota: headerQuota, preserveCooldown: true)
+                        onCodexAccountsChanged?()
+                    }
+                    let cancelled = Task.isCancelled || client.isClosed || error is CancellationError || (error as? URLError)?.code == .cancelled
+                    if !cancelled && !sseHeadersSent && !usage.generationStarted && (usage.outputTokens ?? 0) == 0 && hasMoreCandidates {
+                        lastStatus = 502
+                        lastErrorMsg = error.localizedDescription
+                        lastRoute = routeLabel
+                        break
+                    }
                     if sseHeadersSent {
                         await writeSSEStreamError(to: client, message: error.localizedDescription, isAnthropic: isAnthropic)
-                        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 502, startTime: startTime, error: error.localizedDescription)
-                        return
+                    } else if !client.isClosed {
+                        await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
                     }
-                    lastStatus = 502
-                    lastErrorMsg = error.localizedDescription
-                    lastRoute = routeLabel
-                    if hasMoreCandidates {
-                        break // Try next healthy ChatGPT account on pre-stream network error
-                    }
-                    await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
-                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel, status: 502, startTime: startTime, error: error.localizedDescription)
+                    let closed = client.isClosed || Task.isCancelled
+                    emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: routeLabel,
+                            status: closed ? 499 : 502, startTime: startTime, usage: usage, isStream: isStream,
+                            error: closed ? "Client disconnected" : error.localizedDescription)
                     return
                 }
             }
@@ -2292,7 +2411,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         await writeErrorJSON(to: client, status: lastStatus, message: String(lastErrorMsg.prefix(400)), isAnthropic: isAnthropic)
-        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: lastRoute, status: lastStatus, startTime: startTime, error: String(lastErrorMsg.prefix(120)))
+        emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: lastRoute, status: lastStatus, startTime: startTime, isStream: isStream, error: String(lastErrorMsg.prefix(120)))
     }
 
     // MARK: - Custom Provider Forwarding (Same-Protocol Passthrough + Cross-Protocol Translation)
@@ -2330,8 +2449,8 @@ public final class LocalProxyServer: @unchecked Sendable {
         } else {
             targetURLStr = base.hasSuffix("/v1") ? "\(base)/chat/completions" : "\(base)/v1/chat/completions"
         }
-        guard let targetURL = URL(string: targetURLStr) else {
-            await writeErrorJSON(to: client, status: 500, message: "Invalid provider base URL: \(base)", isAnthropic: isAnthropic)
+        guard provider.isValidBaseURL, let targetURL = URL(string: targetURLStr) else {
+            await writeErrorJSON(to: client, status: 500, message: "Invalid provider base URL", isAnthropic: isAnthropic)
             return
         }
 
@@ -2376,9 +2495,11 @@ public final class LocalProxyServer: @unchecked Sendable {
         req.httpBody = payloadData
 
         var sseHeadersSent = false
+        var usage = UsageTracker()
         do {
             if isStream {
-                let (status, stream) = try await Self.openUpstreamStream(for: req)
+                let (status, _, stream) = try await openUpstreamStream(for: req, client: client)
+                defer { stream.delegate.cancel() }
                 if !(200..<300).contains(status) {
                     let errData = await Self.collectErrorBody(from: stream)
                     let errStr = GoogleAPIClient.sanitizeHTTPErrorBody(errData, status: status)
@@ -2391,97 +2512,58 @@ public final class LocalProxyServer: @unchecked Sendable {
                     emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, error: String(errStr.prefix(120)))
                     return
                 }
-                guard await writeSSEHeaders(to: client) else { return }
+                guard await writeSSEHeaders(to: client) else { throw CancellationError() }
                 sseHeadersSent = true
-                var usage = UsageTracker()
                 var completed = true
                 var crossStreamErr: String? = nil
 
                 if !needsCrossTranslation {
                     // Buffered chunk passthrough with immediate client-disconnect cancellation + SSE usage telemetry
-                    var telemetryBuf = Data()
-                    let maxTelemetryLine = 2 * 1024 * 1024
-                    for try await chunk in stream {
+                    var parser = SSEParser()
+                    for try await chunk in stream.chunks {
+                        defer { stream.delegate.consumed(chunk.count) }
                         if client.isClosed || Task.isCancelled {
                             completed = false
                             break
                         }
-                        if !(await writeChunkedData(to: client, data: chunk)) {
+                        var cursor = chunk.startIndex
+                        while let data = try parser.next(in: chunk, cursor: &cursor) {
+                            usage.absorbJSON(data, detectFirstToken: true)
+                        }
+                        // Never insert a disconnect probe into a split upstream event.
+                        if !(await writeChunkedData(to: client, data: chunk, atEventBoundary: parser.atEventBoundary)) {
                             completed = false
                             break
                         }
-                        if telemetryBuf.count + chunk.count <= maxTelemetryLine {
-                            telemetryBuf.append(chunk)
-                            while let nlIdx = telemetryBuf.firstIndex(of: 0x0A) {
-                                let rawLine = telemetryBuf[..<nlIdx]
-                                telemetryBuf.removeSubrange(...nlIdx)
-                                if let line = String(data: rawLine, encoding: .utf8)?
-                                    .trimmingCharacters(in: .whitespacesAndNewlines),
-                                   line.hasPrefix("data:") {
-                                    let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                                    if !payloadStr.isEmpty && payloadStr != "[DONE]",
-                                       let d = payloadStr.data(using: .utf8) {
-                                        usage.absorbJSON(d, detectFirstToken: true)
-                                    }
-                                }
-                            }
-                        } else {
-                            telemetryBuf.removeAll(keepingCapacity: false)
-                        }
                     }
+                    if let data = try parser.finish() { usage.absorbJSON(data, detectFirstToken: true) }
                     if Task.isCancelled { completed = false }
-                    if completed, !telemetryBuf.isEmpty,
-                       let line = String(data: telemetryBuf, encoding: .utf8)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                       line.hasPrefix("data:") {
-                        let payloadStr = line.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                        if !payloadStr.isEmpty && payloadStr != "[DONE]",
-                           let d = payloadStr.data(using: .utf8) {
-                            usage.absorbJSON(d, detectFirstToken: true)
-                        }
-                    }
-                } else if isAnthropic && !upstreamIsAnthropic {
-                    // OpenAI SSE -> Anthropic SSE
-                    let conv = ProxyTranslators.OpenAIToAnthropicSSEConverter(requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
-                    completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
-                        usage.absorbJSON(d, detectFirstToken: true)
-                        for ev in conv.processOpenAIChunk(d) {
-                            if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
-                                return false
-                            }
-                        }
-                        return conv.failedErrorMessage == nil
-                    }
-                    crossStreamErr = conv.failedErrorMessage
-                    if completed && crossStreamErr == nil {
-                        for ev in conv.finish() {
-                            if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
-                        }
-                    }
                 } else {
-                    // Anthropic SSE -> OpenAI SSE
-                    let conv = ProxyTranslators.AnthropicToOpenAISSEConverter(requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
-                    completed = try await Self.streamSSEPayloads(from: stream, client: client) { d in
-                        usage.absorbJSON(d, detectFirstToken: true)
-                        for ev in conv.processAnthropicChunk(d) {
-                            if !(await self.writeChunkedData(to: client, data: Data(ev.utf8))) {
-                                return false
-                            }
+                    let model = requestedModel.isEmpty ? effectiveModel : requestedModel
+                    let toAnthropic = isAnthropic ? ProxyTranslators.OpenAIToAnthropicSSEConverter(requestedModel: model) : nil
+                    let toOpenAI = isAnthropic ? nil : ProxyTranslators.AnthropicToOpenAISSEConverter(requestedModel: model)
+                    let action = try await Self.streamSSEPayloads(from: stream, client: client) { data in
+                        usage.absorbJSON(data, detectFirstToken: true)
+                        let events = toAnthropic?.processOpenAIChunk(data) ?? toOpenAI?.processAnthropicChunk(data) ?? []
+                        if (toAnthropic?.failedErrorMessage ?? toOpenAI?.failedErrorMessage) != nil && events.isEmpty {
+                            throw URLError(.cannotParseResponse)
                         }
-                        return conv.failedErrorMessage == nil
+                        guard await self.deliverEvents(events, to: client) else { return .downstreamClosed }
+                        if (toAnthropic?.failedErrorMessage ?? toOpenAI?.failedErrorMessage) != nil { return .upstreamError }
+                        // OpenAI can send usage after finish_reason but before [DONE].
+                        return toOpenAI?.sawTerminal == true || data == Data("[DONE]".utf8) ? .terminal : .proceed
                     }
-                    crossStreamErr = conv.failedErrorMessage
+                    completed = action != .downstreamClosed
+                    crossStreamErr = toAnthropic?.failedErrorMessage ?? toOpenAI?.failedErrorMessage
                     if completed && crossStreamErr == nil {
-                        for ev in conv.finish() {
-                            if !(await writeChunkedData(to: client, data: Data(ev.utf8))) { break }
-                        }
+                        guard toAnthropic?.sawTerminal == true || toOpenAI?.sawTerminal == true else { throw URLError(.badServerResponse) }
+                        completed = await deliverEvents(toAnthropic?.finish() ?? toOpenAI?.finish() ?? [], to: client)
                     }
                 }
 
-                if completed || crossStreamErr != nil {
-                    await finishChunkedStream(to: client)
-                }
-                let finalStatus = crossStreamErr != nil ? 502 : (completed ? status : 499)
-                let finalError = crossStreamErr.map { String($0.prefix(120)) } ?? (completed ? nil : "Client disconnected")
+                if completed { completed = await finishChunkedStream(to: client) }
+                let finalStatus = !completed ? 499 : (crossStreamErr != nil ? 502 : status)
+                let finalError = completed ? crossStreamErr.map { String($0.prefix(120)) } : "Client disconnected"
                 emitLog(
                     method: "POST",
                     path: path,
@@ -2508,7 +2590,6 @@ public final class LocalProxyServer: @unchecked Sendable {
                     emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, error: String(errStr.prefix(120)))
                     return
                 }
-                var usage = UsageTracker()
                 usage.absorbJSON(data)
                 let outData: Data
                 if !needsCrossTranslation {
@@ -2518,8 +2599,8 @@ public final class LocalProxyServer: @unchecked Sendable {
                 } else {
                     outData = ProxyTranslators.anthropicResponseToOpenAI(data, requestedModel: requestedModel.isEmpty ? effectiveModel : requestedModel)
                 }
-                await writeJSONResponse(to: client, status: status, body: outData)
-                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: status, startTime: startTime, usage: usage, isStream: false)
+                let delivered = await writeJSONResponse(to: client, status: status, body: outData)
+                emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: delivered ? status : 499, startTime: startTime, usage: usage, isStream: false, error: delivered ? nil : "Client disconnected")
             }
         } catch {
             if sseHeadersSent {
@@ -2527,16 +2608,14 @@ public final class LocalProxyServer: @unchecked Sendable {
             } else {
                 await writeErrorJSON(to: client, status: 502, message: error.localizedDescription, isAnthropic: isAnthropic)
             }
-            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: 502, startTime: startTime, error: error.localizedDescription)
+            let closed = client.isClosed || Task.isCancelled
+            emitLog(method: "POST", path: path, reqModel: requestedModel, resModel: loggedModel, route: provider.name, status: closed ? 499 : 502, startTime: startTime, usage: usage, isStream: isStream, error: closed ? "Client disconnected" : error.localizedDescription)
         }
     }
 
-    private func updateCachedAccount(_ updated: ManagedAccount, refreshID: UUID) -> Bool {
+    private func isCurrent(_ account: ManagedAccount) -> Bool {
         lock.withLock {
-            guard inFlightAccountRefreshes[updated.id]?.id == refreshID,
-                  let idx = currentAccounts.firstIndex(where: { $0.id == updated.id }) else { return false }
-            currentAccounts[idx].token = updated.token
-            return true
+            currentAccounts.contains { $0.id == account.id && $0.email == account.email && $0.isHealthyForUse && $0.token == account.token }
         }
     }
 
@@ -2640,7 +2719,7 @@ public final class LocalProxyServer: @unchecked Sendable {
         }
 
         if let expect = headers["expect"]?.lowercased(), expect.contains("100-continue") {
-            guard await client.sendAll(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8)) else {
+            guard await client.sendAll(Data("HTTP/1.1 100 Continue\r\n\r\n".utf8), interim: true) else {
                 return nil
             }
         }
@@ -2786,21 +2865,28 @@ public final class LocalProxyServer: @unchecked Sendable {
 
     private func writeSSEHeaders(to client: AsyncClientConnection) async -> Bool {
         let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream; charset=utf-8\r\nCache-Control: no-cache\r\nTransfer-Encoding: chunked\r\nConnection: close\r\n\r\n"
-        return await client.sendAll(Data(head.utf8))
+        return await client.sendAll(Data(head.utf8), startsSSE: true)
     }
 
-    private func writeChunkedData(to client: AsyncClientConnection, data: Data) async -> Bool {
+    private func deliverEvents(_ events: [String], to client: AsyncClientConnection) async -> Bool {
+        for event in events {
+            guard await writeChunkedData(to: client, data: Data(event.utf8)) else { return false }
+        }
+        return !client.isClosed
+    }
+
+    private func writeChunkedData(to client: AsyncClientConnection, data: Data, atEventBoundary: Bool? = nil) async -> Bool {
         guard !data.isEmpty else { return !client.isClosed }
         let hex = String(data.count, radix: 16)
         var frame = Data("\(hex)\r\n".utf8)
         frame.append(data)
         frame.append(Data("\r\n".utf8))
-        return await client.sendAll(frame)
+        return await client.sendAll(frame, atEventBoundary: atEventBoundary)
     }
 
     @discardableResult
     private func finishChunkedStream(to client: AsyncClientConnection) async -> Bool {
-        await client.sendAll(Data("0\r\n\r\n".utf8))
+        await client.sendAll(Data("0\r\n\r\n".utf8), finishes: true)
     }
 
     static func estimateTokensExcludingBase64(_ body: Data) -> Int {

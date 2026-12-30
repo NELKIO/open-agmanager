@@ -8,6 +8,1113 @@ import SQLite3
 @Suite("OpenAGCore Regression & Proxy Tests")
 struct OpenAGCoreTests {
 
+    // MARK: - Streaming incident and protocol boundaries
+
+    private func sandbox() throws -> URL {
+        let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+        try FileManager.default.createDirectory(at: dir, withIntermediateDirectories: false)
+        return dir
+    }
+
+    private func pool(_ dir: URL, ids: [String] = []) throws -> CodexAuthStore {
+        let store = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
+        for id in ids {
+            try store.upsertAccount(auth: .init(accessToken: "fixture-\(id)", refreshToken: "",
+                expiresAt: Int64(Date().timeIntervalSince1970) + 3600, accountId: id))
+        }
+        return store
+    }
+
+    private static func sendAll(_ data: Data, to fd: Int32) -> Bool {
+        var timeout = timeval(tv_sec: 5, tv_usec: 0)
+        setsockopt(fd, SOL_SOCKET, SO_SNDTIMEO, &timeout, socklen_t(MemoryLayout.size(ofValue: timeout)))
+        var yes: Int32 = 1
+        setsockopt(fd, SOL_SOCKET, SO_NOSIGPIPE, &yes, 4)
+        return data.withUnsafeBytes { bytes in
+            var sent = 0
+            while sent < bytes.count {
+                let n = Darwin.send(fd, bytes.baseAddress!.advanced(by: sent), bytes.count - sent, 0)
+                if n < 0 && errno == EINTR { continue }
+                guard n > 0 else { return false }
+                sent += n
+            }
+            return true
+        }
+    }
+
+    private static func respond(_ fd: Int32, _ body: Data, reset: Bool = false, headers: String = "") {
+        let length = body.count + (reset ? 100 : 0)
+        let head = "HTTP/1.1 200 OK\r\nContent-Type: text/event-stream\r\nContent-Length: \(length)\r\n\(headers)Connection: close\r\n\r\n"
+        guard sendAll(Data(head.utf8), to: fd), sendAll(body, to: fd), reset else { return }
+        // Flush the complete event before aborting the deliberately unfinished HTTP body.
+        usleep(40_000)
+        var abort = linger(l_onoff: 1, l_linger: 0)
+        setsockopt(fd, SOL_SOCKET, SO_LINGER, &abort, socklen_t(MemoryLayout<linger>.size))
+    }
+
+    private func startProxy(_ upstream: MockCodexCacheProbeServer, store: CodexAuthStore,
+                            logs: LogRecorder = LogRecorder(), custom: ProviderProtocol? = nil,
+                            accounts: [ManagedAccount] = []) throws -> LocalProxyServer {
+        let url = URL(string: "http://127.0.0.1:\(try upstream.start())")!
+        let providers = custom.map { [CustomAPIProvider(id: "fixture", name: "Fixture", protocolKind: $0,
+            baseURL: url.absoluteString, defaultModel: "fixture")] } ?? []
+        let target = custom != nil ? "fixture" : (accounts.isEmpty ? ProxyConfig.codexTargetId : ProxyConfig.antigravityTargetId)
+        let config = ProxyConfig(defaultTargetId: target, antigravityEnabled: !accounts.isEmpty,
+                                 codexEnabled: target == ProxyConfig.codexTargetId, providers: providers)
+        let proxy = LocalProxyServer(config: config, accounts: accounts, codexStore: store,
+                                     codexResponsesURL: url, antigravityEndpoint: url)
+        proxy.onRequestLog = { logs.append($0) }
+        try proxy.start(port: 0)
+        return proxy
+    }
+
+    private func post(_ proxy: LocalProxyServer, anthropic: Bool = true, stream: Bool = true,
+                      model: String = "gpt-6.3-astra", extra: JSONObject = [:], session: String? = nil) async throws -> (Int, String) {
+        let path = anthropic ? "messages" : "chat/completions"
+        var request = URLRequest(url: URL(string: "http://127.0.0.1:\(proxy.activePort)/v1/\(path)")!, timeoutInterval: 5)
+        request.httpMethod = "POST"
+        request.setValue("application/json", forHTTPHeaderField: "Content-Type")
+        request.setValue(session, forHTTPHeaderField: "x-session-id")
+        var body = extra
+        body["messages"] = [["role": "user", "content": "test"]]
+        body["model"] = model
+        body["stream"] = stream
+        request.httpBody = try JSONSerialization.data(withJSONObject: body)
+        let (data, response) = try await URLSession.shared.data(for: request)
+        return ((response as? HTTPURLResponse)?.statusCode ?? 0, String(decoding: data, as: UTF8.self))
+    }
+
+    private func rawStream(_ proxy: LocalProxyServer, model: String) throws -> Int32 {
+        let fd = connectLoopback(port: proxy.activePort)
+        guard fd >= 0 else { throw POSIXError(.ECONNREFUSED) }
+        let body = #"{"model":"\#(model)","stream":true,"messages":[{"role":"user","content":"test"}]}"#
+        let head = "POST /v1/chat/completions HTTP/1.1\r\nHost: localhost\r\nContent-Type: application/json\r\nContent-Length: \(body.utf8.count)\r\n\r\n"
+        guard Self.sendAll(Data((head + body).utf8), to: fd) else { Darwin.close(fd); throw POSIXError(.EIO) }
+        return fd
+    }
+
+    @Test("Codex budgets survive translation with native xhigh, validated precedence and no implicit default")
+    func codexBudgets() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let upstream = MockCodexCacheProbeServer()
+        defer { upstream.stop() }
+        let proxy = try startProxy(upstream, store: pool(dir, ids: ["one"]))
+        defer { proxy.stop() }
+        let cases: [(Bool, JSONObject, Int?)] = [
+            (true, ["max_tokens": 32768, "output_config": ["effort": "xhigh"]], 32768),
+            (false, ["max_completion_tokens": 8192], 8192), (false, ["max_tokens": 4096], 4096),
+            (false, ["max_tokens": 4096, "max_completion_tokens": 8192], 8192),
+            (false, ["max_tokens": 512, "max_completion_tokens": false], 512),
+            (true, ["max_tokens": 1], 16), (false, ["max_completion_tokens": 15], 16),
+            (true, [:], nil), (false, [:], nil)
+        ]
+        for (anthropic, extra, expected) in cases {
+            let response = try await post(proxy, anthropic: anthropic, stream: false, extra: extra)
+            #expect(response.0 == 200)
+            let body = try jsonObject(#require(upstream.capturedRequests.last).body)
+            #expect(body["max_output_tokens"] as? Int == expected)
+            if expected == nil { #expect(body["max_output_tokens"] == nil) }
+            if expected == 32768 { #expect((body["reasoning"] as? JSONObject)?["effort"] as? String == "xhigh") }
+        }
+        for bad in [0, -1, true, false, NSNull(), 12.5, "32"] as [Any] {
+            let a = CodexTranslators.anthropicToCodexResponses(["max_tokens": bad], resolvedModel: "gpt-6.3-astra")
+            let o = CodexTranslators.openAIToCodexResponses(["max_completion_tokens": bad, "max_tokens": bad], resolvedModel: "gpt-6.3-astra")
+            #expect(a["max_output_tokens"] == nil && o["max_output_tokens"] == nil)
+        }
+    }
+
+    @Test("Mixed SSE newlines and multiline events survive every byte boundary")
+    func mixedSSE() throws {
+        var parser = LocalProxyServer.SSEParser()
+        var results = [String]()
+        for byte in ": comment\r\nevent: test\ndata: {\r\ndata:  \"text\":\"π\"}\n\rdata: last\r\rdata: [DONE]".utf8 {
+            var cursor = 0
+            if let payload = try parser.next(in: Data([byte]), cursor: &cursor) { results.append(String(decoding: payload, as: UTF8.self)) }
+        }
+        let last = try parser.finish()
+        results.append(String(decoding: try #require(last), as: UTF8.self))
+        #expect(results == ["{\n \"text\":\"π\"}", "last", "[DONE]"])
+    }
+
+    @Test("Codex terminal events win over transport reset in both protocols and delivery modes")
+    func terminalBeforeReset() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let logs = LogRecorder()
+        let upstream = MockCodexCacheProbeServer { fd, index in
+            let type = index <= 4 ? "completed" : "incomplete"
+            let delta = "data: {\"type\":\"response.output_text.delta\",\r\ndata: \"delta\":\"answer\"}\n\n"
+            let end = #"data: {"type":"response.\#(type)","response":{"status":"\#(type)","incomplete_details":{"reason":"max_output_tokens"},"usage":{"output_tokens":8}}}"#
+            Self.respond(fd, Data((delta + end + "\r\n\r\n").utf8), reset: true)
+        }
+        defer { upstream.stop() }
+        let proxy = try startProxy(upstream, store: pool(dir, ids: ["a", "b"]), logs: logs)
+        defer { proxy.stop() }
+        for incomplete in [false, true] {
+            for anthropic in [true, false] {
+                for stream in [true, false] {
+                    let (status, body) = try await post(proxy, anthropic: anthropic, stream: stream)
+                    let finish = incomplete ? (anthropic ? "max_tokens" : "length") : (anthropic ? "end_turn" : "stop")
+                    #expect(status == 200 && body.contains("answer") && body.contains("\"\(finish)\""))
+                    #expect(!body.contains("interrupted"))
+                }
+            }
+        }
+        #expect(upstream.capturedRequests.count == 8)
+        let entries = await logs.waitForEntries(8)
+        #expect(entries.map(\.statusCode) == Array(repeating: 200, count: 8))
+    }
+
+    @Test("Interrupted Codex generation retains TTFT, measured usage, passive quota and concurrent cooldown; no replay")
+    func codexInterrupted() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try pool(dir, ids: ["a", "b"])
+        let logs = LogRecorder()
+        let now = Int64(Date().timeIntervalSince1970)
+        let upstream = MockCodexCacheProbeServer { fd, index in
+            if index == 2 {
+                for id in ["a", "b"] { store.recordRateLimit(accountId: id, resetAt: now + 600, error: "limit", now: now) }
+            }
+            let data = #"data: {"type":"response.output_text.delta","delta":"partial","response":{"usage":{"input_tokens":45,"output_tokens":7,"input_tokens_details":{"cached_tokens":12}}}}"#
+            Self.respond(fd, Data((data + "\n\n").utf8), reset: true,
+                         headers: "x-codex-secondary-used-percent: \(index * 17)\r\nx-codex-secondary-reset-after-seconds: 3600\r\n")
+        }
+        defer { upstream.stop() }
+        let proxy = try startProxy(upstream, store: store, logs: logs)
+        defer { proxy.stop() }
+        let buffered = try await post(proxy, stream: false)
+        #expect(buffered.0 == 502)
+        #expect(upstream.capturedRequests.count == 1)
+        let streamed = try await post(proxy)
+        #expect(streamed.0 == 200 && streamed.1.contains("partial") && streamed.1.contains("interrupted"))
+        #expect(!streamed.1.contains("end_turn"))
+        #expect(upstream.capturedRequests.count == 2)
+        let entries = await logs.waitForEntries(2)
+        let log = try #require(entries.last)
+        #expect(entries.count == 2 && entries.first?.statusCode == 502)
+        #expect(log.statusCode == 502 && log.isStream == true && log.ttftMs != nil)
+        #expect(log.inputTokens == 45 && log.outputTokens == 7 && log.cacheReadTokens == 12)
+        let id = try #require(upstream.capturedRequests.last?.account)
+        let account = try #require(store.loadAccounts().first { $0.id == id })
+        #expect(account.quota?.secondaryUsedPercent == 34)
+        #expect(account.cooldownUntil == now + 600 && account.lastError == "limit")
+    }
+
+    @Test("Usage-limit SSE preserves the provider reset, and malformed terminal envelopes cannot signal success")
+    func codexFailureReset() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let reset = Int64(Date().timeIntervalSince1970) + 3600
+        let store = try pool(dir, ids: ["a"])
+        let upstream = MockCodexCacheProbeServer { fd, _ in
+            let event = #"data: {"type":"response.failed","response":{"error":{"code":"usage_limit_reached","message":"limit","resets_at":\#(reset)}}}"#
+            Self.respond(fd, Data((event + "\n\n").utf8), headers: "Retry-After: 30\r\n")
+        }
+        defer { upstream.stop() }
+        let logs = LogRecorder()
+        let proxy = try startProxy(upstream, store: store, logs: logs)
+        defer { proxy.stop() }
+        for stream in [true, false] {
+            let response = try await post(proxy, anthropic: !stream, stream: stream)
+            #expect(response.0 == (stream ? 200 : 429))
+            #expect(response.1.contains("limit"))
+            #expect(store.loadAccounts().first?.cooldownUntil == reset)
+        }
+        let entries = await logs.waitForEntries(2)
+        #expect(entries.map(\.statusCode) == [429, 429])
+        for bad in [#"{"type":"response.completed"}"#, #"{"type":"response.completed","response":{"status":"failed"}}"#,
+                    #"{"type":"response.incomplete","response":{},"error":{"message":"failed"}}"#] {
+            let agg = CodexTranslators.CodexResponseAggregator()
+            agg.processEvent(Data(bad.utf8))
+            #expect(!agg.sawTerminal)
+        }
+    }
+
+    @Test("A closed downstream cancels a silent upstream before headers, not just on the next delta")
+    func silentDisconnect() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let closed = DispatchSemaphore(value: 0)
+        let upstream = MockCodexCacheProbeServer { fd, _ in
+            var timeout = timeval(tv_sec: 4, tv_usec: 0)
+            setsockopt(fd, SOL_SOCKET, SO_RCVTIMEO, &timeout, socklen_t(MemoryLayout<timeval>.size))
+            var byte: UInt8 = 0
+            let received = Darwin.recv(fd, &byte, 1, 0)
+            if received == 0 || (received < 0 && errno == ECONNRESET) { closed.signal() }
+        }
+        defer { upstream.stop() }
+        let proxy = try startProxy(upstream, store: pool(dir, ids: ["a"]))
+        defer { proxy.stop() }
+        let fd = try rawStream(proxy, model: "gpt-6.3-astra")
+        for _ in 0..<200 where upstream.capturedRequests.isEmpty { usleep(5_000) }
+        Darwin.close(fd)
+        #expect(upstream.capturedRequests.count == 1)
+        #expect(closed.wait(timeout: .now() + 2.5) == .success)
+    }
+
+    @Test("Half-closing the request does not cancel a proxied response or lose its final event")
+    func halfClosedDownstream() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let upstream = MockCodexCacheProbeServer { fd, _ in
+            let event = #"data: {"type":"response.completed","response":{"status":"completed"}}"#
+            Self.respond(fd, Data((event + "\r\n\r\n").utf8))
+        }
+        defer { upstream.stop() }
+        let proxy = try startProxy(upstream, store: pool(dir, ids: ["a"]))
+        defer { proxy.stop() }
+        for _ in 0..<8 {
+            let fd = try rawStream(proxy, model: "gpt-6.3-astra")
+            defer { Darwin.close(fd) }
+            try #require(Darwin.shutdown(fd, SHUT_WR) == 0)
+            var bytes = Data(), buf = [UInt8](repeating: 0, count: 4096)
+            while true {
+                let n = Darwin.recv(fd, &buf, buf.count, 0)
+                if n < 0 && errno == EINTR { continue }
+                if n <= 0 { break }
+                bytes.append(buf, count: n)
+            }
+            let response = String(decoding: bytes, as: UTF8.self)
+            #expect(response.contains("200 OK") && response.contains("[DONE]") && response.hasSuffix("0\r\n\r\n"))
+        }
+        #expect(upstream.capturedRequests.count == 8)
+    }
+
+    @Test("Slow TCP reader gets every byte and event after crossing the upstream high water mark")
+    func slowDownstream() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let padding = String(repeating: "z", count: 16_384)
+        let body = Data(((0..<384).map { "data: {\"seq\":\($0),\"text\":\"\(padding)\"}\n\n" }.joined() + "data: [DONE]\n\n").utf8)
+        let upstream = MockCodexCacheProbeServer { fd, _ in Self.respond(fd, body) }
+        defer { upstream.stop() }
+        let proxy = try startProxy(upstream, store: pool(dir), custom: .openai)
+        defer { proxy.stop() }
+        let fd = try rawStream(proxy, model: "fixture")
+        defer { Darwin.close(fd) }
+        var wire = Data(), buf = [UInt8](repeating: 0, count: 32_768)
+        while true {
+            let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n <= 0 { break }
+            wire.append(buf, count: n)
+            usleep(1_000)
+        }
+        let header = try #require(wire.range(of: Data("\r\n\r\n".utf8)))
+        var cursor = header.upperBound
+        var decoded = Data()
+        while true {
+            let line = try #require(wire[cursor...].range(of: Data([13, 10])))
+            let size = try #require(Int(String(decoding: wire[cursor..<line.lowerBound], as: UTF8.self), radix: 16))
+            cursor = line.upperBound
+            try #require(size >= 0 && size <= wire.count - cursor - 2)
+            if size == 0 { break }
+            decoded.append(wire[cursor..<(cursor + size)])
+            cursor += size + 2
+        }
+        #expect(decoded == body)
+        #expect(upstream.capturedRequests.count == 1)
+    }
+
+    @Test("Clean EOF cannot manufacture a successful cross-protocol or Antigravity stop")
+    func truncatedTranslations() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let cases: [(ProviderProtocol?, Bool, String)] = [
+            (.openai, true, #"{"choices":[{"delta":{"content":"partial"},"finish_reason":null}]}"#),
+            (.anthropic, false, #"{"type":"content_block_delta","index":0,"delta":{"type":"text_delta","text":"partial"}}"#),
+            (nil, true, #"{"response":{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}}"#),
+            (nil, false, #"{"candidates":[{"content":{"parts":[{"text":"partial"}]}}]}"#)
+        ]
+        for (kind, anthropic, json) in cases {
+            let upstream = MockCodexCacheProbeServer { fd, _ in Self.respond(fd, Data("data: \(json)\n\n".utf8)) }
+            defer { upstream.stop() }
+            let logs = LogRecorder()
+            let model = kind == nil ? "gemini-4-hydrogen" : "fixture"
+            let account = ManagedAccount(email: "alice@example.com", token: .init(accessToken: "fixture", refreshToken: "local",
+                expiryTimestamp: Int64(Date().timeIntervalSince1970) + 3600), quota: .init(models: [.init(name: model, percentage: 80)]))
+            let proxy = try startProxy(upstream, store: pool(dir), logs: logs, custom: kind, accounts: kind == nil ? [account] : [])
+            defer { proxy.stop() }
+            let response = try await post(proxy, anthropic: anthropic, model: model)
+            #expect(response.1.contains("partial") && response.1.contains("interrupted"))
+            #expect(!response.1.contains("end_turn") && !response.1.contains("\"stop\""))
+            let entries = await logs.waitForEntries(1)
+            #expect(entries.last?.statusCode == 502)
+        }
+    }
+
+    @Test("Output-limited incomplete function calls never become empty tool invocations")
+    func truncatedTools() throws {
+        for suffix in ["", #"{"type":"response.function_call_arguments.delta","item_id":"fc","delta":"{\"x\":"}"#,
+                       #"{"type":"response.output_item.done","item":{"id":"fc","type":"function_call","status":"incomplete","arguments":""}}"#] {
+            let a = CodexTranslators.CodexToAnthropicSSEConverter(requestedModel: "gpt-6.3-astra")
+            let o = CodexTranslators.CodexToOpenAISSEConverter(requestedModel: "gpt-6.3-astra")
+            let agg = CodexTranslators.CodexResponseAggregator()
+            var chunks = [String]()
+            for event in [#"{"type":"response.output_item.added","item":{"type":"function_call","id":"fc","call_id":"call","name":"read"}}"#, suffix,
+                          #"{"type":"response.incomplete","response":{"incomplete_details":{"reason":"max_output_tokens"}}}"#] where !event.isEmpty {
+                let data = Data(event.utf8)
+                agg.processEvent(data)
+                chunks += a.processEvent(data) + o.processEvent(data)
+            }
+            chunks += a.finish() + o.finish()
+            let buffered = agg.buildAnthropicJSON(requestedModel: "test") + agg.buildOpenAIJSON(requestedModel: "test")
+            for output in [chunks.joined(), String(decoding: buffered, as: UTF8.self)] {
+                #expect(output.contains("max_tokens") && output.contains("length"))
+                #expect(!output.contains("tool_use") && !output.contains("tool_calls"))
+            }
+        }
+    }
+
+    @Test("Conversation identity and server turn state stay separate with a shared explicit cache key")
+    func sharedCacheSessions() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let upstream = MockCodexCacheProbeServer()
+        defer { upstream.stop() }
+        let proxy = try startProxy(upstream, store: pool(dir, ids: ["one"]))
+        defer { proxy.stop() }
+        let extra = ["prompt_cache_key": "shared"]
+        let keys = ["A", "B"].map { CodexTranslators.conversationKey(from: extra, headers: ["x-session-id": $0], resolvedModel: "gpt-6.3-astra") }
+        #expect(keys[0] != keys[1])
+        for session in ["A", "B", "A", "B"] {
+            let result = try await post(proxy, stream: false, extra: extra, session: session)
+            #expect(result.0 == 200)
+        }
+        #expect(upstream.capturedRequests.allSatisfy { $0.promptCacheKey == "shared" })
+        #expect(upstream.capturedRequests.map(\.turnState) == ["", "", "sticky-turn-token-v1", "sticky-turn-token-v2"])
+    }
+
+    // MARK: - Routing, configuration and identity isolation
+
+    @Test("Proxy authentication fails closed and checked load distinguishes missing from damaged configuration")
+    func checkedProxyConfig() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = ProxyConfigStore(fileURL: dir.appendingPathComponent("proxy.json"))
+        let initial = try store.loadChecked()
+        #expect(!initial.autoStart && !FileManager.default.fileExists(atPath: store.fileURL.path))
+        for key in ["", " \t\n", "sk-openag-local", " sk-openag-local "] {
+            let config = ProxyConfig(apiKey: key, requireAuth: true)
+            #expect(throws: Error.self) { try config.validate() }
+            #expect(throws: Error.self) { try store.save(config) }
+        }
+        try Data("{".utf8).write(to: store.fileURL)
+        #expect(throws: DecodingError.self) { try store.loadChecked() }
+        let proxy = LocalProxyServer(config: .init(apiKey: "", requireAuth: true), codexStore: try pool(dir))
+        try proxy.start(port: 0)
+        defer { proxy.stop() }
+        for header in ["", "Authorization: Bearer sk-openag-local\r\n"] {
+            let request = "GET /v1/models HTTP/1.1\r\nHost: localhost\r\n\(header)\r\n"
+            let data = sendRawTCP(port: proxy.activePort, payload: Data(request.utf8), halfCloseWrite: false)
+            #expect(String(decoding: data, as: UTF8.self).hasPrefix("HTTP/1.1 401"))
+        }
+    }
+
+    @Test("Concurrent Gemini conversations can reuse a tool ID without mixing thought signatures")
+    func thoughtNamespaces() throws {
+        let call = UUID().uuidString
+        DispatchQueue.concurrentPerform(iterations: 16) { i in
+            let json = #"{"candidates":[{"content":{"parts":[{"functionCall":{"id":"\#(call)","name":"read","args":{}},"thoughtSignature":"sig-\#(i)"}]},"finishReason":"STOP"}]}"#
+            _ = ProxyTranslators.antigravityToAnthropicResponse(Data(json.utf8), requestedModel: "gemini-4-neon", namespace: "conversation-\(i)")
+        }
+        for i in 0..<16 {
+            let namespace = "conversation-\(i)"
+            #expect(ProxyTranslators.lookupThoughtSignature(for: call, namespace: namespace) == "sig-\(i)")
+            let block = ["type": "tool_use", "name": "read", "id": call]
+            let body: JSONObject = ["messages": [["role": "assistant", "content": [block]]]]
+            let translated = ProxyTranslators.anthropicToAntigravity(body: body, resolvedModel: "gemini-4-neon", projectId: nil, namespace: namespace)
+            let request = try #require(translated["request"] as? JSONObject)
+            let content = try #require((request["contents"] as? [JSONObject])?.first)
+            #expect((content["parts"] as? [JSONObject])?.first?["thoughtSignature"] as? String == "sig-\(i)")
+        }
+        #expect(ProxyTranslators.lookupThoughtSignature(for: call) == nil)
+    }
+
+    @Test("Gemini limits both deep and broad reference expansion; Argon routes to its canonical ID")
+    func geminiSchemaBudgets() throws {
+        #expect(ProxyTranslators.resolveAntigravityModel("orchestrator-argon") == "gemini-pro-orchestrator-argon")
+        func translate(depth: Int, branching: Bool) throws {
+            var defs: JSONObject = ["n0": ["type": "string"]]
+            for i in 1...depth {
+                let ref = ["$ref": "#/$defs/n\(i - 1)"]
+                if branching { defs["n\(i)"] = ["type": "object", "properties": ["left": ref, "right": ref]] as JSONObject }
+                else { defs["n\(i)"] = ref }
+            }
+            let schema: JSONObject = ["$defs": defs, "$ref": "#/$defs/n\(depth)"]
+            let tool: JSONObject = ["name": "read", "input_schema": schema]
+            _ = try ProxyTranslators.checkedAntigravityRequest(body: ["tools": [tool]], isAnthropic: true,
+                resolvedModel: "gemini-4-neon", projectId: nil, namespace: "budget")
+        }
+        try translate(depth: 3, branching: true)
+        #expect(throws: URLError(.dataLengthExceedsMaximum)) { try translate(depth: 60, branching: false) }
+        #expect(throws: URLError(.dataLengthExceedsMaximum)) { try translate(depth: 14, branching: true) }
+        var nested: JSONObject = ["type": "string"]
+        for _ in 0..<50 { nested = ["anyOf": [nested]] }
+        let fallback = try #require(ProxyTranslators.sanitizeSchemaForGemini(nested) as? JSONObject)
+        #expect(fallback["type"] as? String == "object")
+        let huge: JSONObject = ["description": String(repeating: "z", count: 4 * 1024 * 1024 + 1)]
+        let tool: JSONObject = ["type": "function", "function": ["name": "read", "parameters": huge] as JSONObject]
+        #expect(throws: URLError(.dataLengthExceedsMaximum)) {
+            try ProxyTranslators.checkedAntigravityRequest(body: ["tools": [tool]], isAnthropic: false,
+                resolvedModel: "gemini-4-neon", projectId: nil, namespace: "budget")
+        }
+    }
+
+    @Test("Claude provider-switch scripts restore exact bytes and mode per link lifecycle and reject damaged backups")
+    func providerSwitchCycles() throws {
+        let home = try sandbox()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let script = home.appendingPathComponent(".claude/provider-switch/env.sh")
+        let settings = home.appendingPathComponent(".claude/settings.json")
+        try FileManager.default.createDirectory(at: script.deletingLastPathComponent(), withIntermediateDirectories: true)
+        let backups = [script, settings].map { $0.deletingPathExtension().appendingPathExtension("openag.bak") }
+        for cycle in 1...2 {
+            let bytes = Data("#!/bin/sh\r\n# original \(cycle)\r\nexport CUSTOM=yes".utf8)
+            let mode = cycle == 1 ? 0o750 : 0o640
+            try bytes.write(to: script)
+            try FileManager.default.setAttributes([.posixPermissions: mode], ofItemAtPath: script.path)
+            try Data("{\"model\":\"before-\(cycle)\"}".utf8).write(to: settings)
+            for model in ["first", "second"] {
+                try ClientConfigHelper.applyToClaudeCode(baseURL: "http://127.0.0.1:8317", apiKey: "test", model: model, homeDirectory: home)
+            }
+            let managed = try Data(contentsOf: script), active = try Data(contentsOf: settings)
+            #expect(managed != bytes)
+            for backup in backups {
+                let snapshot = try Data(contentsOf: backup)
+                try Data("{".utf8).write(to: backup)
+                #expect(throws: Error.self) { try ClientConfigHelper.resetClaudeCodeToPro(homeDirectory: home) }
+                #expect(try Data(contentsOf: script) == managed)
+                #expect(try Data(contentsOf: settings) == active)
+                try snapshot.write(to: backup)
+            }
+            try ClientConfigHelper.resetClaudeCodeToPro(homeDirectory: home)
+            #expect(try Data(contentsOf: script) == bytes)
+            let attrs = try FileManager.default.attributesOfItem(atPath: script.path)
+            #expect(attrs[.posixPermissions] as? Int == mode)
+            #expect(try jsonObject(Data(contentsOf: settings))["model"] as? String == "before-\(cycle)")
+            #expect(backups.allSatisfy { !FileManager.default.fileExists(atPath: $0.path) })
+        }
+    }
+
+    @Test("Background catalog updates relink OpenCode and Pi without selecting them as default")
+    func preserveExternalDefault() throws {
+        let home = try sandbox()
+        defer { try? FileManager.default.removeItem(at: home) }
+        let open = home.appendingPathComponent(".config/opencode/opencode.json")
+        let pi = home.appendingPathComponent(".pi/agent/settings.json")
+        func sync(_ port: Int, preserve: Bool) throws {
+            let base = "http://127.0.0.1:\(port)"
+            try ClientConfigHelper.applyToOpenCode(baseURL: base, apiKey: "fixture", defaultModel: "new", models: [], preserveExternalDefault: preserve, homeDirectory: home)
+            try ClientConfigHelper.applyToPi(baseURL: base, apiKey: "fixture", defaultModel: "new", models: [], preserveExternalDefault: preserve, homeDirectory: home)
+        }
+        try sync(8317, preserve: false)
+        var root = try jsonObject(Data(contentsOf: open))
+        root["model"] = "external/chosen"
+        try JSONSerialization.data(withJSONObject: root).write(to: open)
+        let settings = Data(#"{"defaultProvider":"external","defaultModel":"chosen"}"#.utf8)
+        try settings.write(to: pi)
+        try sync(8371, preserve: true)
+        #expect(try jsonObject(Data(contentsOf: open))["model"] as? String == "external/chosen")
+        #expect(try Data(contentsOf: pi) == settings)
+        #expect(ClientConfigHelper.isOpenCodeConfiguredForProxy(port: 8371, homeDirectory: home))
+        #expect(ClientConfigHelper.isPiConfiguredForProxy(port: 8371, homeDirectory: home))
+    }
+
+    @Test("Codex fractional display rounding is not a block; usage windows retain separate observation times")
+    func independentCodexWindows() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try pool(dir, ids: ["a"])
+        let json = #"{"rate_limit":{"allowed":true,"limit_reached":false,"primary_window":{"used_percent":99.7,"reset_at":5000}}}"#
+        let wham = try #require(CodexAuthStore.parseWhamUsageJSON(Data(json.utf8), now: 100))
+        let passive = try #require(CodexAuthStore.parseRateLimitHeaders(["x-codex-secondary-used-percent": "99.7"], existing: nil, now: 101))
+        for q in [wham.quota, passive] {
+            store.updateQuota(accountId: "a", quota: q, now: 110)
+            let account = try #require(store.loadAccounts().first)
+            #expect(account.isHealthyForUse(now: 110))
+            #expect(account.effectiveRemainingPercent(now: 110) == 1)
+            #expect(account.cooldownUntil == nil)
+        }
+        for q in [CodexQuotaSnapshot(primaryUsedPercent: 12, primaryResetAt: 6000, lastUpdated: 120),
+                  .init(secondaryUsedPercent: 45, secondaryResetAt: 9000, lastUpdated: 150),
+                  .init(primaryUsedPercent: 22, primaryResetAt: 6000, lastUpdated: 140),
+                  .init(primaryUsedPercent: 88, secondaryUsedPercent: 77, lastUpdated: 130)] {
+            store.updateQuota(accountId: "a", quota: q, now: 160)
+        }
+        let q = try #require(store.loadAccounts().first?.quota)
+        #expect(q.primaryUsedPercent == 22 && q.primaryResetAt == 6000)
+        #expect(q.secondaryUsedPercent == 45 && q.secondaryResetAt == 9000 && q.lastUpdated == 150)
+        store.updateQuota(accountId: "a", quota: .init(primaryUsedPercent: 100, primaryResetAt: 6000, lastUpdated: 161), now: 161)
+        #expect(store.loadAccounts().first?.isHealthyForUse(now: 162) == false)
+    }
+
+    @Test("Unobserved quota windows stay idle across partial updates, including persisted extreme percentages")
+    func idleCodexWindows() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try pool(dir, ids: ["a"])
+        let fresh = CodexQuotaSnapshot(primaryUsedPercent: 0, primaryResetAt: 18100, secondaryUsedPercent: 0,
+                                       secondaryResetAt: 604900, lastUpdated: 100)
+        store.updateQuota(accountId: "a", quota: fresh, now: 100)
+        store.updateQuota(accountId: "a", quota: .init(planType: "plus", lastUpdated: 1200), now: 1200)
+        let q = try #require(store.loadAccounts().first?.quota)
+        #expect(q.activePrimaryResetAt(now: 1200) == nil && q.activeSecondaryResetAt(now: 1200) == nil)
+        let bad = CodexQuotaSnapshot(primaryUsedPercent: Int.min, secondaryUsedPercent: Int.min, lastUpdated: Int64.min)
+        #expect(bad.primaryRemainingPercent() == 100 && bad.secondaryRemainingPercent() == 100)
+        #expect(!CodexQuotaSnapshot(limitReached: true, lastUpdated: Int64.min).isExhausted(now: 1200))
+    }
+
+    @Test("A revoked paid account neither receives discovery nor blocks caching the free catalog")
+    func revokedPaidDiscovery() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = try pool(dir, ids: ["paid", "free"])
+        store.updateQuota(accountId: "paid", quota: .init(planType: "plus"))
+        store.updateQuota(accountId: "free", quota: .init(planType: "free"))
+        store.recordAuthError(accountId: "paid", error: "invalid_grant")
+        let upstream = MockCodexCacheProbeServer { fd, _ in
+            Self.respond(fd, Data(#"{"models":[{"slug":"gpt-6.3-astra","visibility":"list","supported_in_api":true}]}"#.utf8))
+        }
+        defer { upstream.stop() }
+        let models = try await store.fetchAvailableModels(endpoint: URL(string: "http://127.0.0.1:\(try upstream.start())/models")!)
+        #expect(upstream.capturedRequests.compactMap(\.account) == ["free"])
+        #expect(models.map(\.id) == ["gpt-6.3-astra"])
+        #expect(store.loadCachedModels().map(\.id) == models.map(\.id))
+    }
+
+    @Test("Same-email vault records cannot cross account IDs or be removed together")
+    func vaultAccountScope() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let vault = CodexVaultStore(fileURL: dir.appendingPathComponent("vault.json"))
+        let email = "alice@example.com"
+        for id in ["first", "second"] {
+            try vault.upsert(.init(email: email, password: "fixture-\(id)", accountId: id))
+        }
+        #expect(vault.credential(forEmail: email) == nil)
+        #expect(vault.credential(forAccountId: "third", email: email) == nil)
+        #expect(vault.credential(forAccountId: "first", email: email)?.password == "fixture-first")
+        try vault.remove(accountId: "first")
+        #expect(vault.credential(forAccountId: "first", email: email) == nil)
+        #expect(vault.credential(forAccountId: "second")?.password == "fixture-second")
+    }
+
+    // MARK: - Accounts, quota and local credentials
+
+    private func fixtureAccount() -> ManagedAccount {
+        ManagedAccount(id: "alice", email: "alice@example.com", token: .init(accessToken: "old", refreshToken: "r1", expiryTimestamp: 900),
+                       quota: .init(models: [.init(name: "gemini-4-neon", percentage: 80)], lastUpdated: 100))
+    }
+
+    @Test("Credential CAS accepts rotated refresh and shorter-lived forced tokens but rejects stale results")
+    func checkedCredentialCAS() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AccountStore(fileURL: dir.appendingPathComponent("accounts.json"))
+        let account = fixtureAccount()
+        try store.upsert(account)
+        let rotated = OAuthTokenData(accessToken: "rotated", refreshToken: "r2", expiryTimestamp: 800)
+        let commit = try store.updateTokenChecked(accountId: account.id, email: account.email, token: rotated, expectedRefreshToken: "r1")
+        #expect(commit.committedTokenIDs == [account.id])
+        #expect(commit.database.accounts.first?.token == rotated)
+        let stale = try store.updateTokenChecked(accountId: account.id, email: account.email, token: account.token, expectedRefreshToken: "r1")
+        #expect(stale.conflictedIDs == [account.id])
+        var forced = account
+        forced.token = .init(accessToken: "replacement", refreshToken: "r2", expiryTimestamp: 700)
+        let accepted = try store.mergeExistingChecked([forced], expectedRefreshTokens: [account.id: "r2"], expectedAccessTokens: [account.id: "rotated"])
+        #expect(accepted.committedTokenIDs == [account.id])
+        let conflict = try store.updateTokenChecked(accountId: account.id, email: account.email, token: rotated,
+                                                   expectedRefreshToken: "r2", expectedAccessToken: "rotated")
+        #expect(conflict.conflictedIDs == [account.id])
+        #expect(try store.loadChecked().accounts.first?.token == forced.token)
+    }
+
+    @Test("A credential replaced mid-refresh cannot be published, returned or restored from a stale proxy task")
+    func reimportDuringRefresh() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let account = fixtureAccount()
+        var replacement = account
+        replacement.token = .init(accessToken: "new", refreshToken: "r2", expiryTimestamp: Int64(Date().timeIntervalSince1970) + 3600)
+        let started = AsyncStream<Void>.makeStream(), resume = AsyncStream<Void>.makeStream()
+        let proxy = LocalProxyServer(config: .init(), accounts: [account], codexStore: try pool(dir), antigravityEndpoint: nil) { _ in
+            started.continuation.yield(())
+            for await _ in resume.stream { break }
+            return OAuthTokenData(accessToken: "stale", refreshToken: "r1")
+        }
+        proxy.onAccountTokenRefreshedWithExpected = { _, _, _ in Issue.record("Published obsolete refresh") }
+        let task = Task { try await proxy.refreshGoogleAccountToken(account, force: true) }
+        for await _ in started.stream { break }
+        proxy.updateAccounts([replacement])
+        resume.continuation.finish()
+        do { _ = try await task.value; Issue.record("Returned obsolete credential") } catch is CancellationError {}
+        let current = try await proxy.refreshGoogleAccountToken(replacement, force: false)
+        #expect(current.token == replacement.token)
+    }
+
+    @Test("Google forced refresh publishes the original CAS pair once and refuses a reassigned identity")
+    func googleRefreshCallback() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let account = fixtureAccount()
+        let store = AccountStore(fileURL: dir.appendingPathComponent("accounts.json"))
+        try store.upsert(account)
+        let token = OAuthTokenData(accessToken: "forced", refreshToken: "r2", expiryTimestamp: Int64(Date().timeIntervalSince1970) + 3600)
+        let proxy = LocalProxyServer(config: .init(), accounts: [account], codexStore: try pool(dir), antigravityEndpoint: nil) { _ in token }
+        proxy.onAccountTokenRefreshedWithExpected = { updated, original, rejected in
+            #expect(original == "r1" && rejected == "old")
+            do {
+                let result = try store.updateTokenChecked(accountId: updated.id, email: updated.email, token: updated.token,
+                                                          expectedRefreshToken: original, expectedAccessToken: rejected)
+                #expect(result.committedTokenIDs == [updated.id])
+            } catch { Issue.record(error) }
+        }
+        let current = try await proxy.refreshGoogleAccountToken(account, force: true)
+        #expect(try store.loadChecked().accounts.first?.token == token)
+        var other = current
+        other.email = "other@example.com"
+        proxy.updateAccounts([other])
+        do { _ = try await proxy.refreshGoogleAccountToken(current, force: false); Issue.record("Cross-identity token reuse") }
+        catch is CancellationError {}
+    }
+
+    @Test("New auth errors survive late successes, stale errors and equal quota timestamps")
+    func authResultOrdering() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AccountStore(fileURL: dir.appendingPathComponent("accounts.json"))
+        let account = fixtureAccount()
+        try store.upsert(account)
+        var failure = account
+        failure.lastError = "invalid_grant"
+        failure.authResultAt = 300
+        failure.lastErrorAt = 300
+        try store.mergeExisting([failure])
+        var late = account
+        late.authResultAt = 200
+        try store.mergeExisting([late])
+        late.lastError = "old error"
+        late.lastErrorAt = 200
+        let after = try #require(try store.mergeExisting([late]).accounts.first)
+        #expect(after.lastError == failure.lastError && after.lastErrorAt == 300 && after.authResultAt == 300)
+        var recovered = account
+        recovered.authResultAt = 400
+        try store.mergeExisting([recovered])
+        let final = try #require(try store.mergeExisting([failure]).accounts.first)
+        #expect(final.authResultAt == 400 && final.lastError == nil && final.lastErrorAt == nil)
+    }
+
+    @Test("Identity mismatches, control characters and duplicate persisted IDs fail without credential replacement")
+    func accountIdentityValidation() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("accounts.json")
+        let store = AccountStore(fileURL: file)
+        let account = fixtureAccount()
+        try store.upsert(account)
+        let original = try Data(contentsOf: file)
+        let entry = AccountStore.ParsedImportEntry(email: account.email, name: nil, refreshToken: "other")
+        do {
+            _ = try await store.importValidatedNamedEntries([entry]) { _ in
+                (.init(accessToken: "different", refreshToken: "other"), "bob@example.com")
+            }
+            Issue.record("Accepted mismatched Google identity")
+        } catch AccountStore.ImportError.identityMismatch {}
+        for character in ["\u{1B}", "\n", "\u{7f}"] {
+            var bad = account
+            bad.email = "a\(character)lice@example.com"
+            #expect(throws: Error.self) { try store.upsert(bad) }
+            let raw = try JSONSerialization.data(withJSONObject: [["email": bad.email, "refresh_token": "fixture"]])
+            #expect(AccountStore.parseImportEntries(from: raw).isEmpty)
+        }
+        let duplicate = AccountsDatabase(accounts: [account, account])
+        #expect(throws: Error.self) { try store.save(duplicate) }
+        #expect(try Data(contentsOf: file) == original)
+        try JSONEncoder().encode(duplicate).write(to: file)
+        #expect(throws: DecodingError.self) { try store.loadChecked() }
+    }
+
+    @Test("Family variants recover independently; persisted percentages clamp before ranking")
+    func modelRecovery() throws {
+        let raw = #"{"models":{"gemini-4-neon-high":{"displayName":"Neon (High)","quotaInfo":{"remainingFraction":0,"resetTime":"2030-01-01T01:00:00Z"}},"gemini-4-neon-low":{"displayName":"Neon (Low)","quotaInfo":{"remainingFraction":0.4,"resetTime":"2030-01-01T03:00:00Z"}}}}"#
+        let parsed = try #require(GoogleAPIClient.parseModelCatalog(Data(raw.utf8))?.first)
+        let quota = try JSONDecoder().decode(ModelQuota.self, from: JSONEncoder().encode(parsed))
+        let start = try #require(QuotaFormatting.parseISO8601("2030-01-01T00:00:00Z"))
+        #expect(quota.effectivePercentage(now: start) == 0)
+        #expect(quota.effectivePercentage(now: start.addingTimeInterval(3601)) == 40)
+        #expect(quota.effectivePercentage(now: start.addingTimeInterval(10801)) == 100)
+        for (invalid, expected) in [(Int.max, 100), (-30, 0)] {
+            let json = Data("{\"name\":\"gemini-4-neon\",\"percentage\":\(invalid)}".utf8)
+            let decoded = try JSONDecoder().decode(ModelQuota.self, from: json)
+            #expect(decoded.percentage == expected && decoded.effectivePercentage() == expected)
+        }
+    }
+
+    @Test("Orchestrator selection respects underlying family, depletion and refresh provenance")
+    func quotaProvenance() {
+        let id = UUID(), model = "gemini-pro-orchestrator-neon"
+        var a = fixtureAccount()
+        a.quota = .init(models: [.init(name: "gemini-4-neon", percentage: 0), .init(name: "gemini-4-hydrogen", percentage: 99)],
+                        subscriptionTier: "PRO", refreshID: id)
+        #expect(a.supportsModel(model) && a.effectiveQuotaPercentage(forModelHint: model) == 0)
+        #expect(a.quotaObservation(forModelHint: model, refreshID: id) == .fresh(0))
+        #expect(a.quotaObservation(forModelHint: model, refreshID: UUID()) == .stale(0))
+        #expect(a.quotaObservation(forModelHint: "gemini-pro-orchestrator-carbon", refreshID: id) == .unknown)
+        var b = a
+        b.id = "bob"
+        b.email = "bob@example.com"
+        #expect(AccountRotation.pickNextForRotation(accounts: [a, b], currentRefreshToken: nil, modelHint: model) == nil)
+    }
+
+    @Test("Malformed Google catalogs preserve history, authoritative empty catalogs are distinct, and warm-ups require generation data")
+    func googleBodyValidation() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = AccountStore(fileURL: dir.appendingPathComponent("accounts.json"))
+        let account = fixtureAccount()
+        try store.upsert(account)
+        for json in [#"{"models":{"gemini-4-neon":{"displayName":"Neon","quotaInfo":{"remainingFraction":true}}}}"#,
+                     #"{"models":{"gemini-4-neon":{"displayName":"Neon","quotaInfo":{"resetTime":"bad"}}}}"#, #"{"models":{},"error":{"code":403}}"#] {
+            #expect(GoogleAPIClient.parseModelCatalog(Data(json.utf8)) == nil)
+        }
+        #expect(GoogleAPIClient.parseModelCatalog(Data(#"{"models":{}}"#.utf8)) == [])
+        var failed = account
+        failed.quota = .init(lastUpdated: 200)
+        failed.lastError = "bad catalog"
+        failed.lastErrorAt = 200
+        #expect(try store.mergeExisting([failed]).accounts.first?.quota?.models == account.quota?.models)
+        for body in ["", "<html>", "{}", #"{"response":{"error":{"code":403},"candidates":[{"finishReason":"STOP"}]}}"#,
+                     #"{"candidates":[{"finishReason":"unknown"}]}"#, #"{"candidates":[{"content":{"parts":[{}]}}]}"#,
+                     #"{"candidates":[{"content":{"parts":[{"functionCall":{"name":""}},{"inlineData":{"data":""}}]}}]}"#] {
+            #expect(!GoogleAPIClient.isGenerationResponse(Data(body.utf8)))
+        }
+        #expect(GoogleAPIClient.isGenerationResponse(Data(#"{"response":{"candidates":[{"content":{"parts":[{"text":"ok"}]}}]}}"#.utf8)))
+    }
+
+    @Test("Opaque Keychain snapshots fail closed; file-only switches preserve history and roll back failed owner writes")
+    func localCredentialTransactions() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        #expect(try CLICredentialStore.restorableSecret(nil) == nil)
+        #expect(throws: CLICredentialError.self) { try CLICredentialStore.restorableSecret("opaque") }
+        let gemini = dir.appendingPathComponent(".gemini")
+        try FileManager.default.createDirectory(at: gemini, withIntermediateDirectories: true)
+        let history = gemini.appendingPathComponent("google_accounts.json")
+        let owner = gemini.appendingPathComponent("cli_global_owner.json")
+        let original = Data(#"{"active":"bob@example.com","old":["alice@example.com","carol@example.com"],"custom":42}"#.utf8)
+        try original.write(to: history)
+        try Data("{".utf8).write(to: owner)
+        let account = fixtureAccount()
+        #expect(throws: Error.self) { try CLICredentialStore.switchActiveCLIAccount(account, homeDirectory: dir) }
+        #expect(try Data(contentsOf: history) == original)
+        #expect(CLICredentialStore.readLocalFileCredentials(homeDirectory: dir) == nil)
+        try FileManager.default.removeItem(at: owner)
+        let baseline = try CLICredentialStore.globalSnapshot(homeDirectory: dir)
+        #expect(try CLICredentialStore.switchActiveCLIAccount(account, expected: baseline, homeDirectory: dir))
+        #expect(try !CLICredentialStore.switchActiveCLIAccount(account, expected: baseline, homeDirectory: dir))
+        let json = try jsonObject(Data(contentsOf: history))
+        #expect(json["old"] as? [String] == ["carol@example.com", "bob@example.com"])
+        #expect(json["custom"] as? Int == 42)
+    }
+
+    @Test("Application support migration retries incomplete copies without overwriting newer files or following links")
+    func migrationRetry() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fm = FileManager.default
+        let legacy = dir.appendingPathComponent("OpenAGPatcher"), target = dir.appendingPathComponent("OpenAGManager")
+        let blocker = target.appendingPathComponent("sub")
+        try fm.createDirectory(at: legacy.appendingPathComponent("sub"), withIntermediateDirectories: true)
+        try fm.createDirectory(at: target, withIntermediateDirectories: true)
+        try Data("old".utf8).write(to: legacy.appendingPathComponent("config"))
+        try Data("new".utf8).write(to: target.appendingPathComponent("config"))
+        try Data("nested".utf8).write(to: legacy.appendingPathComponent("sub/config"))
+        try fm.createSymbolicLink(at: legacy.appendingPathComponent("link"), withDestinationURL: target)
+        try Data().write(to: blocker)
+        #expect(throws: POSIXError(.ENOTDIR)) { try SystemOps.migrateAppSupport(in: dir) }
+        try fm.removeItem(at: blocker)
+        try SystemOps.migrateAppSupport(in: dir)
+        #expect(try Data(contentsOf: target.appendingPathComponent("config")) == Data("new".utf8))
+        #expect(try Data(contentsOf: blocker.appendingPathComponent("config")) == Data("nested".utf8))
+        #expect(!fm.fileExists(atPath: target.appendingPathComponent("link").path))
+    }
+
+    // MARK: - Statistics and CLI safety
+
+    @Test("Statistics checked load, transient read failure, UUID merge and generation-guarded clear")
+    func usageStoreTransactions() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("stats.json")
+        let a = UsageStatsStore(fileURL: file), b = UsageStatsStore(fileURL: file)
+        let empty = try a.loadChecked()
+        #expect(empty.events.isEmpty && empty.generation == 0)
+        let first = UsageEvent(model: "first", provider: "local", statusCode: 200, durationMs: 1)
+        let next = UsageEvent(model: "next", provider: "local", statusCode: 200, durationMs: 2)
+        try a.saveDelta([first], expectedGeneration: 0)
+        let bytes = try Data(contentsOf: file)
+        try Data("{".utf8).write(to: file)
+        #expect(throws: DecodingError.self) { try b.loadChecked() }
+        #expect(throws: DecodingError.self) { try b.saveDelta([next], expectedGeneration: 0) }
+        #expect(try Data(contentsOf: file) == Data("{".utf8))
+        try bytes.write(to: file)
+        let stale = try b.saveDelta([next, next], expectedGeneration: 0)
+        #expect(Set(stale.events.map(\.id)) == [first.id, next.id] && stale.events.count == 2)
+        let cleared = try a.clearAll(expectedGeneration: 0)
+        #expect(cleared.events.isEmpty && cleared.generation == 1)
+        try a.saveDelta([next], expectedGeneration: 1)
+        #expect(throws: UsageStatsStore.StoreError.generationChanged) { try b.save(stale) }
+        #expect(throws: UsageStatsStore.StoreError.generationChanged) { try b.saveDelta([first], expectedGeneration: 0) }
+        #expect(throws: UsageStatsStore.StoreError.generationChanged) { try b.clearAll(expectedGeneration: 0) }
+        #expect(try b.loadChecked().events == [next])
+    }
+
+    private final class TestBundleMarker: NSObject {}
+
+    @Test("Separate statistics writer processes serialize through the sibling store lock")
+    func statsProcessWriters() throws {
+        // Re-enter only this test in fresh SwiftPM workers, never fork a running Swift runtime.
+        let key = "OPENAG_TEST_STATS_WORKER"
+        if let value = ProcessInfo.processInfo.environment[key], let uuid = UUID(uuidString: value) {
+            let dir = FileManager.default.temporaryDirectory.appendingPathComponent(uuid.uuidString)
+            let store = UsageStatsStore(fileURL: dir.appendingPathComponent("stats.json"))
+            let event = UsageEvent(model: "worker-\(getpid())", provider: "local", statusCode: 200, durationMs: 1)
+            try Data().write(to: dir.appendingPathComponent("ready-\(getpid())"))
+            try store.saveDelta([event, event], expectedGeneration: 0)
+            return
+        }
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = UsageStatsStore(fileURL: dir.appendingPathComponent("stats.json"))
+        let seed = UsageEvent(model: "seed", provider: "local", statusCode: 200, durationMs: 1)
+        try store.append(seed)
+        let executable = try #require(Bundle.main.executableURL)
+        let bundle = try #require(Bundle(for: TestBundleMarker.self).executableURL)
+        let workers = [Process(), Process(), Process()]
+        try withExtendedLifetime(StoreLock(store.fileURL)) {
+            for process in workers {
+                process.executableURL = executable
+                var args = ["--filter", "statsProcessWriters", "--testing-library", "swift-testing"]
+                if executable.lastPathComponent == "swiftpm-testing-helper" {
+                    args = ["--test-bundle-path", bundle.path] + args
+                }
+                process.arguments = args
+                var env = ProcessInfo.processInfo.environment
+                env[key] = dir.lastPathComponent
+                process.environment = env
+                process.standardOutput = FileHandle.nullDevice
+                process.standardError = FileHandle.nullDevice
+                try process.run()
+            }
+            var ready = 0
+            for _ in 0..<300 {
+                ready = try FileManager.default.contentsOfDirectory(atPath: dir.path).filter { $0.hasPrefix("ready-") }.count
+                if ready == workers.count || workers.contains(where: { !$0.isRunning }) { break }
+                usleep(10_000)
+            }
+            #expect(ready == workers.count)
+            #expect(workers.allSatisfy { $0.isRunning })
+            let bytes = try Data(contentsOf: store.fileURL)
+            #expect(try JSONDecoder().decode(UsageStatsDatabase.self, from: bytes).events == [seed])
+        }
+        for _ in 0..<300 where workers.contains(where: { $0.isRunning }) { usleep(10_000) }
+        for process in workers {
+            if process.isRunning { process.terminate(); Issue.record("Stats worker timed out") }
+            process.waitUntilExit()
+            #expect(process.terminationStatus == 0)
+        }
+        let events = try store.loadChecked().events
+        #expect(events.count == workers.count + 1)
+        #expect(Set(events.map(\.model)) == Set(["seed"] + workers.map { "worker-\($0.processIdentifier)" }))
+    }
+
+    @MainActor @Test("Manager clear retains new arrivals and termination drains them even after an earlier failed clear")
+    func statsClearInFlight() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        for fail in [true, false] {
+            let store = UsageStatsStore(fileURL: dir.appendingPathComponent("stats-\(fail).json"))
+            if fail { try Data("{".utf8).write(to: store.fileURL) }
+            var failures = 0
+            let stats = StatsEngine(store: store, cliReader: .init(sources: []), logSink: { _, _ in failures += 1 })
+            func record(_ model: String) {
+                stats.record(log: .init(method: "POST", path: "/v1/messages", requestedModel: model, resolvedModel: model,
+                                        routeLabel: "Codex", statusCode: 200, durationMs: 5))
+            }
+            record("before")
+            stats.clearAll()
+            record("after")
+            if fail {
+                for _ in 0..<200 where failures < 2 { try await Task.sleep(for: .milliseconds(5)) }
+                #expect(failures == 2)
+                try FileManager.default.removeItem(at: store.fileURL)
+            }
+            await stats.flushForTermination()
+            let models = try store.loadChecked().events.map(\.model).sorted()
+            #expect(models == (fail ? ["after", "before"] : ["after"]))
+        }
+    }
+
+    @MainActor @Test("Manager quit cannot rebase pending events onto a generation cleared by another writer")
+    func statsExternalClear() async throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let store = UsageStatsStore(fileURL: dir.appendingPathComponent("stats.json"))
+        let external = UsageStatsStore(fileURL: store.fileURL)
+        let seed = UsageEvent(model: "seed", provider: "local", statusCode: 200, durationMs: 1)
+        try external.append(seed)
+        let stats = StatsEngine(store: store, cliReader: .init(sources: []))
+        for _ in 0..<200 where stats.events.isEmpty { try await Task.sleep(for: .milliseconds(5)) }
+        try #require(stats.events == [seed])
+        stats.record(log: .init(method: "POST", path: "/v1/messages", requestedModel: "stale", resolvedModel: "stale",
+                                routeLabel: "Codex", statusCode: 200, durationMs: 1))
+        try external.clearAll(expectedGeneration: 0)
+        await stats.flushForTermination()
+        #expect(try external.loadChecked().events.isEmpty)
+        #expect(stats.events.isEmpty)
+    }
+
+    @Test("Normalized token components and a real Other model stay distinct from the chart tail")
+    func usageComposition() throws {
+        let event = UsageEvent(model: "Other", provider: "local", statusCode: 200, durationMs: 1,
+                               inputTokens: 100, outputTokens: 50, cacheReadTokens: 90, cacheWriteTokens: 80, reasoningTokens: 200)
+        #expect(event.cacheReadTokens == 90 && event.cacheWriteTokens == 10 && event.reasoningTokens == 50)
+        var object = try jsonObject(JSONEncoder().encode(event))
+        for key in ["cacheReadTokens", "cacheWriteTokens", "reasoningTokens"] { object[key] = Int.max }
+        let decoded = try JSONDecoder().decode(UsageEvent.self, from: JSONSerialization.data(withJSONObject: object))
+        #expect(decoded.cacheReadTokens == 100 && decoded.cacheWriteTokens == 0 && decoded.reasoningTokens == 50)
+        let events = [event] + (1...8).map { UsageEvent(model: "m\($0)", provider: "local", statusCode: 200, durationMs: 1, inputTokens: $0 * 10) }
+        let snapshot = UsageAnalytics.compute(events: events, range: .day24h)
+        let slices = snapshot.timeBuckets.flatMap(\.modelSlices)
+        #expect(slices.first { $0.id == "Other (model)" }?.tokens == 150)
+        #expect(slices.first { $0.id == "Other" }?.tokens == 60)
+        #expect(Set(snapshot.topTimeSeriesModels).count == 7)
+        #expect(slices.reduce(0) { $0 + $1.tokens } == 510)
+    }
+
+    @Test("SQLite error-only generations retain original fallback timestamps; request token limits do not trigger account rotation")
+    func errorOnlyRows() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("conversation.db")
+        var db: OpaquePointer?
+        try #require(sqlite3_open(url.path, &db) == SQLITE_OK)
+        defer { sqlite3_close(db) }
+        try #require(sqlite3_exec(db, "CREATE TABLE gen_metadata(idx INTEGER PRIMARY KEY, data BLOB)", nil, nil, nil) == SQLITE_OK)
+        let now = Date(timeIntervalSince1970: 1_800_000_000)
+        func insert(_ message: String, age: TimeInterval) throws {
+            // Top-level protobuf field 5 only, no field 1 or steps.
+            let blob = Data([0x2a, UInt8(message.utf8.count)]) + Data(message.utf8)
+            let hex = blob.map { String(format: "%02x", $0) }.joined()
+            let sql = "INSERT INTO gen_metadata(data) VALUES(X'\(hex)')"
+            try #require(sqlite3_exec(db, sql, nil, nil, nil) == SQLITE_OK)
+            try FileManager.default.setAttributes([.modificationDate: now.addingTimeInterval(-age)], ofItemAtPath: url.path)
+        }
+        let reader = AntigravityCLIStatsReader(sources: [.init(url: dir, providerLabel: "agy CLI", endpointTag: "agy-cli")])
+        try insert("HTTP 503 unavailable", age: 3600)
+        let before = try #require(reader.loadEvents(now: now).first)
+        #expect(before.statusCode == 503 && before.timestamp == 1_799_996_400)
+        let text = "RESOURCE_EXHAUSTED (code 429): input-token-limit exceeded; quota exhausted"
+        for limit in ["context_length", "input-token-limit", "maximum context", "prompt too long", "payload too large"] {
+            let banner = "RESOURCE_EXHAUSTED (code 429): \(limit) exceeded. Resets in 1h."
+            #expect(CLIQuotaErrorClassifier.classifyGenMetadataError(banner) == nil)
+            #expect(CLIQuotaErrorClassifier.classifyPTYOutput(banner) == nil)
+        }
+        try insert(text, age: 60)
+        let after = reader.loadEvents(now: now)
+        #expect(after.count == 2 && after.contains(before))
+        #expect(after.first { $0.statusCode == 429 }?.timestamp == 1_799_999_940)
+        #expect(CLIConversationMonitor.latestGenRow(in: url)?.error == text)
+        #expect(CLIConversationMonitor.findRecentQuotaErrorInAnyDB(in: dir, baselineMtimes: [:], modifiedAfter: 0) == nil)
+    }
+
+    @Test("Scanner rejects impossible anchor and length combinations without evaluating the verifier")
+    func scannerExtremeBounds() {
+        for (offset, length) in [(Int.max, 1), (Int.max, Int.max), (0, Int.max), (0, Int.min)] {
+            let matches = BinaryScanner.findMatches(in: Data([1]), anchor: [1], anchorOffset: offset, patternLength: length) { _, _ in
+                Issue.record("Out-of-range verification")
+                return true
+            }
+            #expect(matches.isEmpty)
+        }
+    }
+
+    @Test("Split terminal replies and bracketed paste cannot submit prompts; unsafe terminal controls are stripped")
+    func splitCLIInput() {
+        let now = DispatchTime.now()
+        var parser = CLIInputClassifier()
+        for chunk in ["\u{1B}", "[12;", "9R", "\u{1B}[20", "0~paste\r\n", "more\u{1B}[2", "01~"] {
+            let state = parser.consume(Array(chunk.utf8)[...], now: now)
+            #expect(!state.hasRealKeystroke && !state.hasEnterKey)
+        }
+        _ = parser.consume([27, 91, 49], now: now)
+        let enter = parser.consume([51, 117], now: now)
+        #expect(enter.hasEnterKey && enter.hasRealKeystroke)
+        _ = parser.consume([27], now: now)
+        let expired = parser.expireEscape(now: now + .milliseconds(81))
+        #expect(expired)
+        #expect(terminalSafe("\u{1b}[31mred\u{1b}[0m\r\n\u{7}ok\u{1b}]0;title\u{7}") == "redok")
+    }
+
+    @Test("Pool numeric selectors cannot fall through to matching emails; log tailer refuses FIFOs")
+    func numericAndFIFO() throws {
+        var account = fixtureAccount()
+        account.email = "999@example.com"
+        for selector in ["0", "99", "999", String(repeating: "9", count: 40)] {
+            let result = AGYPoolSelector.selectAccount(selector: selector, from: [account])
+            #expect(result == .failure(.accountNotFound(selector)))
+        }
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let fifo = dir.appendingPathComponent("log")
+        try #require(mkfifo(fifo.path, 0o600) == 0)
+        let fd = open(fifo.path, O_RDWR | O_NONBLOCK)
+        try #require(fd >= 0)
+        defer { Darwin.close(fd) }
+        let text = "model=gemini-4-neon\n"
+        _ = text.withCString { Darwin.write(fd, $0, strlen($0)) }
+        #expect(CLILogFileTailer(url: fifo).poll() == nil)
+        var readback = [UInt8](repeating: 0, count: 64)
+        #expect(Darwin.read(fd, &readback, readback.count) == text.utf8.count)
+    }
+
+    @Test("StoreLock reports timeout and cancellation separately, and releases the inode")
+    func boundedLock() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let file = dir.appendingPathComponent("locked")
+        withExtendedLifetime(try StoreLock(file)) {
+            #expect(throws: POSIXError(.ETIMEDOUT)) { try StoreLock(file, timeout: 0.01) }
+            var polls = 0
+            #expect(throws: CancellationError.self) {
+                try StoreLock(file, timeout: 1, isCancelled: { polls += 1; return polls > 1 })
+            }
+        }
+        _ = try StoreLock(file, timeout: 0)
+    }
+
+    @Test("Leases require exact kernel start identity and propagate persistence errors")
+    func leaseIdentity() throws {
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let url = dir.appendingPathComponent("leases.json")
+        let pid = getpid()
+        try AGYPoolLeaseStore.register(pid: pid, accountId: "alice", in: url)
+        let live = try #require(try AGYPoolLeaseStore.loadLiveLeases(from: url).first)
+        let sec = try #require(live.startSeconds), usec = try #require(live.startMicroseconds)
+        let reused = AGYPoolLease(pid: pid, accountId: live.accountId, startedAt: live.startedAt,
+                                  startSeconds: sec, startMicroseconds: (usec + 1) % 1_000_000)
+        try JSONEncoder().encode([reused]).write(to: url)
+        #expect(try AGYPoolLeaseStore.activeCounts(from: url).isEmpty)
+        try Data("{".utf8).write(to: url)
+        #expect(throws: Error.self) { try AGYPoolLeaseStore.register(pid: pid, accountId: "bob", in: url) }
+        #expect(throws: Error.self) { try AGYPoolLeaseStore.unregister(pid: pid, in: url) }
+        #expect(try Data(contentsOf: url) == Data("{".utf8))
+        #expect(throws: Error.self) { try AGYPoolLeaseStore.register(pid: pid, accountId: "bob", in: url.appendingPathComponent("child")) }
+    }
+
     // MARK: - 1. SystemOps.runProcess (>64KB stdout pipe deadlock regression)
 
     @Test("SystemOps.runProcess drains >200KB stdout & 32KB stderr without pipe deadlock")
@@ -93,7 +1200,9 @@ struct OpenAGCoreTests {
 
     @Test("LocalProxyServer rejects truncated Content-Length & malformed chunked bodies while accepting valid chunked")
     func localProxyStrictHTTPFramingAndLiveEndpoints() async throws {
-        let server = LocalProxyServer(config: ProxyConfig(port: 0, apiKey: "test-secret", requireAuth: true))
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let server = LocalProxyServer(config: ProxyConfig(port: 0, apiKey: "test-secret", requireAuth: true), codexStore: try pool(dir))
         try server.start(port: 0)
         defer { server.stop() }
         let port = server.activePort
@@ -116,13 +1225,13 @@ struct OpenAGCoreTests {
         let truncatedCL = "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: test-secret\r\nContent-Length: 500\r\n\r\n{\"partial\":true"
         let truncResp = sendRawTCP(port: port, payload: Data(truncatedCL.utf8), halfCloseWrite: true)
         let truncStr = String(data: truncResp, encoding: .utf8) ?? ""
-        #expect(!truncStr.contains("200 OK"))
+        #expect(truncStr.contains("400 Bad Request"))
 
         // 4. Malformed / truncated chunked body must be rejected
         let badChunked = "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nx-api-key: test-secret\r\nTransfer-Encoding: chunked\r\n\r\n20\r\nshort"
         let badResp = sendRawTCP(port: port, payload: Data(badChunked.utf8), halfCloseWrite: true)
         let badStr = String(data: badResp, encoding: .utf8) ?? ""
-        #expect(!badStr.contains("200 OK"))
+        #expect(badStr.contains("400 Bad Request"))
     }
 
     // MARK: - 4. LocalProxyServer: Client disconnect cancels upstream stream + TTFT/token telemetry
@@ -157,7 +1266,9 @@ struct OpenAGCoreTests {
             codexEnabled: false,
             providers: [prov]
         )
-        let proxy = LocalProxyServer(config: cfg)
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let proxy = LocalProxyServer(config: cfg, codexStore: try pool(dir))
         let logBox = LogRecorder()
         proxy.onRequestLog = { entry in
             logBox.append(entry)
@@ -315,7 +1426,9 @@ struct OpenAGCoreTests {
             defaultModel: "anthropic/claude-sonnet-4",
             enabled: true
         )
-        let server = LocalProxyServer(config: ProxyConfig(port: 0, apiKey: "secret", requireAuth: false, providers: [prov]))
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let server = LocalProxyServer(config: ProxyConfig(port: 0, apiKey: "secret", requireAuth: false, providers: [prov]), codexStore: try pool(dir))
         try server.start(port: 0)
         defer { server.stop() }
         let port = server.activePort
@@ -323,7 +1436,7 @@ struct OpenAGCoreTests {
         // 1. Chunked size integer overflow (0x7fffffffffffffff) must be rejected cleanly without crashing
         let overflowReq = "POST /v1/messages/count_tokens HTTP/1.1\r\nHost: 127.0.0.1\r\nTransfer-Encoding: chunked\r\n\r\n7fffffffffffffff\r\nabc\r\n"
         let overflowResp = String(data: sendRawTCP(port: port, payload: Data(overflowReq.utf8), halfCloseWrite: true), encoding: .utf8) ?? ""
-        #expect(overflowResp.contains("400") || !overflowResp.contains("200 OK"))
+        #expect(overflowResp.contains("400 Bad Request"))
 
         // 2. No wildcard CORS header on /health or OPTIONS; OPTIONS 204 must omit Content-Length
         let healthRaw = String(data: sendRawTCP(port: port, payload: Data("GET /health HTTP/1.1\r\nHost: 127.0.0.1\r\n\r\n".utf8), halfCloseWrite: true), encoding: .utf8) ?? ""
@@ -903,7 +2016,9 @@ struct OpenAGCoreTests {
             models: ["mock-cached"],
             enabled: true
         )
-        let proxy = LocalProxyServer(config: ProxyConfig(port: 0, defaultTargetId: prov.id, antigravityEnabled: false, codexEnabled: false, providers: [prov]))
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let proxy = LocalProxyServer(config: ProxyConfig(port: 0, defaultTargetId: prov.id, antigravityEnabled: false, codexEnabled: false, providers: [prov]), codexStore: try pool(dir))
         let logBox = LogRecorder()
         proxy.onRequestLog = { logBox.append($0) }
         try proxy.start(port: 0)
@@ -1135,7 +2250,10 @@ struct OpenAGCoreTests {
 
         // Proxy with ONLY Trial accounts must return 503 (never fall through to 404 from a trial account)
         let cfg = ProxyConfig(port: 0, requireAuth: false, antigravityEnabled: true, codexEnabled: false)
-        let server = LocalProxyServer(config: cfg, accounts: [trial, trialNoModels])
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
+        let server = LocalProxyServer(config: cfg, accounts: [trial, trialNoModels], codexStore: try self.pool(dir),
+                                      antigravityEndpoint: URL(string: "http://127.0.0.1:0")!) { _ in throw URLError(.cancelled) }
         try server.start(port: 0)
         defer { server.stop() }
         var req = URLRequest(url: URL(string: "http://127.0.0.1:\(server.activePort)/v1/messages")!)
@@ -1200,7 +2318,9 @@ struct OpenAGCoreTests {
 
         // 4. All accounts disabled -> LocalProxyServer returns 503 mentioning disabled
         db = try store.setDisabled(id: "a1", disabled: true)
-        let server = LocalProxyServer(config: ProxyConfig(port: 0, requireAuth: false, antigravityEnabled: true, codexEnabled: false), accounts: db.accounts)
+        let server = LocalProxyServer(config: ProxyConfig(port: 0, requireAuth: false, antigravityEnabled: true, codexEnabled: false),
+                                      accounts: db.accounts, codexStore: try pool(tmp),
+                                      antigravityEndpoint: URL(string: "http://127.0.0.1:0")!) { _ in throw URLError(.cancelled) }
         try server.start(port: 0)
         defer { server.stop() }
         var req = URLRequest(url: URL(string: "http://127.0.0.1:\(server.activePort)/v1/messages")!)
@@ -2073,11 +3193,7 @@ struct OpenAGCoreTests {
         let fd = connectLoopback(port: port)
         guard fd >= 0 else { return Data() }
         defer { Darwin.close(fd) }
-        payload.withUnsafeBytes { raw in
-            if let base = raw.baseAddress {
-                _ = Darwin.send(fd, base, payload.count, 0)
-            }
-        }
+        guard Self.sendAll(payload, to: fd) else { Issue.record("Could not send request"); return Data() }
         if halfCloseWrite {
             Darwin.shutdown(fd, SHUT_WR)
         }
@@ -2085,6 +3201,7 @@ struct OpenAGCoreTests {
         var buf = [UInt8](repeating: 0, count: 4096)
         while true {
             let n = Darwin.recv(fd, &buf, buf.count, 0)
+            if n < 0 && errno == EINTR { continue }
             if n <= 0 { break }
             out.append(buf, count: n)
         }
@@ -2185,7 +3302,7 @@ struct OpenAGCoreTests {
         struct SingleModelPayload: Decodable { let id: String }
 
         cfg.codexEnabled = true
-        let srv = LocalProxyServer(config: cfg, accounts: [])
+        let srv = LocalProxyServer(config: cfg, accounts: [], codexStore: store)
         try srv.start(port: 0)
         defer { srv.stop() }
         let port = srv.activePort
@@ -4462,8 +5579,10 @@ struct OpenAGCoreTests {
                                   quota: .init(models: [.init(name: model, percentage: 3)], subscriptionTier: "PRO"))
         let free = ManagedAccount(id: "free", email: "free@example.invalid", token: token,
                                   quota: .init(models: [.init(name: model, percentage: 100)], subscriptionTier: "FREE"))
+        let dir = try sandbox()
+        defer { try? FileManager.default.removeItem(at: dir) }
         let proxy = LocalProxyServer(config: .init(port: 0, defaultTargetId: ProxyConfig.antigravityTargetId, codexEnabled: false),
-                                     accounts: [paid], antigravityEndpoint: URL(string: "http://127.0.0.1:\(port)/ag-test")!)
+                                     accounts: [paid], codexStore: try pool(dir), antigravityEndpoint: URL(string: "http://127.0.0.1:\(port)/ag-test")!)
         try proxy.start(port: 0)
         defer { proxy.stop() }
         func send(_ text: String, stream: Bool = false) async throws -> Int {
@@ -4536,19 +5655,22 @@ struct OpenAGCoreTests {
         let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
         defer { try? FileManager.default.removeItem(at: dir) }
         let store = UsageStatsStore(fileURL: dir.appendingPathComponent("stats.json"))
-        let stats = StatsEngine(store: store, cliReader: .init(sources: []))
+        let stats = StatsEngine(store: store, cliReader: .init(sources: []), saveInterval: .milliseconds(150))
         let codex = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
-        let engine = ProxyEngine(codexStore: codex, autoLoad: false, logSink: { _, _ in }, onAccountTokenRefreshed: { _ in })
+        let engine = ProxyEngine(store: .init(fileURL: dir.appendingPathComponent("proxy.json")), codexStore: codex,
+                                 codexVaultStore: .init(fileURL: dir.appendingPathComponent("vault.json")),
+                                 autoLoad: false, logSink: { _, _ in }, onAccountTokenRefreshed: { _ in })
         try codex.upsertAccount(auth: .init(accessToken: "one", refreshToken: "", accountId: "a"))
         for _ in 0..<14 { engine.scheduleCodexSync() }
         #expect(engine.codexAccounts.isEmpty)
         for _ in 0..<12 {
             stats.record(log: .init(method: "POST", path: "/v1/messages", requestedModel: "astra", resolvedModel: "astra", routeLabel: "Codex (a)", statusCode: 200, durationMs: 1))
-            try await Task.sleep(for: .milliseconds(500))
+            try await Task.sleep(for: .milliseconds(50))
         }
-        #expect(engine.codexAccounts.map(\.id) == ["a"])
         #expect(store.load().events.count >= 2)
-        stats.flushNow()
+        for _ in 0..<100 where engine.codexAccounts.isEmpty { try await Task.sleep(for: .milliseconds(10)) }
+        #expect(engine.codexAccounts.map(\.id) == ["a"])
+        await stats.flushForTermination()
         #expect(store.load().events.count == 12)
     }
 
@@ -4587,7 +5709,13 @@ struct OpenAGCoreTests {
 }
 
 private final class MockCodexCacheProbeServer: @unchecked Sendable {
+    typealias Handler = @Sendable (Int32, Int) -> Void
+    private let handler: Handler?
+    init(handler: Handler? = nil) { self.handler = handler }
+
     struct Captured: Sendable {
+        let body: Data
+        let account: String?
         let sessionId: String
         let turnState: String
         let promptCacheKey: String
@@ -4708,9 +5836,12 @@ private final class MockCodexCacheProbeServer: @unchecked Sendable {
         let pck = (bodyObj["prompt_cache_key"] as? String) ?? ""
 
         let turnIndex: Int = lock.withLock {
-            _captured.append(Captured(sessionId: sessionId, turnState: turnState, promptCacheKey: pck))
+            let account = hdr.components(separatedBy: "\r\n").first { $0.lowercased().hasPrefix("chatgpt-account-id:") }
+            _captured.append(Captured(body: bodyData, account: account.map { String($0.dropFirst(19)).trimmingCharacters(in: .whitespaces) },
+                                      sessionId: sessionId, turnState: turnState, promptCacheKey: pck))
             return _captured.count
         }
+        if let handler { return handler(fd, turnIndex) }
         if pck == "race" && turnIndex == 1 { _ = releaseSlowTurn.wait(timeout: .now() + 5) }
         let sse: String
         if pck == "truncated" {
@@ -4884,6 +6015,15 @@ private final class LogRecorder: @unchecked Sendable {
         lock.lock()
         defer { lock.unlock() }
         return entries.last
+    }
+
+    func waitForEntries(_ count: Int) async -> [ProxyRequestLog] {
+        for _ in 0..<200 {
+            let result = lock.withLock { entries }
+            if result.count >= count { return result }
+            try? await Task.sleep(for: .milliseconds(5))
+        }
+        return lock.withLock { entries }
     }
 
     func contains(where predicate: (ProxyRequestLog) -> Bool) -> Bool {

@@ -435,13 +435,12 @@ public enum GoogleAPIClient {
                         throw GoogleAPIError.unauthorized("Access token rejected by quota API")
                     }
                     if (200..<300).contains(status) {
-                        guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                              obj["models"] is [String: Any] else {
-                            lastError = GoogleAPIError.invalidResponse(sanitizeHTTPErrorBody(data, status: status))
+                        guard let catalog = parseModelCatalog(data) else {
+                            lastError = GoogleAPIError.invalidResponse("Malformed model catalog")
                             break
                         }
                         effectiveProjectId = payloadDict["project"] as? String
-                        models = parseFetchAvailableModels(data)
+                        models = catalog
                         succeeded = true
                         break
                     }
@@ -515,7 +514,9 @@ public enum GoogleAPIClient {
             validationRequired: validation != nil,
             validationURL: validation?.url,
             validationMessage: validation?.message,
-            lastUpdated: Int64(Date().timeIntervalSince1970)
+            lastUpdated: Int64(Date().timeIntervalSince1970),
+            refreshID: UUID(),
+            groupsFetched: summaryResult.groups != nil && validation == nil
         )
     }
 
@@ -529,7 +530,9 @@ public enum GoogleAPIClient {
             if let (status, data) = try? await postJSON(url: endpoint, body: body, accessToken: accessToken, userAgent: cliUserAgent),
                (200..<300).contains(status),
                (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil {
-                return parseLoadCodeAssist(data)
+                let context = parseLoadCodeAssist(data)
+                if endpoint.host?.hasSuffix(".sandbox.googleapis.com") == true, context.validation != nil { continue }
+                return context
             }
         }
         return ProjectContextResult(projectId: nil, subscriptionTier: nil)
@@ -546,7 +549,7 @@ public enum GoogleAPIClient {
                     break
                 }
                 if status == 403 {
-                    if let v = parseValidationError(data) {
+                    if endpoint.host?.hasSuffix(".sandbox.googleapis.com") != true, let v = parseValidationError(data) {
                         return ([], v)
                     }
                     if body["project"] != nil {
@@ -556,10 +559,11 @@ public enum GoogleAPIClient {
                     break
                 }
                 if (200..<300).contains(status) {
-                    if (try? JSONSerialization.jsonObject(with: data) as? [String: Any]) != nil {
-                        sawValid2xxJSON = true
+                    if let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+                       ProxyTranslators.upstreamError(obj) == nil, let groups = obj["groups"] as? [[String: Any]] {
                         let parsed = parseQuotaSummary(data)
                         if !parsed.isEmpty { return (parsed, nil) }
+                        if groups.isEmpty { sawValid2xxJSON = true }
                     }
                     break
                 }
@@ -748,10 +752,15 @@ public enum GoogleAPIClient {
     }
 
     public static func parseFetchAvailableModels(_ data: Data) -> [ModelQuota] {
+        parseModelCatalog(data) ?? []
+    }
+
+    /// nil means unusable, not an authoritative empty catalog. Never replace cached models with it.
+    public static func parseModelCatalog(_ data: Data) -> [ModelQuota]? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let modelsMap = obj["models"] as? [String: Any] else {
-            return []
-        }
+              ProxyTranslators.upstreamError(obj) == nil,
+              let modelsMap = obj["models"] as? [String: Any] else { return nil }
+        if modelsMap.isEmpty { return [] }
 
         // 1. Build variant -> (familyId, cleanDisplayName) map from groupedModels if available
         var variantToFamily: [String: (id: String, displayName: String)] = [:]
@@ -794,29 +803,28 @@ public enum GoogleAPIClient {
         }
 
         // 3. Filter non-working/disabled/internal models and collapse thinking variants
-        struct Agg {
-            var id: String
-            var displayName: String
-            var percentage: Int
-            var resetTime: String
-        }
-        var byFamily: [String: Agg] = [:]
+        var byFamily: [String: ModelQuota] = [:]
+        var seenIDs = Set<String>()
         var displayNameToFamilyKey: [String: String] = [:]
 
-        for rawId in candidateIds {
+        for rawId in candidateIds where seenIDs.insert(rawId).inserted {
+            guard !rawId.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else { continue }
             let lower = rawId.lowercased()
             if lower.hasSuffix("-disabled") || lower.contains("-disabled-") { continue }
             guard let info = modelsMap[rawId] as? [String: Any],
                   let qInfo = info["quotaInfo"] as? [String: Any] else {
                 continue
             }
+            guard qInfo["resetTime"] == nil || qInfo["resetTime"] is String else { continue }
             let reset = (qInfo["resetTime"] as? String) ?? ""
+            guard reset.isEmpty || QuotaFormatting.parseISO8601(reset) != nil else { continue }
             let fraction: Double
             if let rawFrac = qInfo["remainingFraction"] {
                 guard let num = rawFrac as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else {
                     continue
                 }
                 fraction = num.doubleValue
+                guard (0...1).contains(fraction) else { continue }
             } else if !reset.isEmpty {
                 // Proto3 JSON omits default scalar 0.0: a quotaInfo with resetTime but no remainingFraction means 0% remaining.
                 fraction = 0.0
@@ -851,17 +859,23 @@ public enum GoogleAPIClient {
             let dispKey = canonicalName.lowercased()
             let familyKey = displayNameToFamilyKey[dispKey] ?? canonicalId.lowercased()
             if var existing = byFamily[familyKey] {
-                if pct < existing.percentage {
+                if existing.variants == nil {
+                    existing.variants = [.init(percentage: existing.percentage, resetTime: existing.resetTime)]
+                }
+                existing.variants?.append(.init(percentage: pct, resetTime: reset))
+                // The compatibility fields describe the limiting variant. No known reset is
+                // more restrictive than any finite reset when two variants tie.
+                if pct < existing.percentage || (pct == existing.percentage &&
+                    (QuotaFormatting.parseISO8601(reset) ?? .distantFuture) >
+                    (QuotaFormatting.parseISO8601(existing.resetTime) ?? .distantFuture)) {
                     existing.percentage = pct
                     existing.resetTime = reset
-                } else if pct == existing.percentage {
-                    existing.resetTime = earlierResetTime(existing.resetTime, reset)
                 }
                 byFamily[familyKey] = existing
             } else {
                 displayNameToFamilyKey[dispKey] = familyKey
-                byFamily[familyKey] = Agg(
-                    id: canonicalId,
+                byFamily[familyKey] = ModelQuota(
+                    name: canonicalId,
                     displayName: canonicalName,
                     percentage: pct,
                     resetTime: reset
@@ -869,10 +883,8 @@ public enum GoogleAPIClient {
             }
         }
 
-        let models = byFamily.values.map {
-            ModelQuota(name: $0.id, displayName: $0.displayName, percentage: $0.percentage, resetTime: $0.resetTime)
-        }
-        return ModelQuota.sortedForDisplay(models)
+        guard !byFamily.isEmpty else { return nil }
+        return ModelQuota.sortedForDisplay(Array(byFamily.values))
     }
 
     private static func stripThinkingSuffix(_ modelId: String) -> String {
@@ -891,15 +903,6 @@ public enum GoogleAPIClient {
             }
         }
         return name
-    }
-
-    private static func earlierResetTime(_ a: String, _ b: String) -> String {
-        if a.isEmpty { return b }
-        if b.isEmpty { return a }
-        if let da = QuotaFormatting.parseISO8601(a), let db = QuotaFormatting.parseISO8601(b) {
-            return db < da ? b : a
-        }
-        return a
     }
 
     public static func parseQuotaSummary(_ data: Data) -> [QuotaGroup] {
@@ -923,6 +926,7 @@ public enum GoogleAPIClient {
                     if let rawFrac = b["remainingFraction"] {
                         guard let num = rawFrac as? NSNumber, CFGetTypeID(num) != CFBooleanGetTypeID() else { continue }
                         frac = num.doubleValue
+                        guard (0...1).contains(frac) else { continue }
                     } else if !bucketId.isEmpty || !window.isEmpty || !resetTime.isEmpty {
                         // Proto3 JSON omits 0.0 scalar defaults; a depleted bucket still carries window/bucketId/resetTime.
                         frac = 0.0
@@ -1033,6 +1037,25 @@ public enum GoogleAPIClient {
         ]
     }
 
+    public static func isGenerationResponse(_ data: Data) -> Bool {
+        guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
+              ProxyTranslators.upstreamError(root) == nil else { return false }
+        let response = root["response"] as? [String: Any] ?? root
+        guard let candidates = response["candidates"] as? [[String: Any]], !candidates.isEmpty else { return false }
+        guard !candidates.contains(where: { ProxyTranslators.upstreamError($0) != nil }) else { return false }
+        return candidates.contains { candidate in
+            if ProxyTranslators.antigravityTerminalReason(["candidates": [candidate]]) != nil { return true }
+            let content = candidate["content"] as? [String: Any]
+            let parts = content?["parts"] as? [[String: Any]] ?? []
+            return parts.contains { part in
+                let name = (part["functionCall"] as? [String: Any])?["name"] as? String
+                let data = (part["inlineData"] as? [String: Any])?["data"] as? String
+                return (part["text"] as? String)?.isEmpty == false ||
+                    name?.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty == false || data?.isEmpty == false
+            }
+        }
+    }
+
     public static func warmUpAccount(
         accessToken: String,
         projectId: String?,
@@ -1065,6 +1088,10 @@ public enum GoogleAPIClient {
                         let (data, resp) = try await session.data(for: req)
                         let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
                         if (200..<300).contains(status) {
+                            guard isGenerationResponse(data) else {
+                                lastErr = "\(model): Invalid generation response"
+                                continue
+                            }
                             pinged.append(model)
                             groupOK = true
                             break outer

@@ -7,6 +7,7 @@ struct AccountsTabView: View {
     @ObservedObject var engine: AccountsEngine
     @State private var showTokenSheet = false
     @State private var tokenInput = ""
+    @State private var revealToken = false
     @State private var accountToDelete: ManagedAccount?
 
     var body: some View {
@@ -41,11 +42,13 @@ struct AccountsTabView: View {
                                 onUseInCLI: { Task { await engine.switchToCLI(accountId: account.id) } },
                                 onWarmUp: { scope in Task { await engine.warmUpAccount(for: account.id, scope: scope) } },
                                 onRefresh: { Task { await engine.refreshQuota(for: account.id) } },
-                                onToggleDisabled: { engine.toggleAccountDisabled(id: account.id) },
-                                onUseOnlyThis: { engine.useOnlyAccount(id: account.id) },
-                                onEnableAll: { engine.enableAllAccounts() },
+                                onToggleDisabled: { Task { await engine.toggleAccountDisabled(id: account.id) } },
+                                onUseOnlyThis: { Task { await engine.useOnlyAccount(id: account.id) } },
+                                onEnableAll: { Task { await engine.enableAllAccounts() } },
                                 onCopyRefreshToken: {
-                                    NSPasteboard.general.copyConcealed(account.token.refreshToken)
+                                    if !NSPasteboard.general.copyConcealed(account.token.refreshToken) {
+                                        engine.logWarning("Could not copy refresh token")
+                                    }
                                 },
                                 onOpenVerification: {
                                     Task { await engine.handleFreshVerification(for: account.id, openInBrowser: true) }
@@ -64,7 +67,10 @@ struct AccountsTabView: View {
         .onAppear {
             Task { await engine.refreshAllQuotasIfStale(reason: "accounts view") }
         }
-        .sheet(isPresented: $showTokenSheet) {
+        .sheet(isPresented: $showTokenSheet, onDismiss: {
+            tokenInput = ""
+            revealToken = false
+        }) {
             importTokenSheet
         }
         .alert(
@@ -76,7 +82,7 @@ struct AccountsTabView: View {
             presenting: accountToDelete
         ) { acc in
             Button("Remove", role: .destructive) {
-                engine.deleteAccount(id: acc.id)
+                Task { await engine.deleteAccount(id: acc.id) }
                 accountToDelete = nil
             }
             Button("Cancel", role: .cancel) {
@@ -128,6 +134,7 @@ struct AccountsTabView: View {
                 }
                 .buttonStyle(.plain)
                 .fixedSize()
+                .disabled(engine.checkingWrapper)
                 .help(engine.isAutoRotateWrapperInstalled
                     ? "agy PTY Auto-Rotate wrapper is active in ~/.zshrc — automatically rotates accounts and resumes sessions in the same terminal on quota exhaustion or tray switch. Click to uninstall."
                     : "Enable agy PTY Auto-Rotate wrapper in ~/.zshrc & ~/.local/bin/agy-auto so agy automatically switches accounts and resumes in-place when quota runs out.")
@@ -254,7 +261,7 @@ struct AccountsTabView: View {
                 }
 
                 Button {
-                    engine.copyAccountsExportJSON()
+                    Task { await engine.copyAccountsExportJSON() }
                 } label: {
                     Label("Copy All Accounts (JSON)", systemImage: "doc.on.doc")
                 }
@@ -282,7 +289,7 @@ struct AccountsTabView: View {
         df.dateFormat = "yyyy-MM-dd"
         panel.nameFieldStringValue = "open-agmanager-accounts-\(df.string(from: Date())).json"
         if panel.runModal() == .OK, let url = panel.url {
-            engine.exportAccountsToFile(url)
+            Task { await engine.exportAccountsToFile(url) }
         }
     }
 
@@ -295,11 +302,13 @@ struct AccountsTabView: View {
         panel.allowsMultipleSelection = false
         panel.allowedContentTypes = [.json, .plainText]
         if panel.runModal() == .OK, let url = panel.url {
-            do {
-                let data = try Data(contentsOf: url)
-                Task { await engine.importAccountsBatch(from: data, sourceLabel: url.lastPathComponent) }
-            } catch {
-                engine.logWarning("Could not read \(url.lastPathComponent): \(error.localizedDescription)")
+            Task {
+                do {
+                    let data = try await Task.detached { try Data(contentsOf: url) }.value
+                    await engine.importAccountsBatch(from: data, sourceLabel: url.lastPathComponent)
+                } catch {
+                    engine.logWarning("Could not read \(url.lastPathComponent): \(error.localizedDescription)")
+                }
             }
         }
     }
@@ -393,9 +402,18 @@ struct AccountsTabView: View {
                 .font(.system(size: 12))
                 .foregroundStyle(.secondary)
 
-            TextField("1//0g...", text: $tokenInput)
+            HStack {
+                Group {
+                    if revealToken { TextField("1//0g...", text: $tokenInput) }
+                    else { SecureField("1//0g...", text: $tokenInput) }
+                }
                 .textFieldStyle(.roundedBorder)
                 .font(.system(size: 12, design: .monospaced))
+                Button { revealToken.toggle() } label: {
+                    Image(systemName: revealToken ? "eye.slash" : "eye")
+                }
+                .help(revealToken ? "Hide token" : "Reveal token")
+            }
 
             HStack {
                 Spacer()
@@ -443,6 +461,7 @@ struct AccountCardView: View {
     let onCopyVerification: () -> Void
     let onDelete: () -> Void
 
+    private var verificationBusy: Bool { isRefreshing || isWarmingUp || isVerifying }
     @State private var showAllModels = false
 
     private let columns = [
@@ -546,7 +565,7 @@ struct AccountCardView: View {
                     }
                     .buttonStyle(.borderedProminent)
                     .controlSize(.small)
-                    .disabled(anyBusy || isRefreshing)
+                    .disabled(anyBusy || verificationBusy)
                 }
 
                 Button {
@@ -596,9 +615,9 @@ struct AccountCardView: View {
                     Divider()
                     if account.quota?.needsVerification == true {
                         Button("Verify Account (Fresh Link)", action: onOpenVerification)
-                            .disabled(isVerifying)
+                            .disabled(verificationBusy)
                         Button("Copy Fresh Verification Link", action: onCopyVerification)
-                            .disabled(isVerifying)
+                            .disabled(verificationBusy)
                         Divider()
                     }
                     let warmUpDisabled = isWarmingUp || isRefreshing || account.quota?.needsVerification == true || account.quota?.isForbidden == true
@@ -662,7 +681,7 @@ struct AccountCardView: View {
             }
             .buttonStyle(.bordered)
             .controlSize(.small)
-            .disabled(isVerifying)
+            .disabled(verificationBusy)
             .help("Fetch a fresh one-time Google verification link and copy it to paste into the browser signed into \(account.email)")
 
             Button(action: onOpenVerification) {
@@ -671,7 +690,7 @@ struct AccountCardView: View {
             .buttonStyle(.borderedProminent)
             .tint(.orange)
             .controlSize(.small)
-            .disabled(isVerifying)
+            .disabled(verificationBusy)
             .help("Fetch a fresh one-time Google verification link and open it in default browser")
         }
         .padding(.horizontal, 10)

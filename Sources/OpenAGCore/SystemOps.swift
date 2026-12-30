@@ -173,10 +173,7 @@ public enum SystemOps {
                 "/Applications/Gemini.app/Contents/Helpers/agy"
             ]
             for c in candidates {
-                var isDir: ObjCBool = false
-                if fm.fileExists(atPath: c, isDirectory: &isDir), !isDir.boolValue {
-                    return canonicalPath(c)
-                }
+                if let path = validatedBinaryPath(c) { return path }
             }
             return nil
 
@@ -212,7 +209,7 @@ public enum SystemOps {
         guard fm.fileExists(atPath: expanded, isDirectory: &isDir) else { return nil }
 
         if !isDir.boolValue {
-            return canonicalPath(expanded)
+            return kind == .agy ? validatedBinaryPath(expanded) : canonicalPath(expanded)
         }
 
         switch kind {
@@ -223,10 +220,9 @@ public enum SystemOps {
             return findLanguageServer(in: expanded).map { canonicalPath($0) }
         case .agy:
             let direct = (expanded as NSString).appendingPathComponent("agy")
-            if fm.fileExists(atPath: direct) { return canonicalPath(direct) }
+            if let path = validatedBinaryPath(direct) { return path }
             let helper = (expanded as NSString).appendingPathComponent("Contents/Helpers/agy")
-            if fm.fileExists(atPath: helper) { return canonicalPath(helper) }
-            return nil
+            return validatedBinaryPath(helper)
         }
     }
 
@@ -312,12 +308,39 @@ public enum SystemOps {
         return formatter.string(fromByteCount: bytes)
     }
 
+    /// Structural check only, not a signing or publisher trust decision. Never run a candidate to inspect it.
+    public static func validatedBinaryPath(_ path: String) -> String? {
+        let resolved = canonicalPath(path)
+        let fd = open(resolved, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
+        var info = stat()
+        guard fstat(fd, &info) == 0, info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG), info.st_size >= 32 else { return nil }
+        func word(_ offset: Int64) -> UInt32? {
+            var value: UInt32 = 0
+            return pread(fd, &value, 4, offset) == 4 ? value : nil
+        }
+        func executable(at offset: Int64, length: Int64) -> Bool {
+            guard length >= 32, offset <= info.st_size - length,
+                  word(offset) == 0xfeedfacf, word(offset + 12) == 2, // MH_MAGIC_64, MH_EXECUTE
+                  let bytes = word(offset + 20), bytes > 0 else { return false }
+            return Int64(bytes) <= length - 32
+        }
+        if executable(at: 0, length: info.st_size) { return resolved }
+        // Universal Mach-O: big-endian fat_header and fat_arch records.
+        guard word(0)?.bigEndian == 0xcafebabe, let count = word(4)?.bigEndian, (1...64).contains(count) else { return nil }
+        for index in 0..<Int64(count) {
+            let base = 8 + index * 20
+            guard let offset = word(base + 8)?.bigEndian, let size = word(base + 12)?.bigEndian,
+                  executable(at: Int64(offset), length: Int64(size)) else { return nil }
+        }
+        return resolved
+    }
+
     public static func agyVersion(_ path: String) -> String? {
-        let res = runProcess(path, arguments: ["--version"], timeout: 3)
-        guard res.exitCode == 0 else { return nil }
-        let line = res.stdout.trimmingCharacters(in: .whitespacesAndNewlines)
-            .components(separatedBy: .newlines).first?.trimmingCharacters(in: .whitespaces)
-        return (line?.isEmpty == false) ? line : nil
+        guard let binary = validatedBinaryPath(path) else { return nil }
+        // Standalone builds without version metadata deliberately report an unknown version.
+        return ideVersion(for: binary)
     }
 
     public static func ideVersion(for mainJsPath: String) -> String? {
@@ -338,7 +361,8 @@ public enum SystemOps {
         try atomicReplaceImpl(path: path, data: data, mode: mode, signBeforeRename: true, followSymlinks: followSymlinks)
     }
 
-    private static func atomicReplaceImpl(path: String, data: Data, mode: mode_t?, signBeforeRename: Bool, followSymlinks: Bool) throws {
+    private static func atomicReplaceImpl(path: String, data: Data, mode: mode_t?, signBeforeRename: Bool, followSymlinks: Bool,
+                                          exclusive: Bool = false) throws {
         let resolvedPath = (followSymlinks && FileManager.default.fileExists(atPath: path)) ? canonicalPath(path) : path
         let url = URL(fileURLWithPath: resolvedPath)
         let dir = url.deletingLastPathComponent()
@@ -399,7 +423,8 @@ public enum SystemOps {
             }
         }
 
-        if rename(tmpURL.path, resolvedPath) != 0 {
+        let installed = exclusive ? renamex_np(tmpURL.path, resolvedPath, UInt32(RENAME_EXCL)) : rename(tmpURL.path, resolvedPath)
+        if installed != 0 {
             let err = errno
             try? FileManager.default.removeItem(at: tmpURL)
             throw NSError(domain: NSPOSIXErrorDomain, code: Int(err), userInfo: [
@@ -425,38 +450,76 @@ public enum SystemOps {
         let base = FileManager.default.urls(for: .applicationSupportDirectory, in: .userDomainMask).first
             ?? FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent("Library/Application Support")
         let target = base.appendingPathComponent("OpenAGManager", isDirectory: true)
-        let legacy = base.appendingPathComponent("OpenAGPatcher", isDirectory: true)
-
         appSupportMigrationLock.lock()
         defer { appSupportMigrationLock.unlock() }
-
         if !didCheckAppSupportMigration {
-            didCheckAppSupportMigration = true
-            let fm = FileManager.default
-            let migrate = !fm.fileExists(atPath: target.path) && fm.fileExists(atPath: legacy.path)
-            try? fm.createDirectory(at: target, withIntermediateDirectories: true, attributes: [.posixPermissions: 0o700])
-            let fd = open(target.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
-            if fd >= 0 {
-                _ = fchmod(fd, 0o700)
-                close(fd)
-            }
-            if migrate && fd >= 0 {
-                if let items = try? fm.contentsOfDirectory(at: legacy, includingPropertiesForKeys: [.isDirectoryKey]) {
-                    for src in items {
-                        let dst = target.appendingPathComponent(src.lastPathComponent)
-                        guard !fm.fileExists(atPath: dst.path) else { continue }
-                        let isDir = (try? src.resourceValues(forKeys: [.isDirectoryKey]).isDirectory) == true
-                        if isDir {
-                            try? fm.copyItem(at: src, to: dst)
-                            _ = chmod(dst.path, 0o700)
-                        } else if let data = try? Data(contentsOf: src) {
-                            try? atomicReplace(path: dst.path, data: data, mode: 0o600)
-                        }
-                    }
-                }
+            do {
+                try migrateAppSupport(in: base)
+                didCheckAppSupportMigration = true
+            } catch {
+                // The compatibility getter cannot throw. Leave migration pending for the next access.
+                NSLog("OpenAGManager: application support migration pending: %@", error.localizedDescription)
             }
         }
         return target
+    }
+
+    /// Retry incomplete migrations (including nested directories) without replacing any destination.
+    public static func migrateAppSupport(in base: URL) throws {
+        let target = base.appendingPathComponent("OpenAGManager", isDirectory: true)
+        let legacy = base.appendingPathComponent("OpenAGPatcher", isDirectory: true)
+        let marker = target.appendingPathComponent(".migration-v1-complete")
+        let lock = try StoreLock(base.appendingPathComponent(".openag-migration"))
+        defer { withExtendedLifetime(lock) {} }
+        let fm = FileManager.default
+        func fileType(_ url: URL) throws -> mode_t? {
+            var info = stat()
+            if lstat(url.path, &info) == 0 { return info.st_mode & mode_t(S_IFMT) }
+            if errno == ENOENT { return nil }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        func ensureDirectory(_ url: URL) throws {
+            if try fileType(url) == nil {
+                try fm.createDirectory(at: url, withIntermediateDirectories: false, attributes: [.posixPermissions: 0o700])
+            }
+            let fd = open(url.path, O_RDONLY | O_DIRECTORY | O_NOFOLLOW | O_CLOEXEC)
+            guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+            defer { close(fd) }
+            guard fchmod(fd, 0o700) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
+        try ensureDirectory(target)
+        if let type = try fileType(marker) {
+            guard type == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
+            return
+        }
+        func copyMissing(from source: URL, to destination: URL) throws {
+            for src in try fm.contentsOfDirectory(at: source, includingPropertiesForKeys: nil) {
+                let dst = destination.appendingPathComponent(src.lastPathComponent)
+                guard dst.path != marker.path else { continue }
+                let existing = try fileType(dst)
+                switch try fileType(src) {
+                case mode_t(S_IFDIR):
+                    if let existing, existing != mode_t(S_IFDIR) { throw POSIXError(.ENOTDIR) }
+                    if existing == nil { try ensureDirectory(dst) }
+                    try copyMissing(from: src, to: dst)
+                case mode_t(S_IFREG):
+                    if let existing {
+                        guard existing == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
+                        continue
+                    }
+                    try atomicReplaceImpl(path: dst.path, data: Data(contentsOf: src), mode: 0o600,
+                                          signBeforeRename: false, followSymlinks: false, exclusive: true)
+                default:
+                    // Never follow legacy symlinks or open devices, sockets or pipes.
+                    continue
+                }
+            }
+        }
+        if let type = try fileType(legacy) {
+            guard type == mode_t(S_IFDIR) else { throw POSIXError(.ENOTDIR) }
+            try copyMissing(from: legacy, to: target)
+        }
+        try atomicReplace(path: marker.path, data: Data("1\n".utf8), mode: 0o600)
     }
 
     // MARK: - Launch at Login (macOS LaunchAgent)

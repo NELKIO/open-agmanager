@@ -2,83 +2,110 @@ import Foundation
 import AppKit
 import OpenAGCore
 
-enum StatsExportFormat {
-    case csv
-    case json
+enum StatsExportFormat: Sendable { case csv, json }
+
+/// The queue owns the generation. FIFO submission includes reads, clears and final flushes;
+/// callbacks go to the main queue in the same order, even when an operation fails.
+private final class StatsWriter: @unchecked Sendable {
+    enum Operation: Sendable { case load, save([UsageEvent]), clear }
+    enum Outcome: Sendable { case committed(UsageStatsDatabase), superseded(UsageStatsDatabase) }
+    private let queue = DispatchQueue(label: "OpenAGManager.stats.writer", qos: .utility)
+    private let store: UsageStatsStore
+    private var generation: UInt64?
+
+    init(_ store: UsageStatsStore) { self.store = store }
+
+    func submit(_ operation: Operation, completion: @escaping @MainActor @Sendable (Result<Outcome, Error>) -> Void) {
+        queue.async {
+            let result = Result<Outcome, Error> {
+                let db: UsageStatsDatabase
+                switch operation {
+                case .load:
+                    db = try self.store.loadChecked()
+                case .save(let events):
+                    let expected = try self.generation ?? self.store.loadChecked().generation
+                    do {
+                        db = try self.store.saveDelta(events, expectedGeneration: expected)
+                    } catch UsageStatsStore.StoreError.generationChanged {
+                        // Another writer cleared this generation. Never retry its delta against
+                        // the new generation, including on Quit. Ordinary I/O failures still retry.
+                        let current = try self.store.loadChecked()
+                        self.generation = current.generation
+                        return .superseded(current)
+                    }
+                case .clear:
+                    let expected = try self.generation ?? self.store.loadChecked().generation
+                    db = try self.store.clearAll(expectedGeneration: expected)
+                }
+                self.generation = db.generation
+                return .committed(db)
+            }
+            DispatchQueue.main.async { completion(result) }
+        }
+    }
+
+    func drain() async {
+        await withCheckedContinuation { reply in
+            queue.async { DispatchQueue.main.async { reply.resume() } }
+        }
+    }
+
+    // Bounded compatibility barrier for synchronous callers only. App shutdown awaits deliveries instead.
+    func waitForImmediateWrite() {
+        let done = DispatchSemaphore(value: 0)
+        queue.async { done.signal() }
+        _ = done.wait(timeout: .now() + .milliseconds(50))
+    }
 }
 
 @MainActor
 final class StatsEngine: ObservableObject {
     @Published var events: [UsageEvent] = []
-    @Published var proxyEventsCount: Int = 0
-    @Published var nativeEventsCount: Int = 0
-    @Published var isRefreshingNative: Bool = false
+    @Published var proxyEventsCount = 0
+    @Published var nativeEventsCount = 0
+    @Published var isRefreshingNative = false
     @Published var selectedRange: StatsTimeRange = .week7d {
-        didSet {
-            if oldValue != selectedRange {
-                recomputeSnapshot()
-            }
-        }
+        didSet { if oldValue != selectedRange { recomputeSnapshot() } }
     }
-    @Published var selectedProvider: String? = nil {
-        didSet {
-            if oldValue != selectedProvider {
-                recomputeSnapshot()
-            }
-        }
+    @Published var selectedProvider: String? {
+        didSet { if oldValue != selectedProvider { recomputeSnapshot() } }
     }
-    @Published var snapshot: StatsSnapshot
-    @Published var banner: ProxyBanner? = nil
+    @Published var snapshot: StatsSnapshot = .empty()
+    @Published var banner: ProxyBanner?
 
-    private let store: UsageStatsStore
+    private let writer: StatsWriter
     private let cliReader: AntigravityCLIStatsReader
     private let autoLoadEnabled: Bool
+    private let saveInterval: Duration
     private let logSink: (LogLevel, String) -> Void
     private var proxyEvents: [UsageEvent] = []
     private var nativeEvents: [UsageEvent] = []
+    private var pending: [UsageEvent] = []
     private var saveTask: Task<Void, Never>?
     private var recomputeTask: Task<Void, Never>?
+    private var computation: Task<Void, Never>?
     private var lastRecomputeAt: CFAbsoluteTime = 0
     private var nativeRefreshTask: Task<Void, Never>?
-    private var lastNativeRefreshAt: Date? = nil
-    private var hasPendingSave: Bool = false
-    private var isRecomputing: Bool = false
-    private var referenceDateOverride: Date? = nil
-    private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
+    private var lastNativeRefreshAt: Date?
+    private var publishing = false
+    private var clearing = false
+    private var saving = false
+    private var shuttingDown = false
+    private var referenceDateOverride: Date?
     private nonisolated(unsafe) var activeObserver: NSObjectProtocol?
 
-    init(
-        store: UsageStatsStore = UsageStatsStore(),
-        cliReader: AntigravityCLIStatsReader = AntigravityCLIStatsReader(),
-        autoLoad: Bool = true,
-        logSink: @escaping (LogLevel, String) -> Void = { _, _ in }
-    ) {
-        self.store = store
+    init(store: UsageStatsStore = UsageStatsStore(), cliReader: AntigravityCLIStatsReader = AntigravityCLIStatsReader(),
+         autoLoad: Bool = true, saveInterval: Duration = .seconds(5), logSink: @escaping (LogLevel, String) -> Void = { _, _ in }) {
+        self.saveInterval = saveInterval
+        writer = StatsWriter(store)
         self.cliReader = cliReader
-        self.autoLoadEnabled = autoLoad
+        autoLoadEnabled = autoLoad
         self.logSink = logSink
-        let initialProxy = autoLoad ? store.load().events : []
-        self.proxyEvents = initialProxy
-        self.proxyEventsCount = initialProxy.count
-        self.events = initialProxy
-        self.snapshot = UsageAnalytics.compute(events: initialProxy, range: .week7d)
-
         if autoLoad {
-            terminationObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.willTerminateNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.flushNow() }
-            }
-            activeObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.didBecomeActiveNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                Task { @MainActor [weak self] in
-                    self?.refreshNativeStatsIfStale(minInterval: 8)
-                }
+            submit(.load)
+            activeObserver = NotificationCenter.default.addObserver(forName: NSApplication.didBecomeActiveNotification,
+                object: nil, queue: .main) { [weak self] _ in
+                Task { @MainActor in self?.refreshNativeStatsIfStale(minInterval: 8) }
             }
             refreshNativeStats(force: true)
         }
@@ -87,71 +114,51 @@ final class StatsEngine: ObservableObject {
     deinit {
         saveTask?.cancel()
         recomputeTask?.cancel()
+        computation?.cancel()
         nativeRefreshTask?.cancel()
-        if let observer = terminationObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
-        if let observer = activeObserver {
-            NotificationCenter.default.removeObserver(observer)
-        }
+        if let activeObserver { NotificationCenter.default.removeObserver(activeObserver) }
     }
 
     func record(log: ProxyRequestLog) {
-        let ev = UsageEvent.from(log: log)
-        proxyEvents.append(ev)
+        let event = UsageEvent.from(log: log)
+        proxyEvents.append(event)
         if proxyEvents.count > UsageStatsStore.maxRetainedEvents {
             proxyEvents.removeFirst(proxyEvents.count - UsageStatsStore.maxRetainedEvents)
         }
         proxyEventsCount = proxyEvents.count
-        scheduleRecompute()
         if autoLoadEnabled {
+            pending.append(event)
             scheduleSave()
         }
-    }
-
-    private func scheduleRecompute() {
-        let now = CFAbsoluteTimeGetCurrent()
-        // Immediate UI update on quiet/single requests; coalesce rapid multi-agent bursts to ~2Hz.
-        if now - lastRecomputeAt >= 0.5 {
-            rebuildMergedAndCompute()
-            return
-        }
+        let elapsed = max(0, CFAbsoluteTimeGetCurrent() - lastRecomputeAt)
+        if elapsed >= 0.5 { recomputeSnapshot(); return }
         guard recomputeTask == nil else { return }
-        let delay = 0.5 - max(0, now - lastRecomputeAt)
-        recomputeTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(for: .seconds(delay))
-            guard !Task.isCancelled, let self else { return }
-            self.rebuildMergedAndCompute()
+        recomputeTask = Task { [weak self] in
+            try? await Task.sleep(for: .seconds(0.5 - elapsed))
+            guard !Task.isCancelled else { return }
+            self?.recomputeSnapshot()
         }
     }
 
     func refreshNativeStatsIfStale(minInterval: TimeInterval = 5) {
-        guard autoLoadEnabled else { return }
-        if let last = lastNativeRefreshAt, Date().timeIntervalSince(last) < minInterval {
-            return
-        }
+        if let lastNativeRefreshAt, Date().timeIntervalSince(lastNativeRefreshAt) < minInterval { return }
         refreshNativeStats(force: false)
     }
 
     func refreshNativeStats(force: Bool = true) {
-        guard autoLoadEnabled else { return }
-        if isRefreshingNative && !force { return }
+        guard autoLoadEnabled, !isRefreshingNative || force else { return }
         let previous = nativeRefreshTask
         previous?.cancel()
         isRefreshingNative = true
-        let reader = cliReader
-        nativeRefreshTask = Task { [weak self] in
-            // The detached SQLite read is synchronous; wait for it even after cancellation.
+        nativeRefreshTask = Task { [weak self, cliReader] in
             await previous?.value
-            guard !Task.isCancelled, self != nil else { return }
-            let loaded = await Task.detached(priority: .utility) {
-                reader.loadEvents()
-            }.value
+            guard !Task.isCancelled else { return }
+            let loaded = await Task.detached(priority: .utility) { cliReader.loadEvents() }.value
             guard !Task.isCancelled, let self else { return }
             self.nativeEvents = loaded
             self.lastNativeRefreshAt = Date()
             self.isRefreshingNative = false
-            self.rebuildMergedAndCompute()
+            self.recomputeSnapshot()
         }
     }
 
@@ -159,174 +166,190 @@ final class StatsEngine: ObservableObject {
         referenceDateOverride = referenceDate
         proxyEvents = demoEvents
         nativeEvents = []
-        isRecomputing = true
+        publishing = true
         selectedRange = range
-        isRecomputing = false
-        rebuildMergedAndCompute()
+        publishing = false
+        recomputeSnapshot()
     }
 
     func reload() {
-        guard autoLoadEnabled else { return }
-        flushStorage()
-        if !hasPendingSave { proxyEvents = store.load().events }
-        rebuildMergedAndCompute()
+        guard autoLoadEnabled, !clearing, !shuttingDown else { return }
+        recomputeSnapshot()
+        // An in-flight save already reads the latest database and overlays pending events.
+        if !saving { submit(pending.isEmpty ? .load : .save(pending)) }
         refreshNativeStats(force: true)
     }
 
     func toggleProviderFilter(_ provider: String) {
-        if selectedProvider == provider {
-            selectedProvider = nil
-        } else {
-            selectedProvider = provider
-        }
-    }
-
-    private func rebuildMergedAndCompute() {
-        recomputeTask?.cancel()
-        recomputeTask = nil
-        lastRecomputeAt = CFAbsoluteTimeGetCurrent()
-        if proxyEventsCount != proxyEvents.count { proxyEventsCount = proxyEvents.count }
-        if nativeEventsCount != nativeEvents.count { nativeEventsCount = nativeEvents.count }
-
-        if nativeEvents.isEmpty {
-            events = proxyEvents
-        } else if proxyEvents.isEmpty {
-            events = nativeEvents
-        } else {
-            var seen = Set<UUID>()
-            var combined: [UsageEvent] = []
-            combined.reserveCapacity(proxyEvents.count + nativeEvents.count)
-            for e in proxyEvents where seen.insert(e.id).inserted {
-                combined.append(e)
-            }
-            for e in nativeEvents where seen.insert(e.id).inserted {
-                combined.append(e)
-            }
-            combined.sort { $0.timestamp < $1.timestamp }
-            events = combined
-        }
-        recomputeSnapshot()
+        selectedProvider = selectedProvider == provider ? nil : provider
     }
 
     func recomputeSnapshot() {
-        guard !isRecomputing else { return }
-        if recomputeTask != nil {
-            rebuildMergedAndCompute()
-            return
-        }
-        isRecomputing = true
-        defer { isRecomputing = false }
-        let now = referenceDateOverride ?? Date()
-        let computed = UsageAnalytics.compute(
-            events: events,
-            range: selectedRange,
-            providerFilter: selectedProvider,
-            now: now
-        )
-        if selectedProvider != nil && computed.providerFilter == nil {
-            selectedProvider = nil
-        }
-        snapshot = computed
-    }
-
-    /// Clears saved Local Proxy usage records (`usage_stats.json`). Never modifies `agy` CLI or IDE databases.
-    func clearAll() {
-        saveTask?.cancel()
-        saveTask = nil
-        hasPendingSave = false
-        proxyEvents.removeAll()
-        rebuildMergedAndCompute()
-        if autoLoadEnabled {
-            do {
-                try store.clear()
-                flashBanner("Cleared saved proxy statistics")
-                logSink(.info, "Cleared saved proxy usage statistics (agy CLI / IDE history preserved)")
-            } catch {
-                flashBanner("Failed to clear stats: \(error.localizedDescription)", isError: true)
-                logSink(.error, "Failed to clear usage_stats.json: \(error.localizedDescription)")
+        guard !publishing else { return }
+        recomputeTask?.cancel()
+        recomputeTask = nil
+        computation?.cancel()
+        computation = nil
+        lastRecomputeAt = CFAbsoluteTimeGetCurrent()
+        proxyEventsCount = proxyEvents.count
+        nativeEventsCount = nativeEvents.count
+        let compute = snapshotWork()
+        // Keep small interactive filter changes synchronous. Cancellation is the publication
+        // generation: a superseded computation can never overwrite a newer filter or clear.
+        if proxyEvents.count + nativeEvents.count <= 64 || !autoLoadEnabled {
+            publish(compute())
+        } else {
+            computation = Task { [weak self] in
+                let result = await Task.detached(priority: .userInitiated, operation: compute).value
+                guard !Task.isCancelled else { return }
+                self?.publish(result)
             }
         }
     }
 
-    func export(to url: URL, format: StatsExportFormat) {
-        if recomputeTask != nil { rebuildMergedAndCompute() }
-        var filtered = UsageAnalytics.filter(events: events, range: snapshot.range, now: snapshot.generatedAt)
-        if let pf = snapshot.providerFilter, !pf.isEmpty {
-            filtered = filtered.filter { $0.provider == pf }
+    // Exports capture the user's selection at click time, independent of later UI recomputations.
+    private func snapshotWork() -> @Sendable () -> ([UsageEvent], StatsSnapshot) {
+        let now = referenceDateOverride ?? Date()
+        return { [proxyEvents, nativeEvents, selectedRange, selectedProvider] in
+            var merged = proxyEvents
+            if !nativeEvents.isEmpty {
+                var seen = Set<UUID>()
+                merged.append(contentsOf: nativeEvents)
+                merged.removeAll { !seen.insert($0.id).inserted }
+                merged.sort { $0.timestamp < $1.timestamp }
+            }
+            return (merged, UsageAnalytics.compute(events: merged, range: selectedRange, providerFilter: selectedProvider, now: now))
         }
-        guard !filtered.isEmpty else {
-            flashBanner("No events in the selected range/filter to export", isError: true)
-            return
+    }
+
+    private func publish(_ result: ([UsageEvent], StatsSnapshot)) {
+        publishing = true
+        defer { publishing = false }
+        events = result.0
+        snapshot = result.1
+        if selectedProvider != nil && snapshot.providerFilter == nil { selectedProvider = nil }
+    }
+
+    private func submit(_ operation: StatsWriter.Operation, completion: (@MainActor @Sendable () -> Void)? = nil) {
+        // Acknowledge only the submitted prefix. Events arriving during a clear belong
+        // to the next generation and must survive the old generation's removal.
+        let acknowledged: Set<UUID>
+        switch operation {
+        case .load: acknowledged = []
+        case .save(let delta):
+            saving = true
+            acknowledged = Set(delta.map(\.id))
+        case .clear: acknowledged = Set(pending.map(\.id))
         }
-        do {
+        writer.submit(operation) { [weak self] result in
+            defer { completion?() }
+            guard let self else { return }
+            if case .clear = operation { self.clearing = false }
+            if case .save = operation { self.saving = false }
+            switch result {
+            case .success(.committed(let db)), .success(.superseded(let db)):
+                if case .success(.superseded) = result {
+                    let message = "Proxy statistics were cleared by another writer. Skipped the previous generation’s pending requests."
+                    self.logSink(.warning, message)
+                    self.flashBanner(message, isError: true)
+                }
+                self.pending.removeAll { acknowledged.contains($0.id) }
+                self.proxyEvents = Array((db.events + self.pending).suffix(UsageStatsStore.maxRetainedEvents))
+                self.recomputeSnapshot()
+                if case .clear = operation { self.flashBanner("Cleared saved proxy statistics") }
+            case .failure(let error):
+                let message = "Statistics storage failed: \(error.localizedDescription)"
+                self.logSink(.error, message)
+                self.flashBanner(message, isError: true)
+            }
+            self.scheduleSave()
+        }
+    }
+
+    func clearAll() {
+        guard !clearing, !shuttingDown, autoLoadEnabled else { return }
+        clearing = true
+        submit(.clear)
+    }
+
+    private func scheduleSave() {
+        // Fixed deadline, not trailing debounce: continuous traffic must reach disk too.
+        guard !pending.isEmpty, saveTask == nil, !shuttingDown, !clearing, !saving else { return }
+        saveTask = Task { [weak self, saveInterval] in
+            try? await Task.sleep(for: saveInterval)
+            guard !Task.isCancelled, let self else { return }
+            self.saveTask = nil
+            guard !self.clearing, !self.saving, !self.pending.isEmpty else { return }
+            self.submit(.save(self.pending))
+        }
+    }
+
+    func flushNow() {
+        recomputeSnapshot()
+        guard !clearing, !saving, !shuttingDown, !pending.isEmpty else { return }
+        submit(.save(pending))
+        writer.waitForImmediateWrite()
+    }
+
+    func flushForTermination() async {
+        shuttingDown = true
+        saveTask?.cancel()
+        // A barrier, not a reload: reloading here could rebase an old delta onto an external clear.
+        await writer.drain()
+        guard !pending.isEmpty else { return }
+        await withCheckedContinuation { reply in submit(.save(pending)) { reply.resume() } }
+    }
+
+    func export(to url: URL, format: StatsExportFormat, background: Bool = false) {
+        let compute = snapshotWork()
+        let write: @Sendable () -> Result<Int, Error> = {
+            let (events, snapshot) = compute()
+            return Self.writeExport(events, snapshot, url, format)
+        }
+        if background || proxyEvents.count + nativeEvents.count > 64 {
+            Task { showExportResult(await Task.detached(priority: .utility, operation: write).value, url) }
+        } else {
+            showExportResult(write(), url)
+        }
+    }
+
+    nonisolated private static func writeExport(_ events: [UsageEvent], _ snapshot: StatsSnapshot, _ url: URL,
+                                                 _ format: StatsExportFormat) -> Result<Int, Error> {
+        Result {
+            var filtered = UsageAnalytics.filter(events: events, range: snapshot.range, now: snapshot.generatedAt)
+            if let provider = snapshot.providerFilter { filtered.removeAll { $0.provider != provider } }
+            guard !filtered.isEmpty else { return 0 }
             let data: Data
             switch format {
-            case .csv:
-                data = Data(UsageStatsStore.exportCSV(events: filtered).utf8)
-            case .json:
-                data = try UsageStatsStore.exportJSON(events: filtered)
+            case .csv: data = Data(UsageStatsStore.exportCSV(events: filtered).utf8)
+            case .json: data = try UsageStatsStore.exportJSON(events: filtered)
             }
             try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600)
-            flashBanner("Exported \(filtered.count) event(s) to \(url.lastPathComponent)")
-            logSink(.success, "Exported \(filtered.count) usage event(s) to \(url.path)")
-        } catch {
-            flashBanner("Export failed: \(error.localizedDescription)", isError: true)
-            logSink(.error, "Stats export failed: \(error.localizedDescription)")
+            return filtered.count
+        }
+    }
+
+    private func showExportResult(_ result: Result<Int, Error>, _ url: URL) {
+        switch result {
+        case .success(0): flashBanner("No events in the selected range/filter to export", isError: true)
+        case .success(let count): flashBanner("Exported \(count) event(s) to \(url.lastPathComponent)")
+        case .failure(let error): flashBanner("Export failed: \(error.localizedDescription)", isError: true)
         }
     }
 
     func copySummaryToClipboard() {
-        if recomputeTask != nil { rebuildMergedAndCompute() }
-        let text = UsageAnalytics.markdownSummary(for: snapshot)
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
-        flashBanner("Copied \(selectedRange.displayTitle) summary to clipboard")
-    }
-
-    func flushNow() {
-        if recomputeTask != nil { rebuildMergedAndCompute() }
-        flushStorage()
-    }
-
-    private func flushStorage() {
-        guard autoLoadEnabled, hasPendingSave || saveTask != nil else { return }
-        hasPendingSave = true
-        saveTask?.cancel()
-        saveTask = nil
-        do {
-            try store.save(UsageStatsDatabase(version: 1, events: proxyEvents))
-            hasPendingSave = false
-        } catch {
-            logSink(.error, "Failed to flush usage_stats.json: \(error.localizedDescription)")
-        }
-    }
-
-    private func scheduleSave() {
-        hasPendingSave = true
-        // Fixed deadline, not trailing debounce: continuous traffic must reach disk too.
-        guard saveTask == nil else { return }
-        saveTask = Task { [weak self] in
-            try? await Task.sleep(for: .seconds(5))
-            guard !Task.isCancelled, let self else { return }
-            let snapshotProxy = self.proxyEvents
-            let storeRef = self.store
-            self.hasPendingSave = false
-            do {
-                async let saved = Self.saveSnapshot(snapshotProxy, to: storeRef)
-                _ = try await saved
-            } catch {
-                guard !Task.isCancelled else { return }
-                self.hasPendingSave = true
-                self.logSink(.warning, "Failed to save usage_stats.json: \(error.localizedDescription)")
+        let compute = snapshotWork()
+        Task {
+            let (text, range) = await Task.detached {
+                let snapshot = compute().1
+                return (UsageAnalytics.markdownSummary(for: snapshot), snapshot.range)
+            }.value
+            NSPasteboard.general.clearContents()
+            guard NSPasteboard.general.setString(text, forType: .string) else {
+                flashBanner("Copy failed", isError: true); return
             }
-            guard !Task.isCancelled else { return }
-            self.saveTask = nil
-            if self.hasPendingSave { self.scheduleSave() }
+            flashBanner("Copied \(range.displayTitle) summary to clipboard")
         }
-    }
-
-    nonisolated private static func saveSnapshot(_ events: [UsageEvent], to store: UsageStatsStore) async throws -> UsageStatsDatabase {
-        try store.save(UsageStatsDatabase(version: 1, events: events))
     }
 
     private func flashBanner(_ text: String, isError: Bool = false) {
@@ -334,11 +357,7 @@ final class StatsEngine: ObservableObject {
         banner = next
         Task { [weak self] in
             try? await Task.sleep(nanoseconds: isError ? 5_000_000_000 : 3_500_000_000)
-            await MainActor.run {
-                if self?.banner?.id == next.id {
-                    self?.banner = nil
-                }
-            }
+            if self?.banner?.id == next.id { self?.banner = nil }
         }
     }
 }

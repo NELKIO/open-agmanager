@@ -271,6 +271,10 @@ struct ContentView: View {
         }
 
         if panel.runModal() == .OK, let url = panel.url {
+            if kind == .agy, SystemOps.validatedBinaryPath(url.path) == nil {
+                patcher.log(.error, "Select a supported Mach-O executable for the CLI.")
+                return
+            }
             patcher.setCustomPath(url.path, for: kind)
         }
     }

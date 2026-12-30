@@ -2,7 +2,37 @@ import SwiftUI
 import AppKit
 import OpenAGCore
 
+@MainActor
 final class AppDelegate: NSObject, NSApplicationDelegate {
+    static weak var coordinator: AppCoordinator?
+    private var terminating = false
+
+    func applicationShouldTerminate(_ sender: NSApplication) -> NSApplication.TerminateReply {
+        guard let coordinator = Self.coordinator else { return .terminateNow }
+        guard !terminating else { return .terminateLater }
+        terminating = true
+        let timeout = Task {
+            do { try await Task.sleep(for: .seconds(10)) } catch { return }
+            fputs("Shutdown timed out; pending writes may not have completed.\n", stderr)
+            finishTermination(sender)
+        }
+        Task {
+            if coordinator.accounts.isSigningIn { coordinator.accounts.cancelOAuthSignIn() }
+            await coordinator.proxy.shutdownForAppTermination()
+            await coordinator.stats.flushForTermination()
+            await OAuthLoopbackServer.drainLifecycle()
+            timeout.cancel()
+            finishTermination(sender)
+        }
+        return .terminateLater
+    }
+
+    private func finishTermination(_ sender: NSApplication) {
+        guard terminating else { return }
+        terminating = false
+        sender.reply(toApplicationShouldTerminate: true)
+    }
+
     func applicationDidFinishLaunching(_ notification: Notification) {
         NSApp.setActivationPolicy(.regular)
         NSApp.activate(ignoringOtherApps: true)
@@ -13,6 +43,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     }
 }
 
+// Default store paths can acquire the cross-process migration lock. Resolve them before
+// constructing the engines, without blocking either the window or menu bar on that lock.
+@MainActor
+private final class AppBootstrap: ObservableObject {
+    @Published private(set) var coordinator: AppCoordinator?
+
+    init() {
+        Task {
+            let stores = await Task.detached(priority: .userInitiated) {
+                (AccountStore(), UsageStatsStore(), ProxyConfigStore(), CodexAuthStore(), CodexVaultStore())
+            }.value
+            coordinator = AppCoordinator(accounts: stores.0, stats: stores.1, config: stores.2, codex: stores.3, vault: stores.4)
+        }
+    }
+}
+
 @MainActor
 final class AppCoordinator: ObservableObject {
     let patcher: PatcherEngine
@@ -20,23 +66,22 @@ final class AppCoordinator: ObservableObject {
     let proxy: ProxyEngine
     let stats: StatsEngine
 
-    init() {
+    init(accounts: AccountStore, stats: UsageStatsStore, config: ProxyConfigStore, codex: CodexAuthStore, vault: CodexVaultStore) {
         let p = PatcherEngine()
-        let a = AccountsEngine(logSink: { [weak p] level, msg in
+        let a = AccountsEngine(store: accounts, logSink: { [weak p] level, msg in
             p?.log(level, msg)
         })
-        let st = StatsEngine(logSink: { [weak p] level, msg in
+        let st = StatsEngine(store: stats, logSink: { [weak p] level, msg in
             p?.log(level, msg)
         })
         let px = ProxyEngine(
+            store: config, codexStore: codex, codexVaultStore: vault,
             initialAccounts: a.accounts,
             logSink: { [weak p] level, msg in
                 p?.log(level, msg)
             },
-            onAccountTokenRefreshed: { [weak a] updated in
-                Task { @MainActor [weak a] in
-                    a?.persistUpdatedToken(updated)
-                }
+            onAccountTokenRefreshedWithExpected: { [weak a] updated, original, rejected in
+                await a?.persistUpdatedToken(updated, expectedRefreshToken: original, expectedAccessToken: rejected)
             }
         )
         px.onRequestLogged = { [weak st] entry in
@@ -46,14 +91,12 @@ final class AppCoordinator: ObservableObject {
         a.onAccountsChanged = { [weak px] list in
             px?.syncAccounts(list)
         }
-        if px.config.autoStart {
-            px.startServer()
-        }
 
         self.patcher = p
         self.accounts = a
         self.proxy = px
         self.stats = st
+        AppDelegate.coordinator = self
     }
 }
 
@@ -162,14 +205,18 @@ private struct MenuBarIconLabel: View {
 @main
 struct OpenAGManagerApp: App {
     @NSApplicationDelegateAdaptor(AppDelegate.self) var appDelegate
-    @StateObject private var coordinator = AppCoordinator()
+    @StateObject private var bootstrap = AppBootstrap()
 
     init() {
-        if let idx = CommandLine.arguments.firstIndex(of: "--render-screenshots"),
-           idx + 1 < CommandLine.arguments.count {
-            let outDir = CommandLine.arguments[idx + 1]
-            DemoScreenshotRenderer.renderAll(to: outDir)
-            exit(0)
+        if let idx = CommandLine.arguments.firstIndex(of: "--render-screenshots") {
+            do {
+                guard idx + 1 < CommandLine.arguments.count else { throw POSIXError(.EINVAL) }
+                try DemoScreenshotRenderer.renderAll(to: CommandLine.arguments[idx + 1])
+                exit(0)
+            } catch {
+                fputs("Screenshot rendering failed: \(error.localizedDescription)\n", stderr)
+                exit(1)
+            }
         }
         if CommandLine.arguments.contains("--probe") {
             Self.runHeadlessProbe()
@@ -188,12 +235,16 @@ struct OpenAGManagerApp: App {
 
     var body: some Scene {
         Window("Open AGManager", id: "main") {
-            ContentView(
-                patcher: coordinator.patcher,
-                accounts: coordinator.accounts,
-                proxy: coordinator.proxy,
-                stats: coordinator.stats
-            )
+            if let coordinator = bootstrap.coordinator {
+                ContentView(
+                    patcher: coordinator.patcher,
+                    accounts: coordinator.accounts,
+                    proxy: coordinator.proxy,
+                    stats: coordinator.stats
+                )
+            } else {
+                ProgressView("Loading local stores…").frame(minWidth: 780, minHeight: 700)
+            }
         }
         .windowResizability(.contentMinSize)
         .defaultSize(width: 780, height: 700)
@@ -201,26 +252,30 @@ struct OpenAGManagerApp: App {
             CommandGroup(replacing: .newItem) {}
             CommandGroup(after: .appInfo) {
                 Button("Rescan Patcher Targets") {
-                    Task { await coordinator.patcher.rescanAll() }
+                    Task { await bootstrap.coordinator?.patcher.rescanAll() }
                 }
                 .keyboardShortcut("r", modifiers: .command)
 
                 Button("Refresh All Account Quotas") {
-                    Task { await coordinator.accounts.refreshAllQuotas() }
+                    Task { await bootstrap.coordinator?.accounts.refreshAllQuotas() }
                 }
                 .keyboardShortcut("r", modifiers: [.command, .shift])
 
                 Button("Smart Rotate CLI Account") {
-                    Task { await coordinator.accounts.smartRotateCLI() }
+                    Task { await bootstrap.coordinator?.accounts.smartRotateCLI() }
                 }
                 .keyboardShortcut("k", modifiers: [.command, .shift])
             }
         }
 
         MenuBarExtra {
-            MenuBarView(accounts: coordinator.accounts, proxy: coordinator.proxy)
+            if let coordinator = bootstrap.coordinator {
+                MenuBarView(accounts: coordinator.accounts, proxy: coordinator.proxy)
+            } else { ProgressView().padding() }
         } label: {
-            MenuBarIconLabel(accounts: coordinator.accounts, proxy: coordinator.proxy)
+            if let coordinator = bootstrap.coordinator {
+                MenuBarIconLabel(accounts: coordinator.accounts, proxy: coordinator.proxy)
+            } else { Image(systemName: "bolt.shield") }
         }
         .menuBarExtraStyle(.window)
     }
@@ -288,7 +343,8 @@ struct OpenAGManagerApp: App {
         catch { print("LOAD_ERROR: \(error.localizedDescription)"); return }
         print("CLI_KEYCHAIN_PRESENT: \(activeSnap != nil)")
 
-        let expectedTokens = Dictionary(uniqueKeysWithValues: db.accounts.map { ($0.id, $0.token.refreshToken) })
+        let expectedTokens = Dictionary(db.accounts.map { ($0.id, $0.token.refreshToken) }, uniquingKeysWith: { first, _ in first })
+        var rejected: [String: String] = [:]
         for i in db.accounts.indices {
             var acc = db.accounts[i]
             let isActive = (activeSnap?.refreshToken == acc.token.refreshToken)
@@ -303,11 +359,13 @@ struct OpenAGManagerApp: App {
                     q = try await GoogleAPIClient.fetchQuota(accessToken: tok.accessToken, preserving: acc.quota)
                 } catch GoogleAPIError.unauthorized {
                     acc.token = try await GoogleAPIClient.refreshAccessToken(refreshToken: tok.refreshToken)
+                    rejected[acc.id] = db.accounts[i].token.accessToken
                     q = try await GoogleAPIClient.fetchQuota(accessToken: acc.token.accessToken, preserving: acc.quota)
                 }
                 acc.quota = q
                 acc.lastError = (q.isForbidden && !q.needsVerification) ? (q.forbiddenReason ?? "Forbidden (403)") : nil
                 acc.lastErrorAt = acc.lastError == nil ? nil : Int64(Date().timeIntervalSince1970)
+                acc.authResultAt = Int64(Date().timeIntervalSince1970)
                 db.accounts[i] = acc
                 let groupSummary = q.quotaGroups.map { g in
                     let minPct = g.buckets.map(\.percentage).min() ?? 0
@@ -324,7 +382,9 @@ struct OpenAGManagerApp: App {
                 print("ACCOUNT: \(acc.email) active=\(isActive) ERROR=\(error.localizedDescription)")
             }
         }
-        do { try store.mergeExisting(db.accounts, expectedRefreshTokens: expectedTokens) }
-        catch { print("SAVE_ERROR: \(error.localizedDescription)") }
+        do {
+            let result = try store.mergeExistingChecked(db.accounts, expectedRefreshTokens: expectedTokens, expectedAccessTokens: rejected)
+            if !result.conflictedIDs.isEmpty { print("SAVE_CONFLICT: \(result.conflictedIDs.count) account(s)") }
+        } catch { print("SAVE_ERROR: \(error.localizedDescription)") }
     }
 }

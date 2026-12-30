@@ -8,53 +8,76 @@ struct ProxyBanner: Equatable {
     let isError: Bool
 }
 
+// stopAsync cancels connections, but a winding-down request can still emit its last log.
+// Such a request owns the server, which owns the log closure and thus this group entry.
+private final class RequestLifetime: Sendable {
+    let deliveries: DispatchGroup
+    init(_ deliveries: DispatchGroup) {
+        self.deliveries = deliveries
+        deliveries.enter()
+    }
+    deinit { deliveries.leave() }
+}
+
 @MainActor
 final class ProxyEngine: ObservableObject {
-    @Published var config: ProxyConfig
-    @Published var isRunning: Bool = false
-    @Published var activePort: Int = 8317
-    @Published var totalRequests: Int = 0
+    @Published var config = ProxyConfig()
+    @Published private(set) var configError: String?
+    @Published private(set) var changingConfig = false
+    @Published var isRunning = false
+    @Published var activePort = 8317
+    @Published var totalRequests = 0
     @Published var recentLogs: [ProxyRequestLog] = []
-    @Published var isClaudeCodeLinked: Bool = false
-    @Published var isOpenCodeLinked: Bool = false
-    @Published var isPiLinked: Bool = false
-    @Published var codexAuth: CodexAuthData? = nil
+    @Published var isClaudeCodeLinked = false
+    @Published var isOpenCodeLinked = false
+    @Published var isPiLinked = false
+    @Published var codexAuth: CodexAuthData?
     @Published var codexAccounts: [CodexAccount] = []
-    // Read once per TimelineView tick so idle sessions expire even without new logs.
-    var codexActiveSessions: [String: Int] {
-        isRunning && config.sessionLoadBalancing && config.codexEnabled ? server.activeCodexSessionCounts() : [:]
-    }
-    @Published var activeCodexAccountId: String? = nil
-    @Published var isSigningInCodex: Bool = false
-    @Published var codexSignInURL: URL? = nil
-    @Published var isRefreshingCodexQuotas: Bool = false
+    @Published var activeCodexAccountId: String?
+    @Published var isSigningInCodex = false
+    @Published var codexSignInURL: URL?
+    @Published var isRefreshingCodexQuotas = false
     @Published var warmingUpCodexIds: Set<String> = []
-    @Published var isWarmingUpAllCodex: Bool = false
-    @Published var codexVaultCredentials: [CodexLoginCredential] = []
+    @Published var isWarmingUpAllCodex = false
+    @Published private var vaultEntries: [CodexLoginCredential] = []
+    @Published private var browserProfiles: Set<String> = []
+    private var profileRevision = UUID()
     @Published var codexModels: [CatalogModel] = []
-    @Published var banner: ProxyBanner? = nil
+    @Published var banner: ProxyBanner?
     @Published var fetchingProviderIds: Set<String> = []
 
-    var codexPickerModels: [CatalogModel] {
-        ProxyConfig.mergedCodexModels(discovered: codexModels)
+    var canEditConfig: Bool { !changingConfig && configError == nil && !terminating }
+    var baseURL: String { "http://127.0.0.1:\(isRunning ? activePort : config.port)" }
+    var codexActiveSessions: [String: Int] {
+        isRunning && config.sessionLoadBalancing && config.codexEnabled ? server?.activeCodexSessionCounts() ?? [:] : [:]
     }
-
+    var codexPickerModels: [CatalogModel] { ProxyConfig.mergedCodexModels(discovered: codexModels) }
     var onRequestLogged: ((ProxyRequestLog) -> Void)?
 
     private let store: ProxyConfigStore
     private let codexStore: CodexAuthStore
     private let codexVaultStore: CodexVaultStore
-    private let server: LocalProxyServer
+    private var server: LocalProxyServer?
     private let autoLoadEnabled: Bool
     private let logSink: (LogLevel, String) -> Void
-    private var latestAccounts: [ManagedAccount] = []
+    private let deliveries = DispatchGroup()
+    private var terminating = false
+    private var lifecycle = UUID()
+    private var latestAccounts: [ManagedAccount]
     private var lastCatalogModelIds: [String] = []
     private var codexOAuthServer: OAuthLoopbackServer?
     private var codexSignInTask: Task<Void, Never>?
     private var codexSyncTask: Task<Void, Never>?
     private var needsCodexSync = false
-    private var lastCodexQuotaRefreshAt: Date? = nil
-    private nonisolated(unsafe) var terminationObserver: NSObjectProtocol?
+    private var codexReadRevision = UUID()
+    private var poolGeneration = UUID()
+    private var discovering = false
+    private var trailingDiscovery: Bool?
+    private var lastCodexQuotaRefreshAt: Date?
+    private let clientQueue = DispatchQueue(label: "OpenAGManager.clients", qos: .utility)
+    private var clientRevision = UUID()
+    private var lastSyncedDefault: String?
+    private var vaultRevision = UUID()
 
     init(
         store: ProxyConfigStore = ProxyConfigStore(),
@@ -63,7 +86,8 @@ final class ProxyEngine: ObservableObject {
         initialAccounts: [ManagedAccount] = [],
         autoLoad: Bool = true,
         logSink: @escaping (LogLevel, String) -> Void,
-        onAccountTokenRefreshed: @escaping @Sendable (ManagedAccount) -> Void
+        onAccountTokenRefreshed: (@Sendable (ManagedAccount) -> Void)? = nil,
+        onAccountTokenRefreshedWithExpected: (@MainActor @Sendable (ManagedAccount, String, String?) async -> Void)? = nil
     ) {
         self.store = store
         self.codexStore = codexStore
@@ -71,446 +95,384 @@ final class ProxyEngine: ObservableObject {
         self.autoLoadEnabled = autoLoad
         self.logSink = logSink
         self.latestAccounts = initialAccounts
-        let loaded = autoLoad ? store.load() : ProxyConfig()
-        let initialCodexModels = autoLoad ? codexStore.loadCachedModels() : []
-        let initialCodexDB = autoLoad ? codexStore.loadDatabase() : CodexAccountsDatabase()
-        self.config = loaded
-        self.activePort = loaded.port
-        self.codexAccounts = initialCodexDB.accounts
-        self.activeCodexAccountId = initialCodexDB.activeAccountId
-        self.codexAuth = initialCodexDB.accounts.first(where: { $0.id == initialCodexDB.activeAccountId })?.auth ?? initialCodexDB.accounts.first?.auth
-        self.codexVaultCredentials = autoLoad ? codexVaultStore.loadAll() : []
-        self.codexModels = initialCodexModels
-        self.server = LocalProxyServer(config: loaded, codexModels: initialCodexModels, codexStore: codexStore)
-        if !initialAccounts.isEmpty {
-            self.server.updateAccounts(initialAccounts)
-        }
-        self.isClaudeCodeLinked = autoLoad ? ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: loaded.port) : false
-        self.isOpenCodeLinked = autoLoad ? ClientConfigHelper.isOpenCodeConfiguredForProxy(port: loaded.port) : false
-        self.isPiLinked = autoLoad ? ClientConfigHelper.isPiConfiguredForProxy(port: loaded.port) : false
-        self.lastCatalogModelIds = loaded.catalogModels(accounts: initialAccounts, codexModels: initialCodexModels).map(\.id)
-
-        self.server.onAccountTokenRefreshed = onAccountTokenRefreshed
-        self.server.onCodexAccountsChanged = { [weak self] in
-            Task { @MainActor [weak self] in
-                self?.scheduleCodexSync()
+        let server = LocalProxyServer(accounts: initialAccounts, codexStore: codexStore)
+        self.server = server
+        server.onAccountTokenRefreshedWithExpected = { [deliveries] account, original, rejected in
+            deliveries.enter()
+            Task { @MainActor in
+                defer { deliveries.leave() }
+                if let onAccountTokenRefreshedWithExpected {
+                    await onAccountTokenRefreshedWithExpected(account, original, rejected)
+                } else { onAccountTokenRefreshed?(account) }
             }
         }
-        self.server.onUnexpectedStop = { [weak self] reason in
-            Task { @MainActor [weak self] in
-                guard let self, !self.server.isRunning else { return }
+        server.onCodexAccountsChanged = { [weak self] in
+            Task { @MainActor in self?.scheduleCodexSync() }
+        }
+        server.onUnexpectedStop = { [weak self] reason in
+            Task { @MainActor in
+                guard let self, !self.terminating, let server = self.server, !server.isRunning else { return }
+                // Core tears down the failed listener's connections before this callback.
                 self.isRunning = false
-                self.logSink(.error, "Local Proxy stopped unexpectedly: \(reason)")
-                self.flashBanner("Proxy stopped unexpectedly: \(reason)", isError: true)
+                self.activePort = self.config.port
+                self.reportError("Proxy stopped unexpectedly: \(reason)")
+                if !self.changingConfig { await server.stopAsync() }
             }
         }
-        self.server.onRequestLog = { [weak self] entry in
-            Task { @MainActor [weak self] in
+        server.onRequestLog = { [weak self, lifetime = RequestLifetime(deliveries)] entry in
+            let deliveries = lifetime.deliveries
+            deliveries.enter()
+            Task { @MainActor in
+                defer { deliveries.leave() }
                 guard let self else { return }
                 self.totalRequests += 1
                 self.recentLogs.insert(entry, at: 0)
-                if self.recentLogs.count > 80 {
-                    self.recentLogs.removeLast(self.recentLogs.count - 80)
-                }
+                if self.recentLogs.count > 80 { self.recentLogs.removeLast() }
                 self.onRequestLogged?(entry)
             }
         }
-
-        if autoLoad {
-            resyncLinkedClients(preserveExistingModel: true)
-            if loaded.codexEnabled && !self.codexAccounts.isEmpty {
-                Task { @MainActor [weak self] in
-                    await self?.refreshCodexQuotas(quiet: true)
-                    await self?.refreshCodexModels(quiet: true)
-                }
-            }
-            terminationObserver = NotificationCenter.default.addObserver(
-                forName: NSApplication.willTerminateNotification,
-                object: nil,
-                queue: .main
-            ) { [weak self] _ in
-                MainActor.assumeIsolated { self?.shutdownForAppTermination() }
-            }
-        }
+        if autoLoad { loadConfiguration() }
     }
 
     deinit {
         codexSyncTask?.cancel()
         codexSignInTask?.cancel()
-        codexOAuthServer?.stop()
-        if let observer = terminationObserver {
-            NotificationCenter.default.removeObserver(observer)
+        codexOAuthServer?.stopInBackground()
+    }
+
+    // MARK: - Configuration and listener transactions
+
+    func loadConfiguration() {
+        guard !changingConfig, !terminating, !isRunning else { return }
+        changingConfig = true
+        let generation = lifecycle
+        Task { [store, codexStore, codexVaultStore] in
+            do {
+                let (loaded, db, models, vault) = try await Task.detached {
+                    (try store.loadChecked(), codexStore.loadDatabase(), codexStore.loadCachedModels(), codexVaultStore.loadAll())
+                }.value
+                guard generation == lifecycle else { return }
+                configError = nil
+                config = loaded
+                activePort = loaded.port
+                server?.updateConfig(loaded)
+                applyCodexDatabase(db)
+                vaultEntries = vault
+                codexModels = models
+                server?.updateCodexModels(models)
+                changingConfig = false
+                syncCatalog()
+                if loaded.autoStart { startServer() }
+                if loaded.codexEnabled { refreshPoolQuietly() }
+            } catch {
+                guard generation == lifecycle else { return }
+                changingConfig = false
+                let message = "Cannot load proxy_config.json: \(error.localizedDescription) Repair the file and retry. Startup and saving are blocked."
+                configError = message
+                logSink(.error, message)
+            }
         }
     }
 
     func syncAccounts(_ accounts: [ManagedAccount]) {
-        self.latestAccounts = accounts
-        server.updateAccounts(accounts)
-        let nextCatalogIds = config.catalogModels(accounts: accounts, codexModels: codexModels).map(\.id)
-        let allModelsTemporarilyEmpty = !accounts.isEmpty && accounts.allSatisfy { ($0.quota?.models.isEmpty ?? true) }
-        if nextCatalogIds != lastCatalogModelIds {
-            if allModelsTemporarilyEmpty && nextCatalogIds.count < lastCatalogModelIds.count {
-                // Avoid shrinking linked client catalogs during a transient quota outage
-                return
-            }
-            lastCatalogModelIds = nextCatalogIds
-            if autoLoadEnabled {
-                refreshClientStatuses()
-                resyncLinkedClients(preserveExistingModel: true)
+        latestAccounts = accounts
+        server?.updateAccounts(accounts)
+        let ids = catalog.map(\.id)
+        guard ids != lastCatalogModelIds, canEditConfig else { return }
+        if ids.count < lastCatalogModelIds.count, !accounts.isEmpty,
+           accounts.allSatisfy({ $0.quota?.models.isEmpty ?? true }) { return }
+        syncCatalog()
+    }
+
+    private var catalog: [CatalogModel] { config.catalogModels(accounts: latestAccounts, codexModels: codexModels) }
+
+    private func persistConfig(_ proposed: ProxyConfig) async throws {
+        guard configError == nil, !terminating else { throw CancellationError() }
+        try proposed.validate()
+        try await Task.detached { [store] in try store.save(proposed) }.value
+    }
+
+    /// Only a persisted, validated candidate can reach the listener or linked clients.
+    /// A bind failure restores the old file before attempting the old port.
+    private func commit(_ candidate: ProxyConfig, running: Bool? = nil, setDefault: Bool = false,
+                        success: String? = nil, afterCommit: (() -> Void)? = nil) {
+        guard canEditConfig, let server else { return }
+        let previous = config
+        let generation = UUID()
+        lifecycle = generation
+        changingConfig = true
+        Task {
+            defer { if generation == lifecycle { changingConfig = false } }
+            let moved = candidate.port != previous.port
+            let wasRunning = server.isRunning
+            do {
+                try candidate.validate()
+                if candidate != previous { try await persistConfig(candidate) }
+                guard generation == lifecycle else { return }
+                if running == false || (moved && wasRunning) {
+                    await server.stopAsync()
+                    guard generation == lifecycle else { return }
+                    isRunning = false
+                }
+                server.updateConfig(candidate)
+                if running == true || (moved && wasRunning && running == nil) {
+                    do {
+                        try await server.startAsync(port: candidate.port)
+                    } catch {
+                        guard generation == lifecycle else { return }
+                        await server.stopAsync()
+                        guard generation == lifecycle else { return }
+                        isRunning = false
+                        do {
+                            if candidate != previous { try await persistConfig(previous) }
+                        } catch {
+                            config = candidate
+                            activePort = candidate.port
+                            configError = "Bind failed and proxy_config.json rollback failed: \(error.localizedDescription). Repair and retry."
+                            reportError(configError!)
+                            return
+                        }
+                        guard generation == lifecycle else { return }
+                        server.updateConfig(previous)
+                        if wasRunning {
+                            do { try await server.startAsync(port: previous.port) }
+                            catch { reportError("Could not restore listener on \(previous.port): \(error.localizedDescription)"); return }
+                        }
+                        guard generation == lifecycle else { return }
+                        isRunning = server.isRunning
+                        reportError("Cannot bind port \(candidate.port): \(error.localizedDescription)")
+                        return
+                    }
+                }
+                guard generation == lifecycle else { return }
+                config = candidate
+                isRunning = server.isRunning
+                activePort = isRunning ? Int(server.activePort) : candidate.port
+                if candidate.codexEnabled != previous.codexEnabled { poolGeneration = UUID() }
+                syncCatalog(previousPort: previous.port, setDefault: setDefault)
+                if let success, running != true || isRunning {
+                    logSink(.success, success)
+                    if running == nil { flashBanner(success) }
+                }
+                afterCommit?()
+            } catch {
+                guard generation == lifecycle else { return }
+                reportError("Could not save proxy_config.json: \(error.localizedDescription)")
             }
         }
     }
 
-    var baseURL: String {
-        "http://127.0.0.1:\(isRunning ? activePort : config.port)"
-    }
+    func toggleServer() { isRunning ? stopServer() : startServer() }
 
-    // MARK: - Server Lifecycle
-
-    func toggleServer() {
-        if isRunning {
-            stopServer()
-        } else {
-            startServer()
-        }
-    }
-
-    func startServer() {
+    func startServer(port: Int? = nil) {
         guard !isRunning else { return }
-        server.updateConfig(config)
-        do {
-            try server.start(port: config.port)
-            isRunning = true
-            activePort = Int(server.activePort)
-            if !config.autoStart {
-                config.autoStart = true
-                saveConfigOnly()
-            }
-            refreshClientStatuses()
-            logSink(.success, "Local Proxy listening on http://127.0.0.1:\(activePort) (Anthropic /v1/messages + OpenAI /v1/chat/completions)")
-        } catch {
-            isRunning = false
-            let msg = "Failed to start proxy: \(error.localizedDescription)"
-            logSink(.error, msg)
-            flashBanner(msg, isError: true)
-        }
+        var next = config
+        if let port { next.port = max(1024, min(65535, port)) }
+        next.autoStart = true
+        commit(next, running: true, success: "Local Proxy listening on http://127.0.0.1:\(next.port)")
     }
 
     func stopServer() {
-        if isRunning {
-            server.stop()
-            isRunning = false
-            logSink(.info, "Local Proxy stopped")
-        }
-        if config.autoStart {
-            config.autoStart = false
-            saveConfigOnly()
-        }
+        var next = config
+        next.autoStart = false
+        commit(next, running: false, success: "Local Proxy stopped")
     }
 
-    /// Stops the listener on app quit without clearing `config.autoStart` so the proxy auto-resumes on next launch.
-    func shutdownForAppTermination() {
+    func shutdownForAppTermination() async {
+        terminating = true
+        lifecycle = UUID()
         cancelCodexSignIn()
-        guard isRunning else { return }
-        server.stop()
+        codexSyncTask?.cancel()
+        await server?.stopAsync()
+        server = nil
         isRunning = false
+        // Wait for the final request owner AND all posted MainActor deliveries.
+        await withCheckedContinuation { reply in deliveries.notify(queue: .main) { reply.resume() } }
     }
 
     func updatePort(_ newPort: Int) {
-        let clamped = max(1024, min(65535, newPort))
-        guard clamped != config.port else { return }
-        let oldPort = config.port
-        let wasRunning = isRunning
-
-        if autoLoadEnabled {
-            refreshClientStatuses()
-        }
-        let prevClaudeLinked = isClaudeCodeLinked
-        let prevOpenCodeLinked = isOpenCodeLinked
-        let prevPiLinked = isPiLinked
-
-        if wasRunning {
-            server.stop()
-            isRunning = false
-            do {
-                try server.start(port: clamped)
-                isRunning = true
-                activePort = Int(server.activePort)
-            } catch {
-                // Roll back to previous port and attempt to restore previous listener
-                config.port = oldPort
-                server.updateConfig(config)
-                let msg = "Cannot bind port \(clamped): \(error.localizedDescription)"
-                logSink(.error, msg)
-                flashBanner(msg, isError: true)
-                do {
-                    try server.start(port: oldPort)
-                    isRunning = true
-                    activePort = Int(server.activePort)
-                } catch {
-                    let rollbackError = "Proxy stopped: failed to restore listener on port \(oldPort): \(error.localizedDescription)"
-                    logSink(.error, rollbackError)
-                    flashBanner(rollbackError, isError: true)
-                }
-                return
-            }
-        }
-
-        config.port = clamped
-        if !wasRunning {
-            activePort = clamped
-        }
-        server.updateConfig(config)
-        saveConfigOnly()
-
-        if autoLoadEnabled {
-            isClaudeCodeLinked = prevClaudeLinked
-            isOpenCodeLinked = prevOpenCodeLinked
-            isPiLinked = prevPiLinked
-            resyncLinkedClients(preserveExistingModel: true)
-            refreshClientStatuses()
-        }
-        if wasRunning {
-            logSink(.success, "Local Proxy moved to http://127.0.0.1:\(activePort)")
-        }
+        var next = config
+        next.port = max(1024, min(65535, newPort))
+        guard next != config else { return }
+        commit(next, success: "Proxy port updated to \(next.port)")
     }
 
     func updateDefaultAntigravityModel(_ model: String) {
-        config.defaultAntigravityModel = model
-        persistConfig(preserveExistingModel: false)
+        var next = config
+        next.defaultAntigravityModel = model
+        commit(next)
     }
 
     func updateDefaultCodexModel(_ model: String) {
-        config.defaultCodexModel = model
-        persistConfig(preserveExistingModel: false)
+        var next = config
+        next.defaultCodexModel = model
+        commit(next)
     }
 
     func setAntigravityEnabled(_ enabled: Bool) {
-        config.antigravityEnabled = enabled
-        if !enabled && config.defaultTargetId == ProxyConfig.antigravityTargetId {
-            reassignDefaultTarget()
-        }
-        persistConfig()
-        logSink(.info, "Antigravity Account Pool \(enabled ? "enabled" : "disabled")")
+        var next = config
+        next.antigravityEnabled = enabled
+        if !enabled { reassignDefault(&next, disabling: ProxyConfig.antigravityTargetId) }
+        commit(next)
     }
 
     func setCodexEnabled(_ enabled: Bool) {
-        config.codexEnabled = enabled
-        if !enabled && config.defaultTargetId == ProxyConfig.codexTargetId {
-            reassignDefaultTarget()
-        }
-        persistConfig()
-        if enabled && !codexAccounts.isEmpty {
-            Task { @MainActor [weak self] in
-                await self?.refreshCodexQuotas(quiet: true)
-                await self?.refreshCodexModels(quiet: true)
-            }
-        }
-        logSink(.info, "Native Codex \(enabled ? "enabled" : "disabled")")
+        var next = config
+        next.codexEnabled = enabled
+        if !enabled { reassignDefault(&next, disabling: ProxyConfig.codexTargetId) }
+        commit(next) { [weak self] in if enabled { self?.refreshPoolQuietly() } }
     }
 
-    private func reassignDefaultTarget() {
-        if config.codexEnabled {
-            config.defaultTargetId = ProxyConfig.codexTargetId
-        } else if config.antigravityEnabled {
-            config.defaultTargetId = ProxyConfig.antigravityTargetId
-        } else if let first = config.providers.first(where: \.enabled) {
-            config.defaultTargetId = first.id
-        }
+    private func reassignDefault(_ next: inout ProxyConfig, disabling id: String) {
+        guard next.defaultTargetId == id else { return }
+        if next.codexEnabled { next.defaultTargetId = ProxyConfig.codexTargetId }
+        else if next.antigravityEnabled { next.defaultTargetId = ProxyConfig.antigravityTargetId }
+        else if let first = next.providers.first(where: \.enabled) { next.defaultTargetId = first.id }
     }
 
-    // One background read per burst. If another write arrives during the read, queue a trailing refresh.
+    func setSessionLoadBalancing(_ enabled: Bool) {
+        var next = config
+        next.sessionLoadBalancing = enabled
+        commit(next, success: enabled ? "Codex & Antigravity: Balanced" : "Codex & Antigravity: Sticky")
+    }
+
+    // MARK: - Codex account snapshots and discovery
+
     func scheduleCodexSync() {
+        guard !terminating else { return }
         needsCodexSync = true
         guard codexSyncTask == nil else { return }
-        codexSyncTask = Task { [weak self, codexStore] in
+        codexSyncTask = Task { [weak self] in
             try? await Task.sleep(for: .milliseconds(500))
             guard !Task.isCancelled, let self else { return }
             self.needsCodexSync = false
-            let db = await Task.detached(priority: .utility) { codexStore.loadDatabase() }.value
-            guard !Task.isCancelled else { return }
+            await self.syncCodexAccountsFromStore()
             self.codexSyncTask = nil
-            self.applyCodexDatabase(db)
             if self.needsCodexSync { self.scheduleCodexSync() }
         }
     }
 
-    func syncCodexAccountsFromStore() {
-        // Explicit UI mutations supersede any in-progress background snapshot.
-        codexSyncTask?.cancel()
-        codexSyncTask = nil
-        needsCodexSync = false
-        applyCodexDatabase(codexStore.loadDatabase())
+    @discardableResult
+    private func syncCodexAccountsFromStore() async -> Bool {
+        let revision = UUID()
+        codexReadRevision = revision
+        let db = await Task.detached(priority: .utility) { [codexStore] in codexStore.loadDatabase() }.value
+        guard revision == codexReadRevision, !terminating else { return false }
+        applyCodexDatabase(db)
+        return true
+    }
+
+    private struct PoolMember: Equatable {
+        let id: String
+        let enabled: Bool
+        let tier: Int
+        let auth: CodexAuthData
+        init(_ account: CodexAccount) {
+            id = account.id
+            enabled = !account.disabled && !account.isAuthRevoked
+            tier = account.tierScore
+            auth = account.auth
+        }
     }
 
     private func applyCodexDatabase(_ db: CodexAccountsDatabase) {
-        server.updateCodexEligibility(db.accounts)
+        if db.accounts.map(PoolMember.init) != codexAccounts.map(PoolMember.init) {
+            poolGeneration = UUID()
+            if discovering { trailingDiscovery = trailingDiscovery ?? true }
+        }
+        server?.updateCodexEligibility(db.accounts)
+        let membershipChanged = codexAccounts.map(\.id) != db.accounts.map(\.id)
         if codexAccounts != db.accounts { codexAccounts = db.accounts }
+        if membershipChanged { refreshBrowserProfiles() }
         if activeCodexAccountId != db.activeAccountId { activeCodexAccountId = db.activeAccountId }
         let auth = db.accounts.first(where: { $0.id == db.activeAccountId })?.auth ?? db.accounts.first?.auth
         if codexAuth != auth { codexAuth = auth }
     }
 
-    func setSessionLoadBalancing(_ enabled: Bool) {
-        guard config.sessionLoadBalancing != enabled else { return }
-        config.sessionLoadBalancing = enabled
-        server.updateConfig(config)
-        saveConfigOnly()
-        logSink(.info, enabled
-            ? "Session load balancing enabled (parallel sessions spread across healthy accounts with per-session cache affinity)"
-            : "Session load balancing disabled (sticky routing per pool/model group)")
-        flashBanner(enabled ? "Codex & Antigravity: Balanced" : "Codex & Antigravity: Sticky")
+    private func refreshPoolQuietly() {
+        Task {
+            await refreshCodexQuotas(quiet: true)
+            await refreshCodexModels()
+        }
     }
 
     func refreshCodexPool() {
-        syncCodexAccountsFromStore()
-        let cached = codexStore.loadCachedModels()
-        if !cached.isEmpty && cached != codexModels {
-            codexModels = cached
-            server.updateCodexModels(cached)
-            lastCatalogModelIds = config.catalogModels(accounts: latestAccounts, codexModels: cached).map(\.id)
-            if autoLoadEnabled {
-                refreshClientStatuses()
-                resyncLinkedClients(preserveExistingModel: true)
-            }
-        }
-        guard !codexAccounts.isEmpty else {
-            reloadCodexAuth()
-            return
-        }
-        Task { @MainActor [weak self] in
-            await self?.refreshCodexQuotas(quiet: false)
-            await self?.refreshCodexModels(quiet: false)
-            if let self {
-                let ready = self.codexAccounts.filter { $0.isHealthyForUse() }.count
-                self.flashBanner("Refreshed Codex quotas (\(ready)/\(self.codexAccounts.count) ready)")
-            }
+        Task {
+            await syncCodexAccountsFromStore()
+            guard !codexAccounts.isEmpty else { reloadCodexAuth(); return }
+            await refreshCodexQuotas()
+            await refreshCodexModels()
         }
     }
 
     func reloadCodexAuth() {
-        _ = codexStore.importFromExternalSources()
-        syncCodexAccountsFromStore()
-        let cached = codexStore.loadCachedModels()
-        if !cached.isEmpty && cached != codexModels {
-            codexModels = cached
-            server.updateCodexModels(cached)
-            lastCatalogModelIds = config.catalogModels(accounts: latestAccounts, codexModels: cached).map(\.id)
-            if autoLoadEnabled {
-                refreshClientStatuses()
-                resyncLinkedClients(preserveExistingModel: true)
-            }
-        }
-        if !codexAccounts.isEmpty {
-            let count = codexAccounts.count
-            flashBanner("Codex pool synced (\(count) account\(count == 1 ? "" : "s"))")
-            logSink(.success, "Native Codex pool ready (\(count) ChatGPT account\(count == 1 ? "" : "s"))")
-            Task { @MainActor [weak self] in
-                await self?.refreshCodexQuotas(quiet: false)
-                await self?.refreshCodexModels(quiet: false)
-            }
-        } else {
-            flashBanner("No Codex accounts found — click Add Account or sign in via Codex", isError: true)
-            logSink(.warning, "Codex auth not found in ~/.codex/auth.json or ~/.config/claude-code-proxy/codex/auth.json")
+        Task {
+            do {
+                let saved = try await Task.detached { [codexStore] in
+                    let url = FileManager.default.homeDirectoryForCurrentUser.appendingPathComponent(".codex/auth.json")
+                    guard let auth = CodexAuthStore.parseCodexCLIAuthFile(url),
+                          !auth.accessToken.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty else {
+                        throw CocoaError(.fileReadCorruptFile)
+                    }
+                    return try codexStore.upsertAccount(auth: auth)
+                }.value
+                await syncCodexAccountsFromStore()
+                flashBanner("Imported \(saved.displayEmail) from ~/.codex/auth.json")
+                refreshPoolQuietly()
+            } catch { reportError("Could not import ~/.codex/auth.json (missing, invalid or unsaved): \(error.localizedDescription)") }
         }
     }
 
     func signInCodexAccount(openBrowser: Bool = true, isolatedProfileAccountId: String? = nil) {
-        if isSigningInCodex { return }
-        let oauthServer = OAuthLoopbackServer(
-            port: CodexAuthStore.oauthCallbackPort,
-            callbackPath: "/auth/callback",
-            redirectHost: "localhost"
-        )
-        do {
-            try oauthServer.start()
-        } catch {
-            let msg = "Could not bind localhost:\(CodexAuthStore.oauthCallbackPort) (\(error.localizedDescription))"
-            flashBanner(msg, isError: true)
-            logSink(.error, "ChatGPT OAuth: \(msg)")
-            return
-        }
-
-        let pkce = CodexPKCESession(
-            redirectURI: oauthServer.redirectURI,
-            state: oauthServer.state,
-            forceLoginPrompt: isolatedProfileAccountId == nil
-        )
-        codexOAuthServer = oauthServer
-        codexSignInURL = pkce.authorizeURL
+        guard !isSigningInCodex, !terminating else { return }
+        let oauth = OAuthLoopbackServer(port: CodexAuthStore.oauthCallbackPort, callbackPath: "/auth/callback", redirectHost: "localhost")
+        codexOAuthServer = oauth
         isSigningInCodex = true
-        logSink(.step, "Waiting for ChatGPT OAuth sign-in on localhost:\(oauthServer.port)…")
-        if let profileId = isolatedProfileAccountId {
-            let authURL = pkce.authorizeURL
-            Task.detached(priority: .userInitiated) { [weak self] in
-                do {
-                    try CodexBrowserProfileManager.launchIsolatedBrowser(for: profileId, url: authURL)
-                } catch {
-                    await MainActor.run { [weak self] in
-                        guard let self, self.codexOAuthServer === oauthServer else { return }
-                        self.flashBanner(error.localizedDescription, isError: true)
-                        self.logSink(.error, error.localizedDescription)
-                        self.cancelCodexSignIn()
-                    }
-                }
-            }
-        } else if openBrowser {
-            NSWorkspace.shared.open(pkce.authorizeURL)
-        }
-
-        codexSignInTask = Task { @MainActor [weak self, codexStore] in
+        codexSignInTask = Task { [weak self] in
             defer {
-                oauthServer.stop()
-                if let self, self.codexOAuthServer === oauthServer {
-                    self.codexOAuthServer = nil
-                    self.codexSignInURL = nil
-                    self.isSigningInCodex = false
-                    self.codexSignInTask = nil
+                oauth.stopInBackground()
+                if self?.codexOAuthServer === oauth {
+                    self?.codexOAuthServer = nil
+                    self?.codexSignInURL = nil
+                    self?.isSigningInCodex = false
+                    self?.codexSignInTask = nil
                 }
             }
             do {
-                let code = try await oauthServer.waitForCode(timeoutSeconds: 240)
-                guard !Task.isCancelled, self?.codexOAuthServer === oauthServer else { return }
-                self?.logSink(.step, "Exchanging ChatGPT OAuth code…")
-                let auth = try await CodexAuthStore.exchangeOAuthCode(
-                    code: code,
-                    codeVerifier: pkce.codeVerifier,
-                    redirectURI: pkce.redirectURI
-                )
-                let saved: CodexAccount
-                do {
-                    guard !Task.isCancelled, let self, self.codexOAuthServer === oauthServer else { return }
-                    if let profileId = isolatedProfileAccountId {
-                        guard let expected = self.codexAccounts.first(where: { $0.id == profileId }),
-                              expected.matchesIdentity(of: auth) else {
-                            self.flashBanner("Signed-in account does not match the isolated profile", isError: true)
-                            return
-                        }
-                    }
-                    saved = try codexStore.upsertAccount(auth: auth, quota: nil, makeActive: self.codexAccounts.isEmpty)
-                    self.syncCodexAccountsFromStore()
+                try Task.checkCancellation()
+                try await oauth.startInBackground()
+                guard !Task.isCancelled, self?.codexOAuthServer === oauth else { return }
+                let pkce = CodexPKCESession(redirectURI: oauth.redirectURI, state: oauth.state, forceLoginPrompt: isolatedProfileAccountId == nil)
+                self?.codexSignInURL = pkce.authorizeURL
+                self?.logSink(.step, "Waiting for ChatGPT OAuth sign-in on localhost:\(oauth.port)…")
+                if let profile = isolatedProfileAccountId {
+                    let url = pkce.authorizeURL
+                    try await Task.detached { try CodexBrowserProfileManager.launchIsolatedBrowser(for: profile, url: url) }.value
+                } else if openBrowser { NSWorkspace.shared.open(pkce.authorizeURL) }
+                let code = try await oauth.waitForCode(timeoutSeconds: 240)
+                guard !Task.isCancelled, self?.codexOAuthServer === oauth else { return }
+                let auth = try await CodexAuthStore.exchangeOAuthCode(code: code, codeVerifier: pkce.codeVerifier, redirectURI: pkce.redirectURI)
+                guard !Task.isCancelled, let self, self.codexOAuthServer === oauth else { return }
+                if let profile = isolatedProfileAccountId,
+                   self.codexAccounts.first(where: { $0.id == profile })?.matchesIdentity(of: auth) != true {
+                    self.reportError("Signed-in account does not match the isolated profile")
+                    return
                 }
-                _ = try? await codexStore.fetchUsage(forAccountId: saved.id)
-                guard !Task.isCancelled, let self, self.codexOAuthServer === oauthServer else { return }
-                self.syncCodexAccountsFromStore()
-                let updatedAccount = self.codexAccounts.first(where: { $0.id == saved.id }) ?? saved
-                let label = updatedAccount.displayEmail
-                self.flashBanner("Added ChatGPT account \(label)")
-                self.logSink(.success, "Signed in ChatGPT Codex account \(label) (\(updatedAccount.normalizedPlan ?? "ChatGPT"))")
-                await self.refreshCodexModels(quiet: true)
-            } catch OAuthLoopbackError.cancelled {
-                self?.logSink(.info, "ChatGPT OAuth sign-in cancelled")
+                let saved = try await Task.detached { [codexStore = self.codexStore] in try codexStore.upsertAccount(auth: auth) }.value
+                await self.syncCodexAccountsFromStore()
+                guard !Task.isCancelled, self.codexOAuthServer === oauth else { return }
+                self.flashBanner("Added ChatGPT account \(saved.displayEmail)")
+                self.refreshPoolQuietly()
             } catch {
-                guard !Task.isCancelled, let self, self.codexOAuthServer === oauthServer else { return }
-                self.flashBanner("ChatGPT sign-in failed: \(error.localizedDescription)", isError: true)
-                self.logSink(.error, "ChatGPT OAuth failed: \(error.localizedDescription)")
+                guard !Task.isCancelled, self?.codexOAuthServer === oauth else { return }
+                self?.reportError("ChatGPT sign-in failed: \(error.localizedDescription)")
             }
         }
     }
 
     func cancelCodexSignIn() {
-        codexOAuthServer?.stop()
         codexSignInTask?.cancel()
+        codexOAuthServer?.stopInBackground()
         codexOAuthServer = nil
         codexSignInTask = nil
         codexSignInURL = nil
@@ -519,597 +481,447 @@ final class ProxyEngine: ObservableObject {
 
     func copyCodexSignInURL() {
         guard let url = codexSignInURL else { return }
-        NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(url.absoluteString, forType: .string)
-        flashBanner("Copied ChatGPT login URL — paste in Incognito or another browser profile")
+        copy(url.absoluteString, success: "Copied ChatGPT login URL")
     }
 
     func refreshCodexQuotasIfStale(minInterval: TimeInterval = 60) async {
-        guard autoLoadEnabled, !codexAccounts.isEmpty, !isRefreshingCodexQuotas else { return }
         if let last = lastCodexQuotaRefreshAt, Date().timeIntervalSince(last) < minInterval { return }
         await refreshCodexQuotas(quiet: true)
     }
 
     func refreshCodexQuotas(quiet: Bool = false) async {
-        guard autoLoadEnabled, !codexAccounts.isEmpty, !isRefreshingCodexQuotas else { return }
+        guard autoLoadEnabled, !terminating, !codexAccounts.isEmpty, !isRefreshingCodexQuotas else { return }
         isRefreshingCodexQuotas = true
         defer { isRefreshingCodexQuotas = false }
-        _ = await codexStore.refreshAllQuotas()
-        lastCodexQuotaRefreshAt = Date()
-        syncCodexAccountsFromStore()
-        if !quiet {
-            let readyCount = codexAccounts.filter { $0.isHealthyForUse() }.count
-            logSink(.info, "Refreshed Codex quotas (\(readyCount)/\(codexAccounts.count) ready)")
+        let targets = codexAccounts.filter { !$0.isAuthRevoked && !$0.auth.accessToken.isEmpty }
+        let skipped = codexAccounts.count - targets.count
+        let now = Int64(Date().timeIntervalSince1970)
+        let succeeded = await withTaskGroup(of: Bool.self) { [codexStore] group in
+            for account in targets {
+                group.addTask {
+                    if !account.disabled, !account.auth.refreshToken.isEmpty, account.auth.expiresAt > 0,
+                       account.auth.expiresAt <= now + 3 * 86_400 {
+                        _ = try? await codexStore.ensureFreshAuth(forAccountId: account.id, forceRefresh: true, failedAccessToken: account.auth.accessToken)
+                    }
+                    let ok = (try? await codexStore.fetchUsage(forAccountId: account.id)) != nil
+                    if !account.disabled { _ = try? await codexStore.fetchSupportedModels(forAccountId: account.id) }
+                    return ok
+                }
+            }
+            var count = 0
+            for await ok in group where ok { count += 1 }
+            return count
         }
+        if succeeded > 0 { lastCodexQuotaRefreshAt = Date() }
+        await syncCodexAccountsFromStore()
+        let failed = targets.count - succeeded
+        let message = "Codex quotas: \(succeeded)/\(targets.count) refreshed, \(failed) failed, \(skipped) skipped"
+        if !quiet { flashBanner(message, isError: succeeded == 0 || failed > 0) }
+        if !quiet || succeeded == 0 { logSink(succeeded == 0 ? .warning : .info, message) }
     }
 
     func refreshCodexQuota(for accountId: String) async {
         guard autoLoadEnabled else { return }
+        do { _ = try await codexStore.fetchUsage(forAccountId: accountId) }
+        catch { reportError("Codex quota refresh failed: \(error.localizedDescription)") }
+        await syncCodexAccountsFromStore()
+    }
+
+    func refreshCodexModels(quiet: Bool = true) async {
+        guard autoLoadEnabled, !terminating, !codexAccounts.isEmpty, config.codexEnabled || !quiet else { return }
+        if discovering {
+            trailingDiscovery = (trailingDiscovery ?? true) && quiet
+            return
+        }
+        discovering = true
+        defer {
+            discovering = false
+            if let next = trailingDiscovery {
+                trailingDiscovery = nil
+                Task { await refreshCodexModels(quiet: next) }
+            }
+        }
+        let generation = poolGeneration
         do {
-            _ = try await codexStore.fetchUsage(forAccountId: accountId)
-            syncCodexAccountsFromStore()
+            let fetched = try await codexStore.fetchAvailableModels()
+            guard await syncCodexAccountsFromStore() else {
+                if !terminating { trailingDiscovery = (trailingDiscovery ?? true) && quiet }
+                return
+            }
+            guard !terminating, generation == poolGeneration, !fetched.isEmpty, fetched != codexModels else { return }
+            if codexAccounts.contains(where: { !$0.disabled && $0.tierScore >= 1000 }), fetched.count < codexModels.count,
+               !fetched.contains(where: { $0.id.lowercased().contains("astra") }),
+               codexModels.contains(where: { $0.id.lowercased().contains("astra") }) { return }
+            codexModels = fetched
+            server?.updateCodexModels(fetched)
+            if canEditConfig { syncCatalog() }
+            logSink(.success, "Synced \(fetched.count) Codex model(s) from ChatGPT")
+            if !quiet { flashBanner("Codex catalog synced (\(fetched.count) models)") }
         } catch {
-            syncCodexAccountsFromStore()
-            flashBanner("Codex quota refresh failed: \(error.localizedDescription)", isError: true)
+            await syncCodexAccountsFromStore()
+            if !quiet { logSink(.warning, "Catalog refresh failed: \(error.localizedDescription)") }
+        }
+    }
+
+    private func changeCodex(_ message: String, work: @escaping @Sendable (CodexAuthStore) throws -> Void) {
+        Task {
+            do {
+                try await Task.detached { [codexStore] in try work(codexStore) }.value
+                await syncCodexAccountsFromStore()
+                flashBanner(message)
+                await refreshCodexModels()
+            } catch { reportError("Could not update Codex account: \(error.localizedDescription)") }
         }
     }
 
     func setActiveCodexAccount(id: String) {
-        do {
-            try codexStore.setActiveAccount(id: id)
-            syncCodexAccountsFromStore()
-            if let acc = codexAccounts.first(where: { $0.id == id }) {
-                flashBanner("Active ChatGPT account: \(acc.displayEmail)")
-                logSink(.info, "Pinned active Codex account to \(acc.displayEmail)")
-            }
-        } catch {
-            flashBanner("Could not switch Codex account: \(error.localizedDescription)", isError: true)
-        }
+        changeCodex("Updated preferred ChatGPT account") { try $0.setActiveAccount(id: id) }
     }
 
     func toggleCodexAccountDisabled(id: String) {
-        guard let acc = codexAccounts.first(where: { $0.id == id }) else { return }
-        let nextDisabled = !acc.disabled
-        do {
-            try codexStore.setAccountDisabled(id: id, disabled: nextDisabled)
-            syncCodexAccountsFromStore()
-            logSink(.info, "\(acc.displayEmail) \(nextDisabled ? "paused in" : "resumed in") Codex pool")
-        } catch {
-            flashBanner("Could not update Codex account: \(error.localizedDescription)", isError: true)
+        guard let account = codexAccounts.first(where: { $0.id == id }) else { return }
+        changeCodex(account.disabled ? "Resumed \(account.displayEmail)" : "Paused \(account.displayEmail)") {
+            try $0.setAccountDisabled(id: id, disabled: !account.disabled)
         }
     }
 
     func removeCodexAccount(id: String) {
-        let email = codexAccounts.first(where: { $0.id == id })?.displayEmail ?? id
-        do {
-            try codexStore.removeAccount(id: id)
-            syncCodexAccountsFromStore()
-            flashBanner("Removed ChatGPT account \(email)")
-            logSink(.info, "Removed ChatGPT Codex account \(email)")
-        } catch {
-            flashBanner("Could not remove Codex account: \(error.localizedDescription)", isError: true)
-        }
+        changeCodex("Removed ChatGPT account") { try $0.removeAccount(id: id) }
     }
 
-    // MARK: - Codex Warm-Up, Export / Import, Local Vault & Isolated Browser Profiles
-
     func warmUpCodexAccount(id: String) async {
-        guard autoLoadEnabled, !warmingUpCodexIds.contains(id) else { return }
-        warmingUpCodexIds.insert(id)
+        guard autoLoadEnabled, warmingUpCodexIds.insert(id).inserted else { return }
         defer { warmingUpCodexIds.remove(id) }
-
         let result = await codexStore.warmUpAccount(forAccountId: id)
-        syncCodexAccountsFromStore()
-        if result.success {
-            flashBanner("Warmed up \(result.email) via \(result.model) (low)")
-            logSink(.success, "Codex warm-up OK: \(result.email) via \(result.model) (low)")
-        } else {
-            let reason = result.error ?? "HTTP \(result.statusCode)"
-            flashBanner("Warm-up failed for \(result.email): \(reason)", isError: true)
-            logSink(.warning, "Codex warm-up failed for \(result.email) (\(result.model)): \(reason)")
-        }
+        await syncCodexAccountsFromStore()
+        if result.success { flashBanner("Warmed up \(result.email) via \(result.model) (low)") }
+        else { reportError("Warm-up failed for \(result.email): \(result.error ?? "HTTP \(result.statusCode)")") }
     }
 
     func warmUpAllCodexAccounts() async {
         guard autoLoadEnabled, !isWarmingUpAllCodex else { return }
-        let nowSec = Int64(Date().timeIntervalSince1970)
-        let targets = codexAccounts.filter { $0.isHealthyForUse(now: nowSec) && !warmingUpCodexIds.contains($0.id) }
-        guard !targets.isEmpty else {
-            flashBanner("No ready ChatGPT accounts to warm up", isError: true)
-            return
-        }
-
+        let ids = codexAccounts.filter { $0.isHealthyForUse() && !warmingUpCodexIds.contains($0.id) }.map(\.id)
+        guard !ids.isEmpty else { flashBanner("No ready ChatGPT accounts to warm up", isError: true); return }
         isWarmingUpAllCodex = true
-        for t in targets { warmingUpCodexIds.insert(t.id) }
+        warmingUpCodexIds.formUnion(ids)
         defer {
-            for t in targets { warmingUpCodexIds.remove(t.id) }
+            warmingUpCodexIds.subtract(ids)
             isWarmingUpAllCodex = false
         }
-
-        logSink(.step, "Warming up \(targets.count) ChatGPT account(s) with lightweight Sol/Luna (low)…")
-        let storeRef = codexStore
-        let ids = targets.map(\.id)
-        let results: [CodexAuthStore.WarmUpResult] = await withTaskGroup(of: CodexAuthStore.WarmUpResult.self) { group in
-            for id in ids {
-                group.addTask {
-                    await storeRef.warmUpAccount(forAccountId: id)
-                }
-            }
-            var out: [CodexAuthStore.WarmUpResult] = []
-            for await item in group { out.append(item) }
-            return out
-        }
-        syncCodexAccountsFromStore()
-        let ok = results.filter(\.success).count
-        let fail = results.count - ok
-        if fail == 0 {
-            flashBanner("Warmed up \(ok) ChatGPT account(s) — 5h timers active")
-            logSink(.success, "Codex warm-up complete: \(ok)/\(results.count) OK")
-        } else {
-            flashBanner("Warmed up \(ok)/\(results.count) ChatGPT accounts (\(fail) failed)", isError: true)
-            logSink(.warning, "Codex warm-up partial: \(ok)/\(results.count) OK, \(fail) failed")
-        }
-    }
-
-    func copyCodexAccountExportJSON(id: String) {
-        guard let acc = codexAccounts.first(where: { $0.id == id }) else { return }
-        do {
-            let data = try CodexAuthStore.exportSingleAccountJSON(acc)
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            NSPasteboard.general.copyConcealed(text)
-            flashBanner("Copied \(acc.displayEmail) JSON (paste into Open AGManager or ~/.codex/auth.json)")
-            logSink(.info, "Copied portable Codex token JSON for \(acc.displayEmail)")
-        } catch {
-            flashBanner("Export failed: \(error.localizedDescription)", isError: true)
-        }
-    }
-
-    func exportCodexAccountJSON(id: String, to url: URL) {
-        guard let acc = codexAccounts.first(where: { $0.id == id }) else { return }
-        do {
-            let data = try CodexAuthStore.exportSingleAccountJSON(acc)
-            try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600)
-            flashBanner("Exported \(acc.displayEmail) to \(url.lastPathComponent) (0600)")
-            logSink(.success, "Exported Codex account \(acc.displayEmail) to \(url.lastPathComponent)")
-        } catch {
-            flashBanner("Export failed: \(error.localizedDescription)", isError: true)
-        }
-    }
-
-    func copyAllCodexAccountsExportJSON() {
-        guard !codexAccounts.isEmpty else { return }
-        do {
-            let data = try codexStore.exportAllAccountsJSON()
-            guard let text = String(data: data, encoding: .utf8) else { return }
-            NSPasteboard.general.copyConcealed(text)
-            flashBanner("Copied \(codexAccounts.count) ChatGPT account(s) JSON to clipboard")
-            logSink(.info, "Copied portable Codex batch JSON (\(codexAccounts.count) account(s))")
-        } catch {
-            flashBanner("Export failed: \(error.localizedDescription)", isError: true)
-        }
-    }
-
-    func exportAllCodexAccountsJSON(to url: URL) {
-        guard !codexAccounts.isEmpty else { return }
-        do {
-            let data = try codexStore.exportAllAccountsJSON()
-            try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600)
-            flashBanner("Exported \(codexAccounts.count) ChatGPT account(s) to \(url.lastPathComponent) (0600)")
-            logSink(.success, "Exported \(codexAccounts.count) Codex account(s) to \(url.lastPathComponent)")
-        } catch {
-            flashBanner("Export failed: \(error.localizedDescription)", isError: true)
-        }
-    }
-
-    @discardableResult
-    func importCodexAccountsFromJSONData(_ data: Data) -> Bool {
-        do {
-            let imported = try codexStore.importAccounts(from: data)
-            syncCodexAccountsFromStore()
-            flashBanner("Imported \(imported.count) ChatGPT account(s)")
-            logSink(.success, "Imported \(imported.count) Codex account(s) into pool")
-            let importedIds = imported.map(\.id)
-            Task { @MainActor [weak self] in
-                guard let self else { return }
-                if self.isRefreshingCodexQuotas {
-                    for id in importedIds {
-                        _ = try? await self.codexStore.fetchUsage(forAccountId: id)
-                    }
-                    self.syncCodexAccountsFromStore()
-                } else {
-                    await self.refreshCodexQuotas(quiet: true)
-                }
-                await self.refreshCodexModels(quiet: true)
-            }
-            return true
-        } catch {
-            flashBanner("Import failed: \(error.localizedDescription)", isError: true)
-            logSink(.error, "Codex import failed: \(error.localizedDescription)")
-            return false
-        }
-    }
-
-    func vaultCredential(for account: CodexAccount) -> CodexLoginCredential? {
-        // displayEmail uses the trimmed auth email first, then the account label.
-        let email = account.displayEmail
-        return codexVaultCredentials.first(where: { $0.email.caseInsensitiveCompare(email) == .orderedSame })
-    }
-
-    func saveCodexVaultCredential(_ cred: CodexLoginCredential, replacing oldEmail: String? = nil) {
-        defer { codexVaultCredentials = codexVaultStore.loadAll() }
-        do {
-            try codexVaultStore.upsert(cred)
-            if let oldEmail, oldEmail.caseInsensitiveCompare(cred.email) != .orderedSame {
-                try codexVaultStore.remove(email: oldEmail)
-            }
-            flashBanner("Saved local credentials & offline 2FA for \(cred.email)")
-            logSink(.info, "Saved local Codex vault entry for \(cred.email) (0600)")
-        } catch {
-            flashBanner("Could not save vault entry: \(error.localizedDescription)", isError: true)
-        }
-    }
-
-    func importCodexVaultLines(_ rawText: String) -> Int {
-        let parsed = CodexVaultStore.parseVendorLines(rawText)
-        guard !parsed.isEmpty else {
-            flashBanner("No `email | password | 2fa` lines found", isError: true)
-            return 0
-        }
-        do {
-            let count = try codexVaultStore.upsertMany(parsed)
-            codexVaultCredentials = codexVaultStore.loadAll()
-            flashBanner("Saved \(count) account(s) to local 2FA vault (0600)")
-            logSink(.success, "Imported \(count) credential(s) into local Codex vault")
+        let ok = await withTaskGroup(of: Bool.self) { [codexStore] group in
+            for id in ids { group.addTask { await codexStore.warmUpAccount(forAccountId: id).success } }
+            var count = 0
+            for await success in group where success { count += 1 }
             return count
-        } catch {
-            flashBanner("Could not save vault entries: \(error.localizedDescription)", isError: true)
-            return 0
+        }
+        await syncCodexAccountsFromStore()
+        let message = "Warmed up \(ok)/\(ids.count) ChatGPT accounts (\(ids.count - ok) failed)"
+        logSink(ok == ids.count ? .success : .warning, message)
+        flashBanner(message, isError: ok != ids.count)
+    }
+
+    // MARK: - Codex portability and vault
+
+    private func exportCodex(id: String?, url: URL?) {
+        let account = codexAccounts.first { $0.id == id }
+        guard id == nil || account != nil else { return }
+        Task {
+            do {
+                let data = try await Task.detached { [codexStore] in
+                    let data = try account.map(CodexAuthStore.exportSingleAccountJSON) ?? codexStore.exportAllAccountsJSON()
+                    if let url { try SystemOps.atomicReplace(path: url.path, data: data, mode: 0o600) }
+                    return data
+                }.value
+                if let url { flashBanner("Exported Codex JSON to \(url.lastPathComponent) (0600)") }
+                else if NSPasteboard.general.copyConcealed(String(decoding: data, as: UTF8.self)) {
+                    flashBanner("Copied Codex account JSON to clipboard")
+                } else { reportError("Could not copy Codex account JSON") }
+            } catch { reportError("Export failed: \(error.localizedDescription)") }
         }
     }
 
-    func deleteCodexVaultCredential(email: String) {
+    func copyCodexAccountExportJSON(id: String) { exportCodex(id: id, url: nil) }
+    func exportCodexAccountJSON(id: String, to url: URL) { exportCodex(id: id, url: url) }
+    func copyAllCodexAccountsExportJSON() { exportCodex(id: nil, url: nil) }
+    func exportAllCodexAccountsJSON(to url: URL) { exportCodex(id: nil, url: url) }
+
+    func importCodexAccounts(_ text: String) async -> Bool {
         do {
-            try codexVaultStore.remove(email: email)
-            codexVaultCredentials = codexVaultStore.loadAll()
-            flashBanner("Removed local credentials for \(email)")
-        } catch {
-            flashBanner("Could not remove vault entry: \(error.localizedDescription)", isError: true)
+            let imported = try await Task.detached { [codexStore] in try codexStore.importAccounts(from: Data(text.utf8)) }.value
+            guard !imported.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            await syncCodexAccountsFromStore()
+            flashBanner("Imported \(imported.count) ChatGPT account(s)")
+            if isRefreshingCodexQuotas {
+                Task {
+                    for account in imported { await refreshCodexQuota(for: account.id) }
+                    await refreshCodexModels()
+                }
+            } else { refreshPoolQuietly() }
+            return true
+        } catch { reportError("Codex import failed: \(error.localizedDescription)"); return false }
+    }
+
+    // Mirror credential(forAccountId:email:) over the published snapshot. Never acquire a file lock in SwiftUI body.
+    func vaultCredential(for account: CodexAccount) -> CodexLoginCredential? {
+        if let scoped = vaultEntries.first(where: { $0.accountId == account.id }) { return scoped }
+        guard let email = account.auth.email?.trimmingCharacters(in: .whitespacesAndNewlines), email.contains("@") else { return nil }
+        return vaultEntries.first { $0.accountId == nil && $0.email.caseInsensitiveCompare(email) == .orderedSame }
+    }
+
+    private func changeVault(_ work: @escaping @Sendable (CodexVaultStore) throws -> String) async -> Bool {
+        do {
+            let message = try await Task.detached { [codexVaultStore] in try work(codexVaultStore) }.value
+            let revision = UUID()
+            vaultRevision = revision
+            let all = await Task.detached { [codexVaultStore] in codexVaultStore.loadAll() }.value
+            if revision == vaultRevision { vaultEntries = all }
+            flashBanner(message)
+            return true
+        } catch { reportError("Could not update vault: \(error.localizedDescription)"); return false }
+    }
+
+    func saveCodexVaultCredential(_ credential: CodexLoginCredential) {
+        guard let id = credential.accountId, codexAccounts.contains(where: { $0.id == id }) else { return }
+        Task {
+            _ = await changeVault { store in
+                try store.upsert(credential)
+                return "Saved local credentials (0600)"
+            }
         }
     }
 
-    func hasSavedBrowserProfile(for account: CodexAccount) -> Bool {
-        CodexBrowserProfileManager.hasSavedSession(for: account.id)
+    func importCodexVaultLines(_ text: String) async -> Bool {
+        await changeVault { store in
+            let parsed = CodexVaultStore.parseVendorLines(text)
+            guard !parsed.isEmpty else { throw CocoaError(.fileReadCorruptFile) }
+            let count = try store.upsertMany(parsed)
+            return "Saved \(count) account(s) to local vault (0600)"
+        }
+    }
+
+    func deleteCodexVaultCredential(for account: CodexAccount) {
+        Task {
+            _ = await changeVault { store in
+                if let entry = store.credential(forAccountId: account.id, email: account.auth.email), entry.accountId == nil {
+                    try store.remove(email: entry.email)
+                } else { try store.remove(accountId: account.id) }
+                return "Removed local credentials"
+            }
+        }
+    }
+
+    func refreshBrowserProfiles() {
+        guard autoLoadEnabled, !terminating else { return }
+        let revision = UUID()
+        profileRevision = revision
+        let ids = codexAccounts.map(\.id)
+        Task {
+            let profiles = await Task.detached(priority: .utility) {
+                Set(ids.filter { CodexBrowserProfileManager.hasBrowserProfileData(for: $0) })
+            }.value
+            if revision == profileRevision { browserProfiles = profiles }
+        }
+    }
+
+    func hasBrowserProfileData(for account: CodexAccount) -> Bool {
+        browserProfiles.contains(account.id)
     }
 
     func openCodexBrowserProfile(for accountId: String) {
-        guard let acc = codexAccounts.first(where: { $0.id == accountId }) else { return }
-        let email = acc.displayEmail
-        let accId = acc.id
-        Task.detached(priority: .userInitiated) { [weak self] in
+        guard let account = codexAccounts.first(where: { $0.id == accountId }) else { return }
+        Task {
             do {
-                try CodexBrowserProfileManager.launchIsolatedBrowser(
-                    for: accId,
-                    url: URL(string: "https://chatgpt.com")!
-                )
-                await MainActor.run { [weak self] in
-                    self?.flashBanner("Opened isolated Chrome profile for \(email)")
-                    self?.logSink(.info, "Launched isolated browser profile for \(email)")
-                }
-            } catch {
-                await MainActor.run { [weak self] in
-                    self?.flashBanner(error.localizedDescription, isError: true)
-                    self?.logSink(.error, error.localizedDescription)
-                }
-            }
+                try await Task.detached {
+                    try CodexBrowserProfileManager.launchIsolatedBrowser(for: accountId, url: URL(string: "https://chatgpt.com")!)
+                }.value
+                flashBanner("Opened isolated Chrome profile for \(account.displayEmail)")
+            } catch { reportError(error.localizedDescription) }
         }
     }
 
-    func refreshCodexModels(quiet: Bool = true) async {
-        guard autoLoadEnabled, !codexAccounts.isEmpty, (config.codexEnabled || !quiet) else { return }
-        do {
-            let fetched = try await codexStore.fetchAvailableModels()
-            syncCodexAccountsFromStore()
-            guard !fetched.isEmpty else { return }
-            let hasPaidAccount = codexAccounts.contains { !$0.disabled && $0.tierScore >= 1000 }
-            if hasPaidAccount && !codexModels.isEmpty && fetched.count < codexModels.count
-                && !fetched.contains(where: { $0.id.lowercased().contains("astra") })
-                && codexModels.contains(where: { $0.id.lowercased().contains("astra") }) {
-                return
-            }
-            let changed = fetched != codexModels
-            if changed {
-                self.codexModels = fetched
-                server.updateCodexModels(fetched)
-                lastCatalogModelIds = config.catalogModels(accounts: latestAccounts, codexModels: fetched).map(\.id)
-                refreshClientStatuses()
-                resyncLinkedClients(preserveExistingModel: true)
-                logSink(.success, "Synced \(fetched.count) Codex model(s) from ChatGPT")
-                if !quiet {
-                    flashBanner("Codex catalog synced (\(fetched.count) models)")
-                }
-            }
-        } catch {
-            if !quiet {
-                logSink(.warning, "Could not refresh Codex model catalog: \(error.localizedDescription)")
-            }
-        }
-    }
+    // MARK: - Providers and routing
 
-    func updateDefaultTarget(_ targetId: String) {
-        config.defaultTargetId = targetId
-        persistConfig(preserveExistingModel: false)
+    func updateDefaultTarget(_ id: String) {
+        var next = config
+        next.defaultTargetId = id
+        commit(next, setDefault: true)
     }
 
     func updateAPIKey(_ key: String, requireAuth: Bool) {
-        config.apiKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
-        config.requireAuth = requireAuth
-        persistConfig()
+        var next = config
+        next.apiKey = key.trimmingCharacters(in: .whitespacesAndNewlines)
+        next.requireAuth = requireAuth
+        guard next.hasValidAuthentication else { reportError("Use a nonempty, non-default proxy API key."); return }
+        commit(next, success: "Proxy authentication updated")
     }
-
-    // MARK: - Providers & Routing Rules
 
     func addProvider(_ provider: CustomAPIProvider) {
-        config.providers.append(provider)
-        persistConfig()
-        logSink(.success, "Added custom provider '\(provider.name)' (\(provider.protocolKind.displayName))")
+        guard provider.isValidBaseURL else { reportError("Invalid provider URL"); return }
+        var next = config
+        next.providers.append(provider)
+        commit(next, success: "Added custom provider '\(provider.name)'")
     }
 
-    func updateProvider(_ updated: CustomAPIProvider) {
-        guard let idx = config.providers.firstIndex(where: { $0.id == updated.id }) else { return }
-        config.providers[idx] = updated
-        persistConfig()
-        flashBanner("Updated '\(updated.name)' (\(updated.allConfiguredModels.count) model(s))")
-        logSink(.success, "Updated custom provider '\(updated.name)' (models: \(updated.allConfiguredModels.joined(separator: ", ")))")
+    func updateProvider(_ provider: CustomAPIProvider) {
+        guard provider.isValidBaseURL else { reportError("Invalid provider URL"); return }
+        guard let index = config.providers.firstIndex(where: { $0.id == provider.id }) else { return }
+        var next = config
+        next.providers[index] = provider
+        commit(next, success: "Updated '\(provider.name)' (\(provider.allConfiguredModels.count) models)")
     }
 
     func fetchModels(forProviderId id: String) async {
-        guard let provider = config.providers.first(where: { $0.id == id }) else { return }
-        guard !fetchingProviderIds.contains(id) else { return }
-        fetchingProviderIds.insert(id)
+        guard let provider = config.providers.first(where: { $0.id == id }), provider.isValidBaseURL,
+              fetchingProviderIds.insert(id).inserted else { return }
         defer { fetchingProviderIds.remove(id) }
-
         do {
             let discovered = try await provider.fetchAvailableModels()
-            guard let idx = config.providers.firstIndex(where: { $0.id == id }),
-                  config.providers[idx].baseURL == provider.baseURL,
-                  config.providers[idx].protocolKind == provider.protocolKind,
-                  config.providers[idx].apiKey == provider.apiKey else { return }
-            guard !discovered.isEmpty else {
-                flashBanner("No models returned from \(provider.name) (/v1/models)", isError: true)
-                logSink(.warning, "GET /v1/models returned empty list for \(provider.name) — keeping existing models")
+            guard canEditConfig, config.providers.first(where: { $0.id == id }) == provider else {
+                logSink(.info, "Discarded discovery result after provider configuration changed")
                 return
             }
-            config.providers[idx].models = discovered
-            if config.providers[idx].defaultModel.isEmpty, let first = discovered.first {
-                config.providers[idx].defaultModel = first
-            }
-            persistConfig()
-            flashBanner("Loaded \(discovered.count) model(s) from \(provider.name)")
-            logSink(.success, "Fetched \(discovered.count) model(s) from \(provider.name) (/v1/models)")
-        } catch {
-            flashBanner("Failed to fetch models from \(provider.name)", isError: true)
-            logSink(.warning, "Fetch /v1/models failed for \(provider.name): \(error.localizedDescription)")
-        }
+            guard !discovered.isEmpty else { flashBanner("No models returned from \(provider.name)", isError: true); return }
+            var updated = provider
+            updated.models = discovered
+            if updated.defaultModel.isEmpty { updated.defaultModel = discovered[0] }
+            updateProvider(updated)
+        } catch { reportError("Failed to fetch models from \(provider.name): \(error.localizedDescription)") }
     }
 
     func toggleProvider(id: String) {
-        guard let idx = config.providers.firstIndex(where: { $0.id == id }) else { return }
-        config.providers[idx].enabled.toggle()
-        if !config.providers[idx].enabled && config.defaultTargetId == id {
-            reassignDefaultTarget()
-        }
-        persistConfig()
+        guard let index = config.providers.firstIndex(where: { $0.id == id }) else { return }
+        var next = config
+        next.providers[index].enabled.toggle()
+        if !next.providers[index].enabled { reassignDefault(&next, disabling: id) }
+        commit(next)
     }
 
     func deleteProvider(id: String) {
-        let name = config.providers.first(where: { $0.id == id })?.name ?? id
-        config.providers.removeAll { $0.id == id }
-        config.modelRoutes.removeAll { $0.targetId == id }
-        if config.defaultTargetId == id {
-            reassignDefaultTarget()
-        }
-        persistConfig()
-        logSink(.info, "Removed custom provider '\(name)'")
+        var next = config
+        next.providers.removeAll { $0.id == id }
+        next.modelRoutes.removeAll { $0.targetId == id }
+        reassignDefault(&next, disabling: id)
+        commit(next, success: "Removed custom provider '\(targetDisplayName(id))'")
     }
 
     func addRoute(_ rule: ModelRouteRule) {
-        config.modelRoutes.append(rule)
-        persistConfig()
-        logSink(.info, "Added model route '\(rule.pattern)' → \(targetDisplayName(rule.targetId))")
+        var next = config
+        next.modelRoutes.append(rule)
+        commit(next, success: "Added route '\(rule.pattern)' → \(targetDisplayName(rule.targetId))")
     }
 
     func deleteRoute(id: String) {
-        config.modelRoutes.removeAll { $0.id == id }
-        persistConfig()
+        var next = config
+        next.modelRoutes.removeAll { $0.id == id }
+        commit(next)
     }
 
-    func targetDisplayName(_ targetId: String) -> String {
-        if targetId == ProxyConfig.antigravityTargetId {
-            return "Antigravity Pool"
+    func targetDisplayName(_ id: String) -> String {
+        if id == ProxyConfig.antigravityTargetId { return "Antigravity Pool" }
+        if id == ProxyConfig.codexTargetId { return "Native Codex" }
+        return config.providers.first(where: { $0.id == id })?.name ?? id
+    }
+
+    func clearLogs() { recentLogs.removeAll() }
+
+    // MARK: - Serialized external client file operations
+
+    private enum Client: String, CaseIterable, Sendable {
+        case claude = "Claude Code", openCode = "OpenCode", pi = "Pi"
+
+        func linked(port: Int) -> Bool {
+            switch self {
+            case .claude: ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: port)
+            case .openCode: ClientConfigHelper.isOpenCodeConfiguredForProxy(port: port)
+            case .pi: ClientConfigHelper.isPiConfiguredForProxy(port: port)
+            }
         }
-        if targetId == ProxyConfig.codexTargetId {
-            return "Native Codex"
+
+        func reset() throws {
+            switch self {
+            case .claude: try ClientConfigHelper.resetClaudeCodeToPro()
+            case .openCode: try ClientConfigHelper.resetOpenCode()
+            case .pi: try ClientConfigHelper.resetPi()
+            }
         }
-        return config.providers.first(where: { $0.id == targetId })?.name ?? targetId
-    }
 
-    func clearLogs() {
-        recentLogs.removeAll()
-    }
-
-    // MARK: - Client Config Integration (Claude Code / OpenCode / Pi)
-
-    func refreshClientStatuses() {
-        guard autoLoadEnabled else { return }
-        let port = isRunning ? activePort : config.port
-        isClaudeCodeLinked = ClientConfigHelper.isClaudeCodeConfiguredForProxy(port: port)
-        isOpenCodeLinked = ClientConfigHelper.isOpenCodeConfiguredForProxy(port: port)
-        isPiLinked = ClientConfigHelper.isPiConfiguredForProxy(port: port)
-    }
-
-    func applyToClaudeCode() {
-        let model = config.activeDefaultModel
-        let models = config.catalogModels(accounts: latestAccounts, codexModels: codexModels)
-        do {
-            try ClientConfigHelper.applyToClaudeCode(
-                baseURL: baseURL,
-                apiKey: config.apiKey,
-                model: model,
-                models: models
-            )
-            refreshClientStatuses()
-            flashBanner("Applied to Claude Code (~/.claude/settings.json · \(models.count) models in /model)")
-            logSink(.success, "Configured Claude Code → \(baseURL) (default: \(model), \(models.count) models in /model picker)")
-        } catch {
-            let msg = "Failed to configure Claude Code: \(error.localizedDescription)"
-            flashBanner(msg, isError: true)
-            logSink(.error, msg)
-        }
-    }
-
-    func resetClaudeCodeToPro() {
-        do {
-            try ClientConfigHelper.resetClaudeCodeToPro()
-            refreshClientStatuses()
-            flashBanner("Reset Claude Code to default Pro subscription")
-            logSink(.info, "Cleared proxy overrides from ~/.claude/settings.json")
-        } catch {
-            let msg = "Failed to reset Claude Code: \(error.localizedDescription)"
-            flashBanner(msg, isError: true)
-            logSink(.error, msg)
+        func apply(_ config: ProxyConfig, url: String, models: [CatalogModel], preserve: Bool, activate: Bool) throws {
+            let model = config.activeDefaultModel
+            switch self {
+            case .claude:
+                try ClientConfigHelper.applyToClaudeCode(baseURL: url, apiKey: config.apiKey, model: model,
+                                                         models: models, preserveExistingModel: preserve)
+            case .openCode:
+                try ClientConfigHelper.applyToOpenCode(baseURL: url, apiKey: config.apiKey, defaultModel: model,
+                    models: models, preserveExistingModel: preserve, preserveExternalDefault: !activate)
+            case .pi:
+                try ClientConfigHelper.applyToPi(baseURL: url, apiKey: config.apiKey, defaultModel: model,
+                    models: models, preserveExistingModel: preserve, preserveExternalDefault: !activate)
+            }
         }
     }
 
-    func applyToOpenCode() {
-        let model = config.activeDefaultModel
-        let models = config.catalogModels(accounts: latestAccounts, codexModels: codexModels)
-        do {
-            try ClientConfigHelper.applyToOpenCode(
-                baseURL: baseURL,
-                apiKey: config.apiKey,
-                defaultModel: model,
-                models: models
-            )
-            refreshClientStatuses()
-            flashBanner("Applied to OpenCode (~/.config/opencode/opencode.json · openag/\(model))")
-            logSink(.success, "Configured OpenCode → \(baseURL)/v1 (default: openag/\(model), \(models.count) models)")
-        } catch {
-            let msg = "Failed to configure OpenCode: \(error.localizedDescription)"
-            flashBanner(msg, isError: true)
-            logSink(.error, msg)
+    private func syncCatalog(previousPort: Int? = nil, setDefault: Bool = false) {
+        lastCatalogModelIds = catalog.map(\.id)
+        editClients(syncFrom: previousPort ?? config.port, setDefault: setDefault)
+    }
+
+    private func editClients(_ explicit: Client? = nil, reset: Bool = false, syncFrom: Int? = nil, setDefault: Bool = false) {
+        guard autoLoadEnabled, !terminating, configError == nil, explicit == nil || canEditConfig else { return }
+        let revision = UUID()
+        clientRevision = revision
+        let activate = explicit != nil || setDefault
+        let preserve = !activate && (lastSyncedDefault == nil || config.activeDefaultModel == lastSyncedDefault)
+        if syncFrom != nil { lastSyncedDefault = config.activeDefaultModel }
+        clientQueue.async { [weak self, config, baseURL, catalog] in
+            var errors: [String] = []
+            for client in Client.allCases {
+                guard explicit == client || syncFrom.map({ client.linked(port: $0) }) == true else { continue }
+                do {
+                    if reset { try client.reset() }
+                    else { try client.apply(config, url: baseURL, models: catalog, preserve: preserve, activate: activate) }
+                } catch { errors.append("\(client.rawValue): \(error.localizedDescription)") }
+            }
+            let linked = Client.allCases.filter { $0.linked(port: config.port) }
+            DispatchQueue.main.async { [weak self, errors] in
+                guard let self else { return }
+                if !errors.isEmpty { self.reportError(errors.joined(separator: "; ")) }
+                else if let explicit { self.flashBanner("\(reset ? "Reset" : "Configured") \(explicit.rawValue)") }
+                guard self.clientRevision == revision else { return }
+                self.isClaudeCodeLinked = linked.contains(.claude)
+                self.isOpenCodeLinked = linked.contains(.openCode)
+                self.isPiLinked = linked.contains(.pi)
+            }
         }
     }
 
-    func resetOpenCode() {
-        do {
-            try ClientConfigHelper.resetOpenCode()
-            refreshClientStatuses()
-            flashBanner("Removed Open AGManager Proxy provider from OpenCode")
-            logSink(.info, "Removed openag provider from ~/.config/opencode/opencode.json")
-        } catch {
-            let msg = "Failed to reset OpenCode: \(error.localizedDescription)"
-            flashBanner(msg, isError: true)
-            logSink(.error, msg)
-        }
-    }
+    func refreshClientStatuses() { if canEditConfig { editClients() } }
+    func applyToClaudeCode() { editClients(.claude) }
+    func resetClaudeCodeToPro() { editClients(.claude, reset: true) }
+    func applyToOpenCode() { editClients(.openCode) }
+    func resetOpenCode() { editClients(.openCode, reset: true) }
+    func applyToPi() { editClients(.pi) }
+    func resetPi() { editClients(.pi, reset: true) }
 
-    func applyToPi() {
-        let model = config.activeDefaultModel
-        let models = config.catalogModels(accounts: latestAccounts, codexModels: codexModels)
-        do {
-            try ClientConfigHelper.applyToPi(
-                baseURL: baseURL,
-                apiKey: config.apiKey,
-                defaultModel: model,
-                models: models
-            )
-            refreshClientStatuses()
-            flashBanner("Applied to Pi (~/.pi/agent/models.json + settings.json · \(model))")
-            logSink(.success, "Configured Pi → \(baseURL) (default: openag/\(model), \(models.count) models)")
-        } catch {
-            let msg = "Failed to configure Pi: \(error.localizedDescription)"
-            flashBanner(msg, isError: true)
-            logSink(.error, msg)
-        }
-    }
+    func copyBaseURL() { copy("\(baseURL)/v1", success: "Copied \(baseURL)/v1") }
 
-    func resetPi() {
-        do {
-            try ClientConfigHelper.resetPi()
-            refreshClientStatuses()
-            flashBanner("Removed Open AGManager Proxy provider from Pi")
-            logSink(.info, "Removed openag provider from ~/.pi/agent/models.json & settings.json")
-        } catch {
-            let msg = "Failed to reset Pi: \(error.localizedDescription)"
-            flashBanner(msg, isError: true)
-            logSink(.error, msg)
-        }
-    }
-
-    func copyBaseURL() {
-        copyToPasteboard("\(baseURL)/v1")
-        flashBanner("Copied \(baseURL)/v1")
-    }
-
-    private func copyToPasteboard(_ text: String) {
+    private func copy(_ text: String, success: String) {
         NSPasteboard.general.clearContents()
-        NSPasteboard.general.setString(text, forType: .string)
+        guard NSPasteboard.general.setString(text, forType: .string) else { reportError("Clipboard write failed"); return }
+        flashBanner(success)
+    }
+
+    private func reportError(_ message: String) {
+        logSink(.error, message)
+        flashBanner(message, isError: true)
     }
 
     private func flashBanner(_ text: String, isError: Bool = false) {
         let next = ProxyBanner(message: text, isError: isError)
         banner = next
         Task { [weak self] in
-            try? await Task.sleep(nanoseconds: isError ? 6_000_000_000 : 4_000_000_000)
-            await MainActor.run {
-                if self?.banner?.id == next.id {
-                    self?.banner = nil
-                }
-            }
-        }
-    }
-
-    private func saveConfigOnly() {
-        server.updateConfig(config)
-        do {
-            try store.save(config)
-        } catch {
-            logSink(.error, "Failed to save proxy_config.json: \(error.localizedDescription)")
-        }
-    }
-
-    private func persistConfig(preserveExistingModel: Bool = true) {
-        saveConfigOnly()
-        lastCatalogModelIds = config.catalogModels(accounts: latestAccounts, codexModels: codexModels).map(\.id)
-        if autoLoadEnabled {
-            refreshClientStatuses()
-            resyncLinkedClients(preserveExistingModel: preserveExistingModel)
-        }
-    }
-
-    private func resyncLinkedClients(preserveExistingModel: Bool = false) {
-        let model = config.activeDefaultModel
-        let models = config.catalogModels(accounts: latestAccounts, codexModels: codexModels)
-        if isClaudeCodeLinked {
-            do {
-                try ClientConfigHelper.applyToClaudeCode(baseURL: baseURL, apiKey: config.apiKey, model: model, models: models, preserveExistingModel: preserveExistingModel)
-            } catch {
-                logSink(.warning, "Could not sync Claude Code config: \(error.localizedDescription)")
-            }
-        }
-        if isOpenCodeLinked {
-            do {
-                try ClientConfigHelper.applyToOpenCode(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models, preserveExistingModel: preserveExistingModel)
-            } catch {
-                logSink(.warning, "Could not sync OpenCode config: \(error.localizedDescription)")
-            }
-        }
-        if isPiLinked {
-            do {
-                try ClientConfigHelper.applyToPi(baseURL: baseURL, apiKey: config.apiKey, defaultModel: model, models: models, preserveExistingModel: preserveExistingModel)
-            } catch {
-                logSink(.warning, "Could not sync Pi config: \(error.localizedDescription)")
-            }
+            try? await Task.sleep(for: .seconds(isError ? 6 : 4))
+            if self?.banner?.id == next.id { self?.banner = nil }
         }
     }
 }

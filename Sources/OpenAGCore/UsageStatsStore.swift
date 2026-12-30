@@ -1,4 +1,6 @@
+import Darwin
 import Foundation
+import os
 
 /// Usage counts and durations are nonnegative, including when decoded from disk.
 private func satAdd(_ a: Int, _ b: Int) -> Int {
@@ -66,9 +68,9 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
         self.ttftMs = ttftMs.map { max(0, $0) }
         self.inputTokens = max(0, inputTokens)
         self.outputTokens = max(0, outputTokens)
-        self.cacheReadTokens = max(0, cacheReadTokens)
-        self.cacheWriteTokens = max(0, cacheWriteTokens)
-        self.reasoningTokens = max(0, reasoningTokens)
+        self.cacheReadTokens = min(self.inputTokens, max(0, cacheReadTokens))
+        self.cacheWriteTokens = min(self.inputTokens - self.cacheReadTokens, max(0, cacheWriteTokens))
+        self.reasoningTokens = min(self.outputTokens, max(0, reasoningTokens))
         self.endpoint = endpoint
         self.isStream = isStream
         self.error = error
@@ -88,9 +90,9 @@ public struct UsageEvent: Codable, Equatable, Identifiable, Sendable {
         self.ttftMs = try c.decodeIfPresent(Int.self, forKey: .ttftMs).map { max(0, $0) }
         self.inputTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .inputTokens) ?? 0)
         self.outputTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .outputTokens) ?? 0)
-        self.cacheReadTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0)
-        self.cacheWriteTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0)
-        self.reasoningTokens = max(0, try c.decodeIfPresent(Int.self, forKey: .reasoningTokens) ?? 0)
+        self.cacheReadTokens = min(inputTokens, max(0, try c.decodeIfPresent(Int.self, forKey: .cacheReadTokens) ?? 0))
+        self.cacheWriteTokens = min(inputTokens - cacheReadTokens, max(0, try c.decodeIfPresent(Int.self, forKey: .cacheWriteTokens) ?? 0))
+        self.reasoningTokens = min(outputTokens, max(0, try c.decodeIfPresent(Int.self, forKey: .reasoningTokens) ?? 0))
         self.endpoint = try c.decodeIfPresent(String.self, forKey: .endpoint)
         self.isStream = try c.decodeIfPresent(Bool.self, forKey: .isStream)
         self.error = try c.decodeIfPresent(String.self, forKey: .error)
@@ -252,14 +254,33 @@ public struct UsageStatsDatabase: Codable, Equatable, Sendable {
     public var version: Int
     public var events: [UsageEvent]
 
-    public init(version: Int = 1, events: [UsageEvent] = []) {
+    /// Changes only on explicit reset. Legacy disk snapshots start at generation zero.
+    public var generation: UInt64 { sourceGeneration ?? 0 }
+    fileprivate var sourceGeneration: UInt64?
+    private enum CodingKeys: String, CodingKey {
+        case version, events
+        case sourceGeneration = "generation"
+    }
+
+    public init(version: Int = 1, events: [UsageEvent] = [], generation: UInt64? = nil) {
         self.version = version
         self.events = events
+        self.sourceGeneration = generation
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        events = try c.decode([UsageEvent].self, forKey: .events)
+        sourceGeneration = try c.decodeIfPresent(UInt64.self, forKey: .sourceGeneration) ?? 0
     }
 }
 
 public final class UsageStatsStore: Sendable {
-    private static let ioLock = NSLock()
+    public enum StoreError: Error, Sendable { case generationChanged }
+    // Compatibility for callers rebuilding a snapshot from only its events. New callers
+    // should capture the generation with the delta, before scheduling asynchronous work.
+    private let observedGeneration = OSAllocatedUnfairLock(initialState: UInt64(0))
     public static let maxRetainedEvents = 25_000
     public static let maxRetentionDays = 90
 
@@ -274,44 +295,77 @@ public final class UsageStatsStore: Sendable {
     }
 
     public func load() -> UsageStatsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
-        return (try? readLocked()) ?? UsageStatsDatabase()
+        (try? loadChecked()) ?? UsageStatsDatabase(generation: observedGeneration.withLock { $0 })
+    }
+
+    public func loadChecked() throws -> UsageStatsDatabase {
+        let lock = try StoreLock(fileURL, timeout: nil)
+        defer { withExtendedLifetime(lock) {} }
+        let db = try readLocked()
+        observedGeneration.withLock { $0 = db.generation }
+        return db
     }
 
     private func readLocked() throws -> UsageStatsDatabase {
-        let data: Data
-        do { data = try Data(contentsOf: fileURL) }
-        catch CocoaError.fileReadNoSuchFile { return UsageStatsDatabase() }
-        return try JSONDecoder().decode(UsageStatsDatabase.self, from: data)
+        var info = stat()
+        guard lstat(fileURL.path, &info) == 0 else {
+            if errno == ENOENT { return UsageStatsDatabase(generation: 0) }
+            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+        }
+        guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFREG) else { throw POSIXError(.EINVAL) }
+        return try JSONDecoder().decode(UsageStatsDatabase.self, from: Data(contentsOf: fileURL))
     }
 
     @discardableResult
     public func save(_ db: UsageStatsDatabase, now: Date = Date()) throws -> UsageStatsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
-        try Task.checkCancellation()
-        _ = try readLocked() // Never replace an unreadable history with a fresh in-memory snapshot.
-        let pruned = Self.prune(db, now: now)
-        try writeLocked(pruned)
-        return pruned
+        let expected = db.sourceGeneration ?? observedGeneration.withLock { $0 }
+        return try saveDelta(db.events, expectedGeneration: expected, now: now)
     }
 
     @discardableResult
-    public func append(_ event: UsageEvent, now: Date = Date()) throws -> UsageStatsDatabase {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
+    public func saveDelta(_ events: [UsageEvent], expectedGeneration: UInt64, now: Date = Date()) throws -> UsageStatsDatabase {
+        try merge(events, expectedGeneration: expectedGeneration, now: now)
+    }
+
+    private func merge(_ events: [UsageEvent], expectedGeneration: UInt64?, now: Date) throws -> UsageStatsDatabase {
+        let lock = try StoreLock(fileURL, timeout: nil)
+        defer { withExtendedLifetime(lock) {} }
         var db = try readLocked()
-        db.events.append(event)
+        guard expectedGeneration == nil || db.generation == expectedGeneration else { throw StoreError.generationChanged }
+        var ids = Set<UUID>()
+        db.events.append(contentsOf: events)
+        db.events.removeAll { !ids.insert($0.id).inserted }
         let pruned = Self.prune(db, now: now)
+        try Task.checkCancellation()
         try writeLocked(pruned)
         return pruned
     }
 
+    /// Immediate append to the current generation. For queued writes use saveDelta instead.
+    @discardableResult
+    public func append(_ event: UsageEvent, now: Date = Date()) throws -> UsageStatsDatabase {
+        try merge([event], expectedGeneration: nil, now: now)
+    }
+
     public func clear() throws {
-        Self.ioLock.lock()
-        defer { Self.ioLock.unlock() }
-        try writeLocked(UsageStatsDatabase())
+        try clearAll()
+    }
+
+    /// Commit this first; only discard in-memory events and pending writes after success.
+    @discardableResult
+    public func clearAll(expectedGeneration: UInt64? = nil) throws -> UsageStatsDatabase {
+        let lock = try StoreLock(fileURL, timeout: nil)
+        defer { withExtendedLifetime(lock) {} }
+        var db = try readLocked()
+        let generation = db.generation
+        guard expectedGeneration == nil || expectedGeneration == generation else { throw StoreError.generationChanged }
+        guard generation < UInt64.max else { throw POSIXError(.EOVERFLOW) }
+        db.events = []
+        db.sourceGeneration = generation + 1
+        try Task.checkCancellation()
+        try writeLocked(db)
+        observedGeneration.withLock { $0 = generation + 1 }
+        return db
     }
 
     public static func prune(_ db: UsageStatsDatabase, now: Date = Date()) -> UsageStatsDatabase {
@@ -321,7 +375,7 @@ public final class UsageStatsStore: Sendable {
         if filtered.count > maxRetainedEvents {
             filtered.removeFirst(filtered.count - maxRetainedEvents)
         }
-        return UsageStatsDatabase(version: db.version, events: filtered)
+        return UsageStatsDatabase(version: db.version, events: filtered, generation: db.sourceGeneration)
     }
 
     private func writeLocked(_ db: UsageStatsDatabase) throws {
@@ -1079,9 +1133,20 @@ public enum UsageAnalytics {
             }
             topPrimaryNames.append(name)
         }
+        // The existing chart reserves the literal key "Other" for the tail. Give a real
+        // model with that name its own unique, visible key even if it would otherwise be folded.
+        var realOtherKey = "Other (model)"
+        if modelTotals["Other"] != nil {
+            while modelTotals[realOtherKey] != nil { realOtherKey += " ·" }
+            if !topPrimaryNames.contains("Other") {
+                if topPrimaryNames.count == maxTrackedModels { topPrimaryNames.removeLast() }
+                topPrimaryNames.append("Other")
+            }
+        }
         let topPrimarySet = Set(topPrimaryNames)
         let hasOther = sortedModelNames.count > topPrimaryNames.count
-        let seriesOrder = hasOther ? (topPrimaryNames + ["Other"]) : topPrimaryNames
+        func seriesKey(_ name: String) -> String { name == "Other" ? realOtherKey : name }
+        let seriesOrder = topPrimaryNames.map(seriesKey) + (hasOther ? ["Other"] : [])
 
         struct Acc {
             var requests = 0
@@ -1119,7 +1184,7 @@ public enum UsageAnalytics {
             accs[idx].cacheReadTokens = satAdd(accs[idx].cacheReadTokens, e.cacheReadTokens)
             accs[idx].cacheWriteTokens = satAdd(accs[idx].cacheWriteTokens, e.cacheWriteTokens)
             accs[idx].reasoningTokens = satAdd(accs[idx].reasoningTokens, e.reasoningTokens)
-            let mKey = topPrimarySet.contains(e.displayModelName) ? e.displayModelName : "Other"
+            let mKey = topPrimarySet.contains(e.displayModelName) ? seriesKey(e.displayModelName) : "Other"
             accs[idx].modelTokens[mKey] = satAdd(accs[idx].modelTokens[mKey, default: 0], e.totalTokens)
             accs[idx].modelRequests[mKey, default: 0] += 1
             if let t = e.ttftMs, t > 0 {

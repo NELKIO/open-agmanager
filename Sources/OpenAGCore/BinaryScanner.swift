@@ -13,7 +13,8 @@ public enum BinaryScanner {
     ) -> [Int] {
         guard !anchor.isEmpty,
               anchorOffset >= 0,
-              patternLength >= anchorOffset + anchor.count,
+              patternLength >= anchor.count,
+              anchorOffset <= patternLength - anchor.count,
               data.count >= patternLength else {
             return []
         }
@@ -29,14 +30,14 @@ public enum BinaryScanner {
                 guard let anchorPtr = anchorRaw.baseAddress else { return }
                 let anchorLen = anchorRaw.count
 
-                while searchPos + anchorLen <= total {
+                while searchPos <= total - anchorLen {
                     let remaining = total - searchPos
                     guard let found = memmem(base.advanced(by: searchPos), remaining, anchorPtr, anchorLen) else {
                         break
                     }
                     let foundOffset = base.distance(to: found)
                     let start = foundOffset - anchorOffset
-                    if start >= 0 && start + patternLength <= total {
+                    if start >= 0 && start <= total - patternLength {
                         if verify(bytes, start) {
                             results.append(start)
                         }

@@ -22,29 +22,90 @@ func runTest(_ name: String, _ block: @Sendable () async throws -> Void) async -
     }
 }
 
+/// Requests are sequential. Require a completed successful server log for each response,
+/// not just an echoed model name or a configured default route.
+private final class LiveChecks: @unchecked Sendable {
+    private let lock = NSLock()
+    private var logs: [ProxyRequestLog] = []
+    private var persistenceFailed = false
+    private let config: ProxyConfig
+    private let emails: Set<String>
+
+    init(server: LocalProxyServer, config: ProxyConfig, accounts: [ManagedAccount], serving: Bool = false) {
+        self.config = config
+        emails = Set(accounts.map(\.email))
+        server.onRequestLog = { [self] entry in
+            if serving {
+                print(terminalSafe("PROXY_LOG: \(entry.method) \(entry.path) model=\(entry.requestedModel) -> \(entry.routeLabel) status=\(entry.statusCode) ms=\(entry.durationMs) ttft=\(entry.ttftMs ?? -1)"))
+            } else { lock.withLock { logs.append(entry) } }
+        }
+        server.onAccountTokenRefreshedWithExpected = { [self] account, original, rejected in
+            do {
+                let result = try AccountStore().updateTokenChecked(accountId: account.id, email: account.email, token: account.token,
+                                                                    expectedRefreshToken: original,
+                                                                    expectedAccessToken: account.token.refreshToken == original ? rejected : nil)
+                guard result.committedTokenIDs.contains(account.id) else { throw POSIXError(.ESTALE) }
+            } catch {
+                lock.withLock { persistenceFailed = true }
+                print("SAVE_ERR: refreshed credential was not committed")
+            }
+        }
+    }
+
+    func checkPersistence() throws {
+        try check(!lock.withLock { persistenceFailed }, "Credential persistence failed")
+    }
+
+    func verify(model: String, streaming: Bool) async throws {
+        let route = config.resolveRoute(for: model)
+        try check(route.mappedModel == model, "Unexpected model remapping for \(model)")
+        let deadline = DispatchTime.now() + 2
+        while DispatchTime.now() < deadline {
+            try checkPersistence()
+            if let entry = lock.withLock({ logs.first(where: { $0.requestedModel == model && $0.statusCode == 200 }) }) {
+                lock.withLock { logs.removeAll() }
+                try check(entry.error == nil && entry.isStream == streaming, "Incomplete response for \(model)")
+                try check(entry.resolvedModel == model, "Unexpected upstream model for \(model)")
+                let valid: Bool
+                if model.hasPrefix("gemini-") {
+                    valid = route.targetId == ProxyConfig.antigravityTargetId && emails.contains(entry.routeLabel)
+                } else if model.hasPrefix("gpt-") {
+                    valid = route.targetId == ProxyConfig.codexTargetId && entry.routeLabel.hasPrefix("Codex (")
+                } else {
+                    let family = model.hasPrefix("deepseek-") ? "deepseek" : "skd"
+                    let providers = config.providers.filter { provider in
+                        let host = URL(string: provider.baseURL)?.host?.lowercased() ?? ""
+                        return provider.enabled && (provider.name.lowercased().contains(family) || host.contains(family))
+                    }
+                    valid = providers.count == 1 && providers.first?.id == route.targetId && providers.first?.name == entry.routeLabel
+                }
+                try check(valid, "Unexpected provider for \(model): \(terminalSafe(entry.routeLabel))")
+                return
+            }
+            try await Task.sleep(for: .milliseconds(20))
+        }
+        throw TestFailure(description: "No successful provider completion for \(model)")
+    }
+}
+
 @main
 struct SelfTestRunner {
     static func main() async {
-        if CommandLine.arguments.contains("--live") {
-            await runLiveCheck()
-            return
-        }
-        if CommandLine.arguments.contains("--live-proxy") {
-            await runLiveProxyCheck()
-            return
-        }
-        if CommandLine.arguments.contains("--live-switch") {
-            await runLiveMidChatSwitchTest()
-            return
-        }
-        if let idx = CommandLine.arguments.firstIndex(of: "--serve-proxy"),
-           idx + 1 < CommandLine.arguments.count,
-           let port = Int(CommandLine.arguments[idx + 1]) {
-            await runServeProxy(port: port)
-            return
-        }
-        if CommandLine.arguments.contains("--sync-clients") {
-            runSyncClients()
+        let args = Array(CommandLine.arguments.dropFirst())
+        if let command = args.first {
+            do {
+                switch command {
+                case "--live" where args.count == 1: try await runLiveCheck()
+                case "--live-proxy" where args.count == 1: try await runLiveProxyCheck()
+                case "--live-switch" where args.dropFirst().allSatisfy({ $0.hasPrefix("--exclude-email=") }):
+                    try await runLiveMidChatSwitchTest()
+                case "--serve-proxy" where args.count >= 2 && args.dropFirst(2).allSatisfy({ $0 == "--allow-unauthenticated" || $0.hasPrefix("--exclude-email=") }):
+                    guard let port = UInt16(args[1]), port > 0 else { throw TestFailure(description: "Expected port 1...65535") }
+                    try await runServeProxy(port: Int(port), allowUnauthenticated: args.contains("--allow-unauthenticated"))
+                case "--sync-clients" where args.count == 1: try runSyncClients()
+                default: throw TestFailure(description: "Invalid arguments; --serve-proxy requires PORT [--allow-unauthenticated] [--exclude-email=EMAIL]")
+                }
+            } catch { print("FAIL: \(terminalSafe(String(describing: error)))"); exit(1) }
             return
         }
         print("=== OpenAGCore Independent Test Suite ===")
@@ -691,7 +752,10 @@ struct SelfTestRunner {
 
             ("LocalProxyServer live HTTP endpoints (/health, /v1/models, /v1/messages/count_tokens, auth)", {
                 let cfg = ProxyConfig(port: 0, apiKey: "secret-key", requireAuth: true)
-                let server = LocalProxyServer(config: cfg, accounts: [])
+                let dir = FileManager.default.temporaryDirectory.appendingPathComponent(UUID().uuidString)
+                defer { try? FileManager.default.removeItem(at: dir) }
+                let store = CodexAuthStore(fileURL: dir.appendingPathComponent("auth.json"), homeDirectory: dir)
+                let server = LocalProxyServer(config: cfg, accounts: [], codexStore: store)
                 try server.start(port: 0)
                 defer { server.stop() }
                 let port = server.activePort
@@ -779,7 +843,7 @@ struct SelfTestRunner {
         exit(failed == 0 ? 0 : 1)
     }
 
-    static func runLiveCheck() async {
+    static func runLiveCheck() async throws {
         setbuf(stdout, nil)
         print("=== Live Quota & Tier Check ===")
         let store = AccountStore()
@@ -799,50 +863,35 @@ struct SelfTestRunner {
         let activeSnap = CLICredentialStore.readLocalFileCredentials()
         print("LOCAL_CLI_FILE_PRESENT: \(activeSnap != nil)")
 
-        for i in db.accounts.indices {
-            var acc = db.accounts[i]
+        try check(!db.accounts.isEmpty, "No accounts available after import")
+        var successes = 0
+        for original in ManagedAccount.sortedForDisplay(db.accounts) {
             do {
-                var tok = acc.token
-                if tok.isExpiredOrExpiringSoon {
-                    tok = try await GoogleAPIClient.refreshAccessToken(refreshToken: tok.refreshToken)
-                    acc.token = tok
-                }
-                let q = try await GoogleAPIClient.fetchQuota(accessToken: tok.accessToken)
-                acc.quota = q
-                acc.lastError = (q.isForbidden && !q.needsVerification) ? (q.forbiddenReason ?? "Forbidden") : nil
-                db.accounts[i] = acc
-            } catch {
-                acc.lastError = error.localizedDescription
-                db.accounts[i] = acc
-            }
-        }
-        db.accounts = ManagedAccount.sortedForDisplay(db.accounts)
-        for acc in db.accounts {
-            if let err = acc.lastError {
-                print("ERR: \(acc.email) -> \(err)")
-            } else if let q = acc.quota {
+                let acc = try await AGYPoolRefresh.probe(original, store: store)
+                guard let q = acc.quota, q.refreshID != nil, q.refreshID != original.quota?.refreshID,
+                      !q.needsVerification, !q.isForbidden else { throw TestFailure(description: "Quota not verified") }
+                successes += 1
                 let groups = q.quotaGroups.map { "\($0.displayName)=\($0.buckets.map(\.percentage).min() ?? 0)%" }.joined(separator: ", ")
                 let models = q.models.map(\.label).joined(separator: ", ")
                 let verif = q.needsVerification ? " VERIFY(hasURL=\(q.validationURL != nil))" : ""
-                print("OK: \(acc.email) [\(acc.tierBadgeText ?? "—")]\(verif) groups=[\(groups)] models=[\(models)]")
-            }
+                print(terminalSafe("OK: \(acc.email) [\(acc.tierBadgeText ?? "—")]\(verif) groups=[\(groups)] models=[\(models)]"))
+            } catch { print(terminalSafe("ERR: \(original.email) -> \(error)")) }
         }
-        do {
-            try store.mergeExisting(db.accounts)
-            print("SAVED: \(db.accounts.count) accounts to \(store.fileURL.path)")
-        } catch {
-            print("SAVE_ERR: \(error)")
-        }
+        try check(successes == db.accounts.count, "Only \(successes)/\(db.accounts.count) quota probes were verified and saved")
+        print(terminalSafe("SAVED: \(successes) accounts to \(store.fileURL.path)"))
     }
 
-    static func runLiveProxyCheck() async {
+    static func runLiveProxyCheck() async throws {
         setbuf(stdout, nil)
         print("=== Live Proxy End-to-End Check (All Providers + Cross-Protocol + Streaming) ===")
-        let accounts = AccountStore().load().accounts
-        var cfg = ProxyConfigStore().load()
+        let accounts = try AccountStore().loadChecked().accounts
+        try check(!accounts.isEmpty, "No accounts for Antigravity test")
+        var cfg = try ProxyConfigStore().loadChecked()
         cfg.port = 0
-        cfg.requireAuth = false
+        cfg.requireAuth = true
+        cfg.apiKey = UUID().uuidString + UUID().uuidString
         let server = LocalProxyServer(config: cfg, accounts: accounts)
+        let checks = LiveChecks(server: server, config: cfg, accounts: accounts)
         do {
             try server.start(port: 0)
         } catch {
@@ -857,30 +906,70 @@ struct SelfTestRunner {
             var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)\(path)")!)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
             req.httpBody = Data(jsonBody.utf8)
             let (data, resp) = try await URLSession.shared.data(for: req)
             let code = (resp as? HTTPURLResponse)?.statusCode ?? 0
-            return (code, String(data: data, encoding: .utf8) ?? "")
+            guard code == 200, let request = try JSONSerialization.jsonObject(with: Data(jsonBody.utf8)) as? [String: Any],
+                  let model = request["model"] as? String else { throw TestFailure(description: "HTTP \(code) on \(path)") }
+            let streaming = request["stream"] as? Bool == true
+            try await checks.verify(model: model, streaming: streaming)
+            if streaming { return (code, String(decoding: data, as: UTF8.self)) }
+            guard let obj = try JSONSerialization.jsonObject(with: data) as? [String: Any], obj["role"] as? String == "assistant",
+                  obj["error"] == nil, let content = obj["content"] as? [[String: Any]] else {
+                throw TestFailure(description: "Missing assistant response for \(model)")
+            }
+            let text = content.compactMap { ($0["type"] as? String) == "text" ? $0["text"] as? String : nil }.joined()
+            return (code, text.trimmingCharacters(in: .whitespacesAndNewlines))
         }
 
-        func extractSSEText(_ sse: String) -> String {
+        func extractSSEText(_ sse: String, anthropic: Bool = false) throws -> String {
             var out = ""
-            for line in sse.components(separatedBy: "\n") {
+            var started = false
+            var completed = false
+            var finishedChoice = false
+            for line in sse.split(whereSeparator: \.isNewline) {
                 let t = line.trimmingCharacters(in: .whitespacesAndNewlines)
                 guard t.hasPrefix("data:") else { continue }
                 let payload = t.dropFirst(5).trimmingCharacters(in: .whitespaces)
-                if payload == "[DONE]" || payload.isEmpty { continue }
-                guard let d = payload.data(using: .utf8),
-                      let obj = try? JSONSerialization.jsonObject(with: d) as? [String: Any] else { continue }
-                if let delta = obj["delta"] as? [String: Any], let txt = delta["text"] as? String {
+                if payload.isEmpty { continue }
+                try check(!completed, "Unexpected data after stream completion")
+                if !anthropic && payload == "[DONE]" {
+                    try check(finishedChoice, "Missing OpenAI finish event")
+                    completed = true
+                    continue
+                }
+                guard let obj = try JSONSerialization.jsonObject(with: Data(payload.utf8)) as? [String: Any],
+                      obj["error"] == nil else { throw TestFailure(description: "Invalid stream event") }
+                let kind = obj["type"] as? String
+                if anthropic && kind == "message_start" {
+                    let message = obj["message"] as? [String: Any]
+                    try check(!started && message?["role"] as? String == "assistant", "Expected assistant message")
+                    started = true
+                } else if anthropic && kind == "message_stop" { completed = started }
+                else if anthropic && started && kind == "content_block_delta",
+                        let delta = obj["delta"] as? [String: Any], delta["type"] as? String == "text_delta",
+                        let txt = delta["text"] as? String {
                     out += txt
-                } else if let choices = obj["choices"] as? [[String: Any]],
-                          let delta = choices.first?["delta"] as? [String: Any],
-                          let txt = delta["content"] as? String {
-                    out += txt
+                } else if !anthropic, let choices = obj["choices"] as? [[String: Any]],
+                          let choice = choices.first, let delta = choice["delta"] as? [String: Any] {
+                    try check(!finishedChoice, "Unexpected delta after finish")
+                    if let role = delta["role"] as? String {
+                        try check(role == "assistant", "Unexpected stream role")
+                        started = true
+                    }
+                    if let txt = delta["content"] as? String {
+                        try check(started, "Content before assistant role")
+                        out += txt
+                    }
+                    if let reason = choice["finish_reason"] as? String {
+                        try check(reason == "stop", "Incomplete OpenAI response")
+                        finishedChoice = true
+                    }
                 }
             }
-            return out
+            try check(started && completed, "Incomplete stream")
+            return out.trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         do {
@@ -888,73 +977,68 @@ struct SelfTestRunner {
             let (c1, b1) = try await post("/v1/messages", """
             {"model":"deepseek-chat","max_tokens":32,"messages":[{"role":"user","content":"Reply with exactly: DEEPSEEK_OK"}]}
             """)
-            print("DEEPSEEK_VIA_ANTHROPIC: HTTP \(c1) ok=\(b1.contains("DEEPSEEK_OK"))")
-            if c1 != 200 || !b1.contains("DEEPSEEK_OK") { print("BODY:", b1.prefix(240)); exit(1) }
+            try check(c1 == 200 && b1 == "DEEPSEEK_OK", "DeepSeek assistant marker missing")
 
             let (c1s, b1s) = try await post("/v1/messages", """
             {"model":"deepseek-chat","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"Reply with exactly: DS_SSE"}]}
             """)
-            let dsText = extractSSEText(b1s)
-            let dsSSE = b1s.contains("event: message_start") && b1s.contains("event: message_stop") && dsText.contains("DS_SSE")
-            print("DEEPSEEK_VIA_ANTHROPIC_SSE: HTTP \(c1s) validSSE=\(dsSSE) text=\(dsText)")
-            if c1s != 200 || !dsSSE { print("BODY:", b1s.prefix(400)); exit(1) }
+            let dsText = try extractSSEText(b1s, anthropic: true)
+            try check(c1s == 200 && dsText == "DS_SSE", "DeepSeek stream marker missing")
 
             // 2. Native Swift Codex backend (direct ChatGPT Responses API, NO 18765 daemon!) via Anthropic & OpenAI (stream + non-stream)
             let (c2a, b2a) = try await post("/v1/messages", """
             {"model":"gpt-6.2-sol","max_tokens":32,"messages":[{"role":"user","content":"Reply with exactly: NATIVE_CODEX_A"}]}
             """)
-            print("NATIVE_CODEX_VIA_ANTHROPIC: HTTP \(c2a) ok=\(b2a.contains("NATIVE_CODEX_A"))")
-            if c2a != 200 || !b2a.contains("NATIVE_CODEX_A") { print("BODY:", b2a.prefix(240)); exit(1) }
+            try check(c2a == 200 && b2a == "NATIVE_CODEX_A", "Codex assistant marker missing")
 
             let (c2s, b2s) = try await post("/v1/chat/completions", """
             {"model":"gpt-6.2-sol","stream":true,"max_tokens":32,"messages":[{"role":"user","content":"Reply with exactly: NATIVE_CODEX_SSE"}]}
             """)
-            let cxText = extractSSEText(b2s)
-            let cxSSE = b2s.contains("[DONE]") && cxText.contains("NATIVE_CODEX_SSE")
-            print("NATIVE_CODEX_VIA_OPENAI_SSE: HTTP \(c2s) validSSE=\(cxSSE) text=\(cxText)")
-            if c2s != 200 || !cxSSE { print("BODY:", b2s.prefix(400)); exit(1) }
+            let cxText = try extractSSEText(b2s)
+            try check(c2s == 200 && cxText == "NATIVE_CODEX_SSE", "Codex stream marker missing")
 
             // 3. Anthropic client -> SKD API (Anthropic passthrough)
             let (c3, b3) = try await post("/v1/messages", """
             {"model":"claude-opus-5-5","max_tokens":32,"messages":[{"role":"user","content":"Reply with exactly: SKD_OK"}]}
             """)
-            print("SKD_VIA_ANTHROPIC: HTTP \(c3) ok=\(b3.contains("SKD_OK"))")
-            if c3 != 200 || !b3.contains("SKD_OK") { print("BODY:", b3.prefix(240)); exit(1) }
+            try check(c3 == 200 && b3 == "SKD_OK", "SKD assistant marker missing")
 
             // 4. OpenAI client -> Antigravity Pool (Gemini 4 Hydrogen streaming SSE)
             let (c4, b4) = try await post("/v1/chat/completions", """
             {"model":"gemini-4-hydrogen-low","stream":true,"max_tokens":256,"messages":[{"role":"user","content":"Reply with exactly: AG_SSE_OK"}]}
             """)
-            let agText = extractSSEText(b4)
-            let agSSE = b4.contains("[DONE]") && agText.contains("AG_SSE_OK")
-            print("ANTIGRAVITY_VIA_OPENAI_SSE: HTTP \(c4) validSSE=\(agSSE) text=\(agText)")
-            if c4 != 200 || !agSSE { print("BODY:", b4.prefix(400)); exit(1) }
-        } catch {
-            print("LIVE_PROXY_ERR: \(error)")
-            exit(1)
+            let agText = try extractSSEText(b4)
+            try check(c4 == 200 && agText == "AG_SSE_OK", "Antigravity stream marker missing")
         }
+        try checks.checkPersistence()
         print("=== LIVE PROXY CHECK PASSED ===")
     }
 
-    /// Runs a real 5-turn single-chat test switching models every turn:
+    /// Runs a real 6-turn single-chat test switching models every turn:
     /// Gemini 4 Neon -> GPT 6.2 Astra -> GPT 6.2 Sol -> DeepSeek V4 Pro -> DeepSeek Flash -> SKD Claude Opus 5.5
     /// Pass `--exclude-email=someone@example.com` to skip a specific account.
-    static func runLiveMidChatSwitchTest() async {
-        setbuf(stdout, nil)
-        let excluded: Set<String> = Set(
+    private static var excluded: Set<String> {
+        Set(
             CommandLine.arguments
                 .filter { $0.hasPrefix("--exclude-email=") }
                 .map { String($0.dropFirst("--exclude-email=".count)).lowercased() }
         )
+    }
+
+    static func runLiveMidChatSwitchTest() async throws {
+        setbuf(stdout, nil)
         print("=== Live Mid-Chat Model Switching Test (6 turns in 1 chat) ===")
-        let accounts = AccountStore().load().accounts.filter { !excluded.contains($0.email.lowercased()) }
-        var cfg = ProxyConfigStore().load()
+        let accounts = try AccountStore().loadChecked().accounts.filter { !excluded.contains($0.email.lowercased()) }
+        try check(!accounts.isEmpty, "No accounts for switch test")
+        var cfg = try ProxyConfigStore().loadChecked()
         cfg.port = 0
-        cfg.requireAuth = false
+        cfg.requireAuth = true
+        cfg.apiKey = UUID().uuidString + UUID().uuidString
         cfg.antigravityEnabled = true
         cfg.codexEnabled = true
 
         let server = LocalProxyServer(config: cfg, accounts: accounts)
+        let checks = LiveChecks(server: server, config: cfg, accounts: accounts)
         do {
             try server.start(port: 0)
         } catch {
@@ -977,81 +1061,88 @@ struct SelfTestRunner {
             var req = URLRequest(url: URL(string: "http://127.0.0.1:\(port)/v1/messages")!)
             req.httpMethod = "POST"
             req.setValue("application/json", forHTTPHeaderField: "Content-Type")
+            req.setValue("Bearer \(cfg.apiKey)", forHTTPHeaderField: "Authorization")
             req.httpBody = try JSONSerialization.data(withJSONObject: bodyObj)
             let (data, resp) = try await URLSession.shared.data(for: req)
             let status = (resp as? HTTPURLResponse)?.statusCode ?? 0
             guard status == 200,
                   let obj = (try? JSONSerialization.jsonObject(with: data)) as? [String: Any],
+                  obj["role"] as? String == "assistant", obj["error"] == nil,
                   let content = obj["content"] as? [[String: Any]] else {
-                let raw = String(data: data, encoding: .utf8) ?? ""
-                throw TestFailure(description: "Turn \(model) failed HTTP \(status): \(raw.prefix(300))")
+                throw TestFailure(description: "Invalid assistant response for \(model) (HTTP \(status))")
             }
+            try await checks.verify(model: model, streaming: false)
             // Replay exact returned content blocks (including thinking blocks!) into next turn, just like Claude Code!
             messages.append(["role": "assistant", "content": content])
             let texts = content.compactMap { ($0["type"] as? String) == "text" ? ($0["text"] as? String) : nil }
-            return texts.joined()
+            return texts.joined().trimmingCharacters(in: .whitespacesAndNewlines)
         }
 
         do {
             let r1 = try await sendTurn(model: "gemini-4-neon-high", userText: "Remember code 1: ALPHA77. Reply OK1.")
+            try check(r1 == "OK1", "Gemini missed OK1")
             print("  [Turn 1 | Gemini 4 Neon] -> \(r1.replacingOccurrences(of: "\n", with: " "))")
 
             let r2 = try await sendTurn(model: "gpt-6.2-astra", userText: "Remember code 2: BETA88. Reply OK2.")
+            try check(r2 == "OK2", "Astra missed OK2")
             print("  [Turn 2 | GPT 6.2 Astra] -> \(r2.replacingOccurrences(of: "\n", with: " "))")
 
             let r3 = try await sendTurn(model: "gpt-6.2-sol", userText: "Remember code 3: GAMMA99. Reply OK3.")
+            try check(r3 == "OK3", "Sol missed OK3")
             print("  [Turn 3 | GPT 6.2 Sol]   -> \(r3.replacingOccurrences(of: "\n", with: " "))")
 
             let r4 = try await sendTurn(model: "deepseek-v4-pro", userText: "List all 3 remembered codes separated by commas.")
-            print("  [Turn 4 | DeepSeek V4 Pro] -> \(r4.replacingOccurrences(of: "\n", with: " "))")
-            try check(r4.contains("ALPHA77") && r4.contains("BETA88") && r4.contains("GAMMA99"), "DeepSeek V4 Pro missed context: \(r4)")
+            let codes = ["ALPHA77", "BETA88", "GAMMA99"]
+            try check(r4.components(separatedBy: ",").map { $0.trimmingCharacters(in: .whitespacesAndNewlines) } == codes,
+                      "DeepSeek V4 Pro missed context")
 
             let r4b = try await sendTurn(model: "deepseek-flash", userText: "Say FLASH_OK and repeat code 1.")
-            print("  [Turn 4b | DeepSeek Flash] -> \(r4b.replacingOccurrences(of: "\n", with: " "))")
-            try check(r4b.contains("ALPHA77"), "DeepSeek Flash missed context: \(r4b)")
+            func markers(_ text: String) -> [String] {
+                text.split(whereSeparator: { !$0.isLetter && !$0.isNumber && $0 != "_" }).map(String.init)
+            }
+            try check(markers(r4b).contains("FLASH_OK") && markers(r4b).contains(codes[0]), "DeepSeek Flash missed marker or context")
 
             let r5 = try await sendTurn(model: "claude-opus-5-5", userText: "Repeat the same 3 codes once more.")
-            print("  [Turn 5 | SKD Opus 5.5]  -> \(r5.replacingOccurrences(of: "\n", with: " "))")
-            try check(r5.contains("ALPHA77") && r5.contains("BETA88") && r5.contains("GAMMA99"), "SKD Opus missed context: \(r5)")
-
-            print("=== 5-TURN MID-CHAT SWITCH TEST PASSED ===")
-        } catch {
-            print("MID_CHAT_SWITCH_FAIL: \(error)")
-            exit(1)
+            try check(codes.allSatisfy(markers(r5).contains), "SKD Opus missed context")
+            try checks.checkPersistence()
+            print("=== 6-TURN MID-CHAT SWITCH TEST PASSED ===")
         }
     }
 
-    static func runServeProxy(port: Int) async {
+    static func runServeProxy(port: Int, allowUnauthenticated: Bool) async throws {
         setbuf(stdout, nil)
-        let accounts = AccountStore().load().accounts.filter { $0.email.lowercased() != "kalim.g.sus@gmail.com" }
-        var cfg = ProxyConfigStore().load()
+        let accounts = try AccountStore().loadChecked().accounts.filter { !excluded.contains($0.email.lowercased()) }
+        var cfg = try ProxyConfigStore().loadChecked()
+        try check(cfg.requireAuth || allowUnauthenticated, "Unauthenticated serving requires --allow-unauthenticated")
+        try cfg.validate()
         cfg.port = port
-        cfg.requireAuth = false
         let server = LocalProxyServer(config: cfg, accounts: accounts)
-        server.onRequestLog = { log in
-            print("PROXY_LOG: \(log.method) \(log.path) model=\(log.requestedModel) -> \(log.routeLabel) status=\(log.statusCode) ms=\(log.durationMs) ttft=\(log.ttftMs ?? -1) err=\(log.error ?? "nil")")
-        }
+        let checks = LiveChecks(server: server, config: cfg, accounts: accounts, serving: true)
         do {
             try server.start(port: port)
             print("SERVING: http://127.0.0.1:\(server.activePort)")
-            try? await Task.sleep(nanoseconds: 30_000_000_000)
-            server.stop()
+            defer { server.stop() }
+            try await Task.sleep(nanoseconds: 30_000_000_000)
+            try checks.checkPersistence()
         } catch {
             print("SERVE_ERR: \(error)")
             exit(1)
         }
     }
 
-    static func runSyncClients() {
-        let accounts = AccountStore().load().accounts
-        let cfg = ProxyConfigStore().load()
+    static func runSyncClients() throws {
+        let accounts = try AccountStore().loadChecked().accounts
+        let configStore = ProxyConfigStore()
+        try check(FileManager.default.fileExists(atPath: configStore.fileURL.path), "Missing proxy configuration")
+        let cfg = try configStore.loadChecked()
+        try cfg.validate()
         let models = cfg.catalogModels(accounts: accounts)
         let model = cfg.activeDefaultModel
         do {
             try ClientConfigHelper.applyToClaudeCode(baseURL: cfg.baseURL, apiKey: cfg.apiKey, model: model, models: models)
             try ClientConfigHelper.applyToOpenCode(baseURL: cfg.baseURL, apiKey: cfg.apiKey, defaultModel: model, models: models)
             try ClientConfigHelper.applyToPi(baseURL: cfg.baseURL, apiKey: cfg.apiKey, defaultModel: model, models: models)
-            print("SYNCED_ALL_CLIENTS: default=\(model), models=\(models.count) [\(models.map(\.id).joined(separator: ", "))]")
+            print(terminalSafe("SYNCED_ALL_CLIENTS: default=\(model), models=\(models.count) [\(models.map(\.id).joined(separator: ", "))]"))
         } catch {
             print("SYNC_ERR: \(error)")
             exit(1)

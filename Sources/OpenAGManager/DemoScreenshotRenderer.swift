@@ -11,6 +11,7 @@ private final class KeyRenderWindow: NSWindow {
 private final class ScreenshotRenderDelegate: NSObject, NSApplicationDelegate {
     let outputDir: String
     private var didStart = false
+    private(set) var result: Result<Void, Error> = .failure(CancellationError())
 
     init(outputDir: String) {
         self.outputDir = outputDir
@@ -35,47 +36,53 @@ private final class ScreenshotRenderDelegate: NSObject, NSApplicationDelegate {
     private func runCapture() {
         guard !didStart else { return }
         didStart = true
-        DemoScreenshotRenderer.captureAllNow(to: outputDir)
-        NSApp.terminate(nil)
+        result = Result { try DemoScreenshotRenderer.captureAllNow(to: outputDir) }
+        NSApp.stop(nil)
+        // Wake AppKit's event wait so run() returns to the command-line caller.
+        if let wake = NSEvent.otherEvent(with: .applicationDefined, location: .zero, modifierFlags: [],
+            timestamp: 0, windowNumber: 0, context: nil, subtype: 0, data1: 0, data2: 0) {
+            NSApp.postEvent(wake, atStart: true)
+        }
     }
 }
 
 @MainActor
 enum DemoScreenshotRenderer {
-    static func renderAll(to outputDir: String) {
+    static func renderAll(to outputDir: String) throws {
         let app = NSApplication.shared
         let delegate = ScreenshotRenderDelegate(outputDir: outputDir)
         app.delegate = delegate
         app.setActivationPolicy(.regular)
-        withExtendedLifetime(delegate) { app.run() }
+        app.run()
+        try delegate.result.get()
     }
 
-    fileprivate static func captureAllNow(to outputDir: String) {
+    fileprivate static func captureAllNow(to outputDir: String) throws {
         let outURL = URL(fileURLWithPath: outputDir, isDirectory: true)
-        try? FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: outURL, withIntermediateDirectories: true)
 
-        let (patcher, accounts, proxy, stats, demoDir) = makeDemoEngines()
+        let (patcher, accounts, proxy, stats, demoDir) = try makeDemoEngines()
         defer { try? FileManager.default.removeItem(at: demoDir) }
 
-        renderView(
+        try renderView(
             ContentView(patcher: patcher, accounts: accounts, proxy: proxy, stats: stats, initialTab: .accounts, showLog: false),
             size: CGSize(width: 820, height: 810),
             to: outURL.appendingPathComponent("accounts.png")
         )
 
-        renderView(
+        try renderView(
             ContentView(patcher: patcher, accounts: accounts, proxy: proxy, stats: stats, initialTab: .proxy, showLog: false),
             size: CGSize(width: 820, height: 760),
             to: outURL.appendingPathComponent("proxy.png")
         )
 
-        renderView(
+        try renderView(
             ContentView(patcher: patcher, accounts: accounts, proxy: proxy, stats: stats, initialTab: .stats, showLog: false),
             size: CGSize(width: 820, height: 1345),
             to: outURL.appendingPathComponent("stats.png")
         )
 
-        renderView(
+        try renderView(
             ContentView(patcher: patcher, accounts: accounts, proxy: proxy, stats: stats, initialTab: .patcher, showLog: true),
             size: CGSize(width: 820, height: 675),
             to: outURL.appendingPathComponent("patcher.png")
@@ -104,7 +111,7 @@ enum DemoScreenshotRenderer {
                 .padding(24)
         }
 
-        renderView(
+        try renderView(
             menuCard,
             size: CGSize(width: 364, height: 454),
             to: outURL.appendingPathComponent("menubar.png")
@@ -113,7 +120,7 @@ enum DemoScreenshotRenderer {
         print("Rendered 5 screenshots to \(outURL.path)")
     }
 
-    private static func renderView<V: View>(_ view: V, size: CGSize, to fileURL: URL) {
+    private static func renderView<V: View>(_ view: V, size: CGSize, to fileURL: URL) throws {
         let dark = NSAppearance(named: .darkAqua)
         NSApp.appearance = dark
 
@@ -133,6 +140,7 @@ enum DemoScreenshotRenderer {
             backing: .buffered,
             defer: false
         )
+        defer { window.orderOut(nil) }
         window.appearance = dark
         window.backgroundColor = NSColor(calibratedRed: 0.11, green: 0.11, blue: 0.13, alpha: 1.0)
         window.contentView = hosting
@@ -161,25 +169,18 @@ enum DemoScreenshotRenderer {
             bytesPerRow: 0,
             bitsPerPixel: 0
         ) else {
-            fputs("Failed to allocate bitmap rep for \(fileURL.lastPathComponent)\n", stderr)
-            return
+            throw NSError(domain: "Screenshots", code: 1, userInfo: [NSLocalizedDescriptionKey: "Bitmap allocation failed for \(fileURL.path)"])
         }
         rep.size = size
         hosting.cacheDisplay(in: hosting.bounds, to: rep)
 
-        if let png = rep.representation(using: .png, properties: [:]) {
-            do {
-                try png.write(to: fileURL)
-            } catch {
-                fputs("Failed to write \(fileURL.lastPathComponent): \(error.localizedDescription)\n", stderr)
-            }
-        } else {
-            fputs("Failed to encode PNG for \(fileURL.lastPathComponent)\n", stderr)
+        guard let png = rep.representation(using: .png, properties: [:]) else {
+            throw NSError(domain: "Screenshots", code: 2, userInfo: [NSLocalizedDescriptionKey: "PNG encoding failed for \(fileURL.path)"])
         }
-        window.orderOut(nil)
+        try png.write(to: fileURL, options: .atomic)
     }
 
-    private static func makeDemoEngines() -> (PatcherEngine, AccountsEngine, ProxyEngine, StatsEngine, URL) {
+    private static func makeDemoEngines() throws -> (PatcherEngine, AccountsEngine, ProxyEngine, StatsEngine, URL) {
         let iso = ISO8601DateFormatter()
         let now = Date()
         let in3h = iso.string(from: now.addingTimeInterval(3 * 3600 + 25 * 60))
@@ -189,7 +190,7 @@ enum DemoScreenshotRenderer {
 
         let demoDir = FileManager.default.temporaryDirectory
             .appendingPathComponent("open-agmanager-demo-\(UUID().uuidString)", isDirectory: true)
-        try? FileManager.default.createDirectory(at: demoDir, withIntermediateDirectories: true)
+        try FileManager.default.createDirectory(at: demoDir, withIntermediateDirectories: true)
 
         let patcher = PatcherEngine(autoScan: false)
         patcher.logs = [
@@ -345,6 +346,7 @@ enum DemoScreenshotRenderer {
         let proxy = ProxyEngine(
             store: ProxyConfigStore(fileURL: demoDir.appendingPathComponent("proxy.json")),
             codexStore: CodexAuthStore(fileURL: demoDir.appendingPathComponent("codex.json")),
+            codexVaultStore: CodexVaultStore(fileURL: demoDir.appendingPathComponent("vault.json")),
             autoLoad: false,
             logSink: { _, _ in },
             onAccountTokenRefreshed: { _ in }

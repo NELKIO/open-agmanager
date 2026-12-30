@@ -124,6 +124,22 @@ public struct ModelQuota: Codable, Equatable, Identifiable, Sendable {
     public var percentage: Int // 0..100
     public var resetTime: String // ISO-8601 or empty
 
+    // Legacy records contain only the limiting variant. New records retain independent resets.
+    struct Variant: Codable, Equatable, Sendable {
+        let percentage: Int
+        let resetTime: String
+    }
+    var variants: [Variant]?
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        try self.init(name: c.decode(String.self, forKey: .name),
+                      displayName: c.decodeIfPresent(String.self, forKey: .displayName),
+                      percentage: c.decode(Int.self, forKey: .percentage),
+                      resetTime: c.decodeIfPresent(String.self, forKey: .resetTime) ?? "")
+        variants = try c.decodeIfPresent([Variant].self, forKey: .variants)
+    }
+
     public init(name: String, displayName: String? = nil, percentage: Int, resetTime: String = "") {
         self.name = name
         self.displayName = displayName
@@ -137,12 +153,12 @@ public struct ModelQuota: Codable, Equatable, Identifiable, Sendable {
     }
 
     public func effectivePercentage(now: Date = Date()) -> Int {
-        if percentage < 100,
-           let resetDate = QuotaFormatting.parseISO8601(resetTime),
-           resetDate <= now {
-            return 100
+        func effective(_ value: Int, _ reset: String) -> Int {
+            if value < 100, let date = QuotaFormatting.parseISO8601(reset), date <= now { return 100 }
+            return min(100, max(0, value))
         }
-        return percentage
+        return variants?.lazy.map { effective($0.percentage, $0.resetTime) }.min()
+            ?? effective(percentage, resetTime)
     }
 
     /// Priority rank for displaying newest / flagship models first (Gemini 4 & Claude at top).
@@ -282,6 +298,9 @@ public struct AccountQuota: Codable, Equatable, Sendable {
     public var validationURL: String?
     public var validationMessage: String?
     public var lastUpdated: Int64 // Unix seconds
+    /// Created only for a successful catalog fetch. Compare with the ID from the probe, not the cached account.
+    public var refreshID: UUID?
+    public var groupsFetched: Bool?
 
     public init(
         models: [ModelQuota] = [],
@@ -295,7 +314,9 @@ public struct AccountQuota: Codable, Equatable, Sendable {
         validationRequired: Bool? = nil,
         validationURL: String? = nil,
         validationMessage: String? = nil,
-        lastUpdated: Int64 = Int64(Date().timeIntervalSince1970)
+        lastUpdated: Int64 = Int64(Date().timeIntervalSince1970),
+        refreshID: UUID? = nil,
+        groupsFetched: Bool? = nil
     ) {
         self.models = models
         self.quotaGroups = quotaGroups
@@ -309,6 +330,8 @@ public struct AccountQuota: Codable, Equatable, Sendable {
         self.validationURL = validationURL
         self.validationMessage = validationMessage
         self.lastUpdated = lastUpdated
+        self.refreshID = refreshID
+        self.groupsFetched = groupsFetched
     }
 
     public var isTrialTier: Bool {
@@ -366,6 +389,8 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
     public var quota: AccountQuota?
     public var lastError: String?
     public var lastErrorAt: Int64? // Unix seconds
+    /// Most recent definitive authentication outcome, including successes. Nil in legacy snapshots.
+    public var authResultAt: Int64?
     public var disabled: Bool?
     public var createdAt: Int64
     public var lastUsed: Int64
@@ -378,6 +403,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         quota: AccountQuota? = nil,
         lastError: String? = nil,
         lastErrorAt: Int64? = nil,
+        authResultAt: Int64? = nil,
         disabled: Bool? = nil,
         createdAt: Int64 = Int64(Date().timeIntervalSince1970),
         lastUsed: Int64 = Int64(Date().timeIntervalSince1970)
@@ -389,6 +415,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         self.quota = quota
         self.lastError = lastError
         self.lastErrorAt = lastErrorAt
+        self.authResultAt = authResultAt
         self.disabled = disabled
         self.createdAt = createdAt
         self.lastUsed = lastUsed
@@ -464,10 +491,34 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
         }
     }
 
+    public enum QuotaObservation: Equatable, Sendable {
+        case fresh(Int), stale(Int), unknown
+    }
+
+    /// Use the ID of the just-completed fetch (nil on failure). Never infer depletion from a missing family.
+    public func quotaObservation(forModelHint modelHint: String? = nil, refreshID: UUID?, now: Date = Date()) -> QuotaObservation {
+        guard let quota, !quota.isForbidden, !quota.needsVerification else { return .unknown }
+        let current = refreshID != nil && quota.refreshID == refreshID
+        let hint = Self.normalizeModelFamily(modelHint ?? "")
+        let groups = Self.matchingGroups(quota.quotaGroups, hint: hint)
+        let groupValue = groups.flatMap(\.buckets).map { $0.effectivePercentage(now: now) }.min()
+        if current, quota.groupsFetched == true, let groupValue { return .fresh(groupValue) }
+        let models = Self.matchingModels(quota.models, hint: hint)
+        if let value = models.map({ $0.effectivePercentage(now: now) }).max() {
+            return current ? .fresh(value) : .stale(value)
+        }
+        return groupValue.map(QuotaObservation.stale) ?? .unknown
+    }
+
     /// Effective remaining percentage (0..100) for a given model family (`claude`/`gpt`/`3p`, `gemini`, or general).
     public func effectiveQuotaPercentage(forModelHint modelHint: String? = nil, now: Date = Date()) -> Int {
         guard let quota else { return 0 }
-        let hint = modelHint?.lowercased() ?? ""
+        let hint = Self.normalizeModelFamily(modelHint ?? "")
+        if hint.contains("orchestrator") {
+            let groups = Self.matchingGroups(quota.quotaGroups, hint: hint)
+            if let value = groups.flatMap(\.buckets).map({ $0.effectivePercentage(now: now) }).min() { return value }
+            return Self.matchingModels(quota.models, hint: hint).map { $0.effectivePercentage(now: now) }.max() ?? 0
+        }
         let wantsThirdParty = hint.contains("claude") || hint.contains("opus") || hint.contains("sonnet")
             || hint.contains("haiku") || hint.contains("gpt") || hint.contains("3p")
         let wantsGemini = hint.contains("gemini") || hint.contains("helium") || hint.contains("orchestrator")
@@ -508,9 +559,8 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
 
         if !quota.models.isEmpty {
             if !hint.isEmpty {
-                let targetFamily = Self.normalizeModelFamily(hint)
-                if let exact = quota.models.first(where: { Self.normalizeModelFamily($0.name) == targetFamily }) {
-                    return exact.effectivePercentage(now: now)
+                if let value = Self.matchingModels(quota.models, hint: hint).map({ $0.effectivePercentage(now: now) }).max() {
+                    return value
                 }
             }
             if wantsThirdParty {
@@ -606,16 +656,7 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
 
         // 1. Trust the account's fetched available models list when populated (disabled models are already stripped).
         if let models = quota?.models, !models.isEmpty {
-            let supported = Set(models.map { Self.normalizeModelFamily($0.name) })
-            if supported.contains(base) { return true }
-            // Orchestrator meta-models are not emitted with individual `quotaInfo` entries in `fetchAvailableModels`;
-            // verify eligibility via their underlying Gemini 4 family instead.
-            if base.contains("orchestrator") {
-                if base.contains("neon") { return supported.contains("gemini-4-neon") }
-                if base.contains("argon") { return supported.contains("gemini-4-carbon") || supported.contains("gemini-4-neon") }
-                return supported.contains("gemini-4-carbon") || supported.contains("gemini-4-neon")
-            }
-            return false
+            return !Self.matchingModels(models, hint: base).isEmpty
         }
 
         // 2. Fallback when quota.models is not yet populated: Trial and Free accounts do not have paid-only models.
@@ -625,6 +666,46 @@ public struct ManagedAccount: Codable, Equatable, Identifiable, Sendable {
             return false
         }
         return true
+    }
+
+    private static func underlyingFamilies(_ hint: String) -> [String] {
+        guard hint.contains("orchestrator") else { return [hint] }
+        if hint.contains("neon") { return ["gemini-4-neon"] }
+        if hint.contains("carbon") { return ["gemini-4-carbon"] }
+        return ["gemini-4-carbon", "gemini-4-neon"]
+    }
+
+    private static func matchingModels(_ models: [ModelQuota], hint: String) -> [ModelQuota] {
+        let exact = models.filter { normalizeModelFamily($0.name) == hint }
+        if !exact.isEmpty { return exact }
+        let families = underlyingFamilies(hint)
+        return models.filter {
+            let name = normalizeModelFamily($0.name)
+            if hint.isEmpty || hint == "gemini" { return name.contains("gemini") || name.contains("helium") }
+            if ["claude", "gpt", "3p"].contains(hint) {
+                return hint == "3p" ? name.contains("claude") || name.contains("gpt") : name.contains(hint)
+            }
+            return families.contains(name)
+        }
+    }
+
+    private static func matchingGroups(_ groups: [QuotaGroup], hint: String) -> [QuotaGroup] {
+        let tokens = ["neon", "carbon", "helium", "hydrogen", "argon", "opus", "sonnet", "haiku", "flash"]
+        let families = underlyingFamilies(hint)
+        let requested = tokens.filter { token in families.contains { $0.contains(token) } }
+        let specific = groups.filter { group in requested.contains { group.displayName.lowercased().contains($0) } }
+        if !specific.isEmpty { return specific }
+        let thirdParty = ["claude", "opus", "sonnet", "haiku", "gpt", "3p"].contains { hint.contains($0) }
+        let gemini = hint.isEmpty || hint.contains("gemini") || hint.contains("orchestrator") || !requested.isEmpty
+        return groups.filter { group in
+            let name = group.displayName.lowercased()
+            guard !tokens.contains(where: name.contains) else { return false }
+            if thirdParty {
+                if name.contains("3p") || hint == "3p" { return name.contains("3p") || name.contains("claude") || name.contains("gpt") }
+                return name.contains(hint.contains("gpt") ? "gpt" : "claude")
+            }
+            return gemini && name.contains("gemini")
+        }
     }
 
     private static func normalizeModelFamily(_ raw: String) -> String {
@@ -751,33 +832,18 @@ public enum AccountRotation {
         currentRefreshToken: String?,
         modelHint: String? = nil
     ) -> ManagedAccount? {
-        let ranked = rankedHealthyAccounts(accounts, modelHint: modelHint)
+        let ranked = rankedHealthyAccounts(accounts, modelHint: modelHint).filter {
+            $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0
+        }
         guard let top = ranked.first else { return nil }
         if let cur = currentRefreshToken, !cur.isEmpty, top.token.refreshToken == cur {
-            let rest = Array(ranked.dropFirst())
-            let topHasQuota = top.quota == nil || top.effectiveQuotaPercentage(forModelHint: modelHint) > 0
-
-            if top.isPaidNonTrial && topHasQuota {
-                let otherPaid = rest.filter { $0.isPaidNonTrial && ($0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0) }
-                if let alt = otherPaid.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 }) ?? otherPaid.first {
-                    return alt
-                }
-                return top
+            let alternatives = ranked.dropFirst().filter { candidate in
+                if top.isPaidNonTrial { return candidate.isPaidNonTrial }
+                if top.isTrialSubscription { return candidate.isTrialSubscription }
+                return true
             }
-
-            if top.isTrialSubscription && topHasQuota {
-                let otherTrial = rest.filter { $0.isTrialSubscription && ($0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0) }
-                if let alt = otherTrial.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 }) ?? otherTrial.first {
-                    return alt
-                }
-                return top
-            }
-
-            if let alt = rest.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 })
-                ?? rest.first(where: { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) > 0 }) {
-                return alt
-            }
-            return top
+            return alternatives.first { $0.quota == nil || $0.effectiveQuotaPercentage(forModelHint: modelHint) >= 10 }
+                ?? alternatives.first ?? top
         }
         return top
     }
@@ -786,6 +852,28 @@ public enum AccountRotation {
 public struct AccountsDatabase: Codable, Equatable, Sendable {
     public var version: Int
     public var accounts: [ManagedAccount]
+
+    static func safeIdentifier(_ value: String) -> Bool {
+        value.rangeOfCharacter(from: CharacterSet.controlCharacters.union(.newlines)) == nil
+    }
+
+    func validateIdentities() throws {
+        var ids = Set<String>()
+        for account in accounts {
+            let id = account.id.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard !id.isEmpty, ids.insert(id).inserted, Self.safeIdentifier(account.id), Self.safeIdentifier(account.email) else {
+                throw DecodingError.dataCorrupted(.init(codingPath: [CodingKeys.accounts],
+                    debugDescription: "Duplicate or blank account ID, or control character in account identity"))
+            }
+        }
+    }
+
+    public init(from decoder: Decoder) throws {
+        let c = try decoder.container(keyedBy: CodingKeys.self)
+        version = try c.decode(Int.self, forKey: .version)
+        accounts = try c.decode([ManagedAccount].self, forKey: .accounts)
+        try validateIdentities()
+    }
 
     public init(version: Int = 1, accounts: [ManagedAccount] = []) {
         self.version = version

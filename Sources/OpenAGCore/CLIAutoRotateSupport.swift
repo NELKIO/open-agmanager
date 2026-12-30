@@ -1,5 +1,49 @@
+import Darwin
 import Foundation
 import SQLite3
+
+/// Process-lifetime descriptors. The signal handler only writes a byte to the published write end.
+public struct CLISignalPipe: Sendable {
+    public let readFD: Int32
+    public let writeFD: Int32
+
+    public init() throws {
+        var pair: [Int32] = [-1, -1]
+        guard pipe(&pair) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        // Never let a closed stdio slot turn into the signal channel.
+        guard pair.allSatisfy({ $0 > STDERR_FILENO }) else {
+            close(pair[0]); close(pair[1]); throw POSIXError(.EBADF)
+        }
+        for fd in pair {
+            let flags = fcntl(fd, F_GETFL)
+            guard flags >= 0, fcntl(fd, F_SETFL, flags | O_NONBLOCK) == 0,
+                  fcntl(fd, F_SETFD, FD_CLOEXEC) == 0 else {
+                let error = POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
+                close(pair[0]); close(pair[1]); throw error
+            }
+        }
+        readFD = pair[0]
+        writeFD = pair[1]
+    }
+
+    public func pending(timeoutMS: Int32 = 0) -> Bool {
+        var descriptor = pollfd(fd: readFD, events: Int16(POLLIN), revents: 0)
+        while poll(&descriptor, 1, timeoutMS) < 0 {
+            if errno != EINTR { return true }
+        }
+        return descriptor.revents != 0
+    }
+
+    public func readSignal() -> Int32? {
+        var byte: UInt8 = 0
+        while true {
+            let n = Darwin.read(readFD, &byte, 1)
+            if n == 1 { return Int32(byte) }
+            if n < 0 && errno == EINTR { continue }
+            return nil
+        }
+    }
+}
 
 // MARK: - PTY Wrapper Argument Builder & Passthrough Rules
 
@@ -22,7 +66,7 @@ public enum CLIWrapperArgBuilder {
         "--print-timeout", "--project", "--settings", "-p", "--print", "--prompt"
     ]
 
-    /// Returns `true` when `agy-pty` should exec the real `agy` directly with zero PTY wrapping.
+    /// Returns `true` when `agy-pty` should supervise `agy` with inherited stdio rather than a PTY.
     public static func shouldPassthrough(
         args: [String],
         isTTY: Bool,
@@ -468,6 +512,13 @@ public struct ANSIStreamStripper: Sendable {
 }
 
 public enum CLIQuotaErrorClassifier {
+    private static func isRequestLimit(_ normalized: String) -> Bool {
+        let markers = ["input token", "context length", "context window", "maximum context", "context limit",
+                       "request size", "request too large", "payload size", "payload too large", "prompt too long",
+                       "token limit", "too many tokens", "max tokens", "request exceeds", "contextlength"]
+        return markers.contains(where: normalized.contains)
+    }
+
     /// Classifies an error string recorded in `agy`'s `gen_metadata` SQLite table.
     public static func classifyGenMetadataError(_ rawError: String) -> CLIAutoRotateTrigger? {
         let lower = rawError.lowercased()
@@ -480,9 +531,12 @@ public enum CLIQuotaErrorClassifier {
             }
             return nil
         }
-        if lower.contains("individual quota reached")
-            || (lower.contains("resource_exhausted") && (lower.contains("quota") || lower.contains("resets in") || lower.contains("limit")))
-            || (lower.contains("code 429") && (lower.contains("quota") || lower.contains("resets in"))) {
+        let normalized = lower.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")
+        guard !isRequestLimit(normalized) else { return nil }
+        let exhausted = normalized.contains("resource exhausted") || normalized.contains("code 429") || normalized.contains("http 429")
+        let detail = ["quota exceeded", "quota reached", "quota exhausted", "quotafailure", "quota failure",
+                      "quota limit", "quota metric", "quota has been exhausted", "resets in ", "quota reset"]
+        if normalized.contains("individual quota reached") || (exhausted && detail.contains(where: normalized.contains)) {
             return .quotaExhausted(resetHint: extractResetHint(from: rawError))
         }
         return nil
@@ -556,6 +610,10 @@ public enum CLIQuotaErrorClassifier {
             }
 
             if let trigger = matchedTrigger {
+                if case .quotaExhausted = trigger,
+                   isRequestLimit(wrappedLower.replacingOccurrences(of: "_", with: " ").replacingOccurrences(of: "-", with: " ")) {
+                    continue
+                }
                 // Look ahead up to 4 lines for `Error ID: <id>` so the same error can never re-trigger on redraw
                 var errorId: String? = nil
                 let upper = min(rawLines.count, idx + 5)
@@ -697,12 +755,12 @@ public enum CLIConversationMonitor {
 
     private static func statMeta(path: String) -> (sec: Int, nsec: Int, size: Int64, ino: UInt64)? {
         var st = stat()
-        guard stat(path, &st) == 0 else { return nil }
+        guard lstat(path, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return nil }
         return (st.st_mtimespec.tv_sec, st.st_mtimespec.tv_nsec, st.st_size, st.st_ino)
     }
 
     private static func sqliteChangeCounter(path: String) -> UInt32 {
-        let fd = open(path, O_RDONLY)
+        let fd = open(path, O_RDONLY | O_CLOEXEC | O_NOFOLLOW | O_NONBLOCK)
         guard fd >= 0 else { return 0 }
         defer { close(fd) }
         var buf = [UInt8](repeating: 0, count: 4)
@@ -744,24 +802,8 @@ public enum CLIConversationMonitor {
         guard !changed.isEmpty else { return nil }
         changed.sort { $0.mtime > $1.mtime }
 
-        guard !cwd.isEmpty else {
-            return changed.first?.id
-        }
-
-        var unknownFallback: String? = nil
-        for item in changed.prefix(6) {
-            switch dbWorkspaceMatch(item.url, cwd: cwd) {
-            case .matches:
-                return item.id
-            case .mismatches:
-                continue
-            case .unknown:
-                if unknownFallback == nil {
-                    unknownFallback = item.id
-                }
-            }
-        }
-        return unknownFallback
+        guard !cwd.isEmpty else { return nil }
+        return changed.prefix(6).first { dbWorkspaceMatch($0.url, cwd: cwd) == .matches }?.id
     }
 
     public enum WorkspaceMatch: Equatable, Sendable {
@@ -782,15 +824,9 @@ public enum CLIConversationMonitor {
             }
             return trimmed
         }()
-        guard !cleanCwd.isEmpty else { return .unknown }
-        let walHasData = (statMeta(path: dbURL.path + "-wal")?.size ?? 0) > 0
-        let modes = walHasData ? [false] : [false, true]
-        for immutable in modes {
-            if let found = queryWorkspaceMatch(dbURL, cleanCwd: cleanCwd, immutable: immutable) {
-                return found
-            }
-        }
-        return .unknown
+        guard !cleanCwd.isEmpty, statMeta(path: dbURL.path) != nil else { return .unknown }
+        // A locked database is unknown, not permission to read an immutable (possibly stale) view.
+        return queryWorkspaceMatch(dbURL, cleanCwd: cleanCwd) ?? .unknown
     }
 
     private static func blobMatchesWorkspacePath(_ blob: Data, cleanCwd: String) -> Bool {
@@ -815,11 +851,9 @@ public enum CLIConversationMonitor {
         return matches(blob, depth: 0)
     }
 
-    private static func queryWorkspaceMatch(_ dbURL: URL, cleanCwd: String, immutable: Bool) -> WorkspaceMatch? {
+    private static func queryWorkspaceMatch(_ dbURL: URL, cleanCwd: String) -> WorkspaceMatch? {
         var db: OpaquePointer?
-        let escaped = dbURL.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? dbURL.path
-        let uri = immutable ? "file:\(escaped)?mode=ro&immutable=1" : "file:\(escaped)?mode=ro"
-        guard sqlite3_open_v2(uri, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_URI | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
+        guard sqlite3_open_v2(dbURL.path, &db, SQLITE_OPEN_READONLY | SQLITE_OPEN_NOMUTEX, nil) == SQLITE_OK,
               let handle = db else {
             if let db { sqlite3_close(db) }
             return nil
@@ -880,7 +914,8 @@ public enum CLIConversationMonitor {
     /// A failed read is not an empty baseline. Never bypass a SQLite lock with an immutable read.
     public static func latestGenResult(in dbURL: URL) -> LatestGenResult {
         var st = stat()
-        if stat(dbURL.path, &st) != 0 && errno == ENOENT { return .empty }
+        guard lstat(dbURL.path, &st) == 0 else { return errno == ENOENT ? .empty : .busy }
+        guard st.st_mode & S_IFMT == S_IFREG else { return .busy }
         return queryLatestGenRow(dbURL)
     }
 
@@ -1035,7 +1070,20 @@ public struct UTF8ChunkAccumulator: Sendable {
 
 // MARK: - Terminal Input Classifier (Filters Focus/Mouse/DA Replies)
 
-public enum CLIInputClassifier {
+public struct CLIInputClassifier {
+    private var pending: [UInt8] = []
+    private var paste = false
+    private var escapeAt: DispatchTime?
+
+    public init() {}
+
+    public mutating func expireEscape(now: DispatchTime = .now()) -> Bool {
+        guard let escapeAt, now >= escapeAt + .milliseconds(80) else { return false }
+        self.escapeAt = nil
+        pending.removeAll()
+        return !paste
+    }
+
     public struct Classification: Equatable, Sendable {
         public let hasRealKeystroke: Bool
         public let hasEnterKey: Bool
@@ -1050,25 +1098,40 @@ public enum CLIInputClassifier {
     /// (focus in/out `ESC [ I` / `ESC [ O`, SGR/X10 mouse tracking `ESC [ < ... M/m` / `ESC [ M ...`,
     /// device attribute `ESC [ ? ... c`, cursor position `ESC [ ... R`, and OSC color replies `ESC ] ...`).
     public static func classify(_ bytes: ArraySlice<UInt8>) -> Classification {
-        let arr = Array(bytes)
+        var parser = CLIInputClassifier()
+        let result = parser.consume(bytes)
+        return Classification(hasRealKeystroke: result.hasRealKeystroke || (parser.pending == [27] && !parser.paste),
+                              hasEnterKey: result.hasEnterKey)
+    }
+
+    public mutating func consume(_ bytes: ArraySlice<UInt8>, now: DispatchTime = .now()) -> Classification {
+        var hasReal = expireEscape(now: now)
+        let arr = pending + bytes
+        pending.removeAll(keepingCapacity: true)
+        escapeAt = nil
         var i = 0
-        var hasReal = false
         var hasEnter = false
 
         while i < arr.count {
             let b = arr[i]
+            if paste {
+                let end: [UInt8] = [27, 91, 50, 48, 49, 126]
+                if b == 27 && end.starts(with: arr[i...].prefix(end.count)) {
+                    guard arr.count - i >= end.count else { break }
+                    i += end.count
+                    paste = false
+                } else { i += 1 }
+                continue
+            }
             if b == 0x1B { // ESC
-                if i + 1 >= arr.count {
-                    // Standalone Escape key pressed by user
-                    hasReal = true
-                    break
-                }
+                guard i + 1 < arr.count else { escapeAt = now; break }
                 let next = arr[i + 1]
                 if next == 0x5B { // CSI: ESC [
                     var j = i + 2
                     // Legacy X10 mouse event: ESC [ M <cb> <cx> <cy>
                     if j < arr.count && arr[j] == 0x4D {
-                        i = min(arr.count, j + 4)
+                        guard j + 4 <= arr.count else { break }
+                        i = j + 4
                         continue
                     }
                     while j < arr.count && !(arr[j] >= 0x40 && arr[j] <= 0x7E) {
@@ -1086,6 +1149,7 @@ public enum CLIInputClassifier {
                         let isDSR = (finalByte == 0x6E && (params.first == 0x3F || params.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x3B })) // ?...n / 0n
                         let isWindowReport = (finalByte == 0x74 && !params.isEmpty && params.allSatisfy { ($0 >= 0x30 && $0 <= 0x39) || $0 == 0x3B }) // 4;...t / 8;...t
                         let isBracketedPasteMarker = (finalByte == 0x7E && (params == [0x32, 0x30, 0x30] || params == [0x32, 0x30, 0x31]))
+                        if isBracketedPasteMarker { paste = params.last == 0x30 }
                         if !isFocus && !isSGRMouse && !isDeviceAttr && !isCursorPosReport
                             && !isDECRPM && !isKittyQueryReply && !isDSR && !isWindowReport && !isBracketedPasteMarker {
                             hasReal = true
@@ -1101,31 +1165,15 @@ public enum CLIInputClassifier {
                     }
                     // Truncated CSI sequence
                     break
-                } else if next == 0x5D { // OSC reply: ESC ] ... BEL or ST
+                } else if next == 0x5D || next == 0x50 || next == 0x5F { // OSC, DCS, APC
                     var j = i + 2
                     while j < arr.count {
-                        if arr[j] == 0x07 {
-                            j += 1
-                            break
-                        }
-                        if arr[j] == 0x1B && j + 1 < arr.count && arr[j + 1] == 0x5C {
-                            j += 2
-                            break
-                        }
+                        if next == 0x5D && arr[j] == 7 { break }
+                        if arr[j] == 0x5C && arr[j - 1] == 27 { break }
                         j += 1
                     }
-                    i = j
-                    continue
-                } else if next == 0x50 || next == 0x5F { // DCS / APC reply: ESC P / ESC _ ... ST
-                    var j = i + 2
-                    while j < arr.count {
-                        if arr[j] == 0x1B && j + 1 < arr.count && arr[j + 1] == 0x5C {
-                            j += 2
-                            break
-                        }
-                        j += 1
-                    }
-                    i = j
+                    guard j < arr.count else { break }
+                    i = j + 1
                     continue
                 } else {
                     // Alt+<key> or SS3 arrow/function key (`ESC O A..D`)
@@ -1143,6 +1191,7 @@ public enum CLIInputClassifier {
             }
             i += 1
         }
+        if i < arr.count, arr.count - i <= 4096 { pending = Array(arr[i...]) }
         return Classification(hasRealKeystroke: hasReal, hasEnterKey: hasEnter)
     }
 }
@@ -1208,13 +1257,18 @@ public enum CLILogMonitor {
                 }
             }
 
-            // 2. Authenticated OAuth email
+            // 2. Accept standalone and glog-prefixed OAuth events, not quoted prompt text.
             if let r = line.range(of: "authenticated successfully as ") {
+                let prefix = line[..<r.lowerBound].trimmingCharacters(in: .whitespaces)
+                guard prefix.isEmpty || prefix == "OAuth:" || prefix.hasSuffix("] OAuth:") || prefix.hasSuffix("]") else { continue }
                 let rest = line[r.upperBound...]
                 if let token = rest.split(whereSeparator: \.isWhitespace).first {
                     let email = String(token).trimmingCharacters(in: CharacterSet(charactersIn: ".,;:)\"'"))
                     if email.contains("@") && !email.contains(" ") {
-                        out.authenticatedEmail = email
+                        // Conflicting accounts in one read must fail the handshake, not last-write-win.
+                        if let prior = out.authenticatedEmail, prior.caseInsensitiveCompare(email) != .orderedSame {
+                            out.authenticatedEmail = ""
+                        } else { out.authenticatedEmail = email }
                     }
                 }
             }
@@ -1285,6 +1339,64 @@ public enum CLILogMonitor {
     }
 }
 
+/// Only this fresh, exclusive file is ever authoritative. A requested log is an append-only
+/// mirror, copied on exit outside the credential lock; it is never read for session events.
+public struct CLIPrivateLog {
+    public let url: URL
+    public let arguments: [String]
+    private let mirror: String?
+
+    public init(arguments args: [String], prefix: String) throws {
+        let path = FileManager.default.temporaryDirectory.appendingPathComponent("\(prefix)-\(getpid())-\(UUID().uuidString).log")
+        var result = ["--log-file", path.path]
+        var i = 0
+        while i < args.count, args[i] != "--" {
+            let arg = args[i]
+            if arg == "--log-file" {
+                guard i + 1 < args.count else { throw POSIXError(.EINVAL) }
+                i += 2
+            } else if arg.hasPrefix("--log-file=") {
+                i += 1
+            } else {
+                result.append(arg); i += 1
+                if CLIWrapperArgBuilder.valuedFlags.contains(arg), i < args.count {
+                    result.append(args[i]); i += 1
+                }
+            }
+        }
+        result.append(contentsOf: args[i...])
+        let fd = open(path.path, O_WRONLY | O_CLOEXEC | O_CREAT | O_EXCL | O_NOFOLLOW, 0o600)
+        guard fd >= 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        close(fd)
+        url = path
+        arguments = result
+        mirror = CLIWrapperArgBuilder.extractLogFilePath(from: args)
+    }
+
+    public func finish() {
+        defer { unlink(url.path) }
+        guard let mirror else { return }
+        do {
+            let src = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+            guard src >= 0 else { throw POSIXError(.EIO) }
+            let input = FileHandle(fileDescriptor: src, closeOnDealloc: true)
+            var st = stat()
+            guard fstat(src, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { throw POSIXError(.EINVAL) }
+            let dst = open(mirror, O_WRONLY | O_APPEND | O_CREAT | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW, 0o600)
+            guard dst >= 0 else { throw POSIXError(.EIO) }
+            let output = FileHandle(fileDescriptor: dst, closeOnDealloc: true)
+            var dest = stat()
+            guard fstat(dst, &dest) == 0, dest.st_mode & S_IFMT == S_IFREG,
+                  dest.st_dev != st.st_dev || dest.st_ino != st.st_ino else { throw POSIXError(.EINVAL) }
+            var remaining = Int(st.st_size)
+            while remaining > 0, let chunk = try input.read(upToCount: min(remaining, 65536)), !chunk.isEmpty {
+                try output.write(contentsOf: chunk)
+                remaining -= chunk.count
+            }
+        } catch { fputs("Open AGManager: could not mirror --log-file\n", stderr) }
+    }
+}
+
 /// Incremental read-only tailer for a single `agy --log-file` path.
 public final class CLILogFileTailer {
     public let url: URL
@@ -1302,11 +1414,12 @@ public final class CLILogFileTailer {
     }
 
     public func poll() -> CLILogSignals? {
-        guard let fh = try? FileHandle(forReadingFrom: url) else { return nil }
-        defer { try? fh.close() }
-
+        let fd = open(url.path, O_RDONLY | O_NONBLOCK | O_CLOEXEC | O_NOFOLLOW)
+        guard fd >= 0 else { return nil }
+        defer { close(fd) }
         var st = stat()
-        guard fstat(fh.fileDescriptor, &st) == 0 else { return nil }
+        guard fstat(fd, &st) == 0, st.st_mode & S_IFMT == S_IFREG else { return nil }
+        let fh = FileHandle(fileDescriptor: fd, closeOnDealloc: false)
         let fileSize = UInt64(max(0, st.st_size))
         let rotated = identity.map { $0.device != st.st_dev || $0.inode != st.st_ino } ?? false
         identity = (st.st_dev, st.st_ino)
@@ -1416,7 +1529,9 @@ public enum CLIShellWrapperInstaller {
         let link = localBinDir.appendingPathComponent("agy-auto").path
         if let info = try linkInfo(link) {
             guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK) else { throw POSIXError(.EEXIST) }
-            if try fm.destinationOfSymbolicLink(atPath: link) != helperPath {
+            let destination = try fm.destinationOfSymbolicLink(atPath: link)
+            if destination != helperPath {
+                guard ownsLink(destination, rc: rc.text) else { throw POSIXError(.EEXIST) }
                 let temp = localBinDir.appendingPathComponent(".agy-auto.\(UUID().uuidString)").path
                 try fm.createSymbolicLink(atPath: temp, withDestinationPath: helperPath)
                 guard rename(temp, link) == 0 else {
@@ -1438,15 +1553,23 @@ public enum CLIShellWrapperInstaller {
         localBinDir: URL = defaultLocalBinDirectory
     ) throws {
         let rc = try readRCFile(rcFile)
+        let link = localBinDir.appendingPathComponent("agy-auto").path
+        if let info = try linkInfo(link) {
+            guard info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK),
+                  ownsLink(try FileManager.default.destinationOfSymbolicLink(atPath: link), rc: rc.text) else {
+                throw POSIXError(.EEXIST)
+            }
+            guard unlink(link) == 0 else { throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO) }
+        }
         if let range = try markerRange(in: rc.text) {
             var cleaned = rc.text
             cleaned.removeSubrange(range)
             try SystemOps.atomicReplace(path: rcFile.path, data: Data(cleaned.utf8), mode: rc.mode, followSymlinks: true)
         }
-        let link = localBinDir.appendingPathComponent("agy-auto").path
-        if let info = try linkInfo(link), info.st_mode & mode_t(S_IFMT) == mode_t(S_IFLNK), unlink(link) != 0 {
-            throw POSIXError(POSIXErrorCode(rawValue: errno) ?? .EIO)
-        }
+    }
+
+    private static func ownsLink(_ destination: String, rc: String) -> Bool {
+        destination == defaultHelperPath || rc.contains(shellSnippet(helperPath: destination))
     }
 
     private static func linkInfo(_ path: String) throws -> stat? {

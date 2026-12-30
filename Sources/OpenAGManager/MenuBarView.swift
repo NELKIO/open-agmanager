@@ -78,6 +78,7 @@ struct MenuBarView: View {
                 .padding(.horizontal, 9)
                 .padding(.vertical, 5)
             }
+            .disabled(!proxy.canEditConfig)
             .help(proxy.isRunning ? "Stop local proxy" : "Start local proxy on port \(String(proxy.config.port))")
         }
     }
@@ -426,7 +427,6 @@ struct MenuBarView: View {
             Spacer()
 
             MenuGlassPill(action: {
-                proxy.shutdownForAppTermination()
                 NSApp.terminate(nil)
             }) {
                 HStack(spacing: 4) {

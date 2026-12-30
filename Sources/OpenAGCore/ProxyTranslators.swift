@@ -126,6 +126,7 @@ public enum ProxyTranslators {
         case "helium", "gemini-helium", "gemini-4-helium": resolvedBase = "gemini-helium-xhigh"
         case "orchestrator", "orchestrator-carbon": return "gemini-pro-orchestrator"
         case "orchestrator-neon": return "gemini-pro-orchestrator-neon"
+        case "orchestrator-argon": return "gemini-pro-orchestrator-argon"
         case "claude-opus-5-5", "opus": resolvedBase = "claude-opus-5-5-high"
         case "claude-sonnet-5-5", "sonnet": resolvedBase = "claude-sonnet-5-5-high"
         case "haiku", "gemini-3-flash": return "gemini-3-flash"
@@ -191,18 +192,44 @@ public enum ProxyTranslators {
 
     // MARK: - JSON Schema Sanitizer for Gemini functionDeclarations
 
+    private final class ExpansionBudget {
+        static let maxDepth = 32
+        var remaining = 8192
+        var bytes = 4 * 1024 * 1024
+        var exceeded = false
+
+        func charge(_ count: Int = 1, bytes size: Int = 0) throws {
+            guard remaining >= count, bytes >= size else { throw URLError(.dataLengthExceedsMaximum) }
+            remaining -= count
+            bytes -= size
+        }
+    }
+
     public static func sanitizeSchemaForGemini(_ raw: Any) -> Any {
+        sanitizeSchemaForGemini(raw, budget: ExpansionBudget())
+    }
+
+    private static func sanitizeSchemaForGemini(_ raw: Any, budget: ExpansionBudget) -> Any {
+        let fallback: [String: Any] = ["type": "object", "properties": [String: Any]()]
+        guard !budget.exceeded else { return fallback }
         var defs: [String: [String: Any]] = [:]
         if let rootDict = raw as? [String: Any] {
             for key in ["$defs", "definitions"] {
                 if let entries = rootDict[key] as? [String: Any] {
+                    guard entries.count <= budget.remaining else { budget.exceeded = true; return fallback }
                     for (name, value) in entries where defs[name] == nil {
                         defs[name] = value as? [String: Any]
                     }
                 }
             }
         }
-        return sanitizeSchemaNode(raw, defs: defs, visitedRefs: [])
+        // Fall back as a whole; never return a partially expanded schema.
+        do {
+            return try sanitizeSchemaNode(raw, defs: defs, visitedRefs: [], budget: budget, depth: 0)
+        } catch {
+            budget.exceeded = true
+            return fallback
+        }
     }
 
     private static func isNullSchemaVariant(_ variant: [String: Any]) -> Bool {
@@ -219,16 +246,27 @@ public enum ProxyTranslators {
     private static func sanitizeSchemaNode(
         _ raw: Any,
         defs: [String: [String: Any]],
-        visitedRefs: Set<String>,
+        visitedRefs: Set<String>, budget: ExpansionBudget, depth: Int,
         defaultToStringIfUntyped: Bool = true
-    ) -> Any {
+    ) throws -> Any {
+        // Keep recursive frames small enough for a cooperative worker's stack,
+        // including unoptimized builds. Reference chains are walked iteratively.
+        guard depth < ExpansionBudget.maxDepth else { throw URLError(.dataLengthExceedsMaximum) }
+        try budget.charge()
         if let arr = raw as? [Any] {
-            return arr.map { sanitizeSchemaNode($0, defs: defs, visitedRefs: visitedRefs) }
+            return try arr.map { try sanitizeSchemaNode($0, defs: defs, visitedRefs: visitedRefs, budget: budget, depth: depth + 1) }
         }
-        guard var dict = raw as? [String: Any] else { return raw }
+        guard var dict = raw as? [String: Any] else {
+            if let text = raw as? String { try budget.charge(0, bytes: text.utf8.count) }
+            return raw
+        }
+        guard dict.count <= 8192 else { throw URLError(.dataLengthExceedsMaximum) }
 
         // Resolve local #/$defs/... or #/definitions/... references (with cycle guard)
-        if let ref = dict["$ref"] as? String {
+        var visitedRefs = visitedRefs
+        var depth = depth
+        while let ref = dict["$ref"] as? String {
+            try budget.charge(0, bytes: ref.utf8.count)
             let refName: String?
             if ref.hasPrefix("#/$defs/") {
                 refName = String(ref.dropFirst("#/$defs/".count))
@@ -237,22 +275,18 @@ public enum ProxyTranslators {
             } else {
                 refName = nil
             }
-            if let refName, !visitedRefs.contains(refName), let target = defs[refName] {
-                var merged = target
-                for (k, v) in dict where k != "$ref" {
-                    merged[k] = v
-                }
-                dict = merged
-                var nextVisited = visitedRefs
-                nextVisited.insert(refName)
-                return sanitizeSchemaNode(dict, defs: defs, visitedRefs: nextVisited, defaultToStringIfUntyped: defaultToStringIfUntyped)
-            }
+            guard let refName, visitedRefs.insert(refName).inserted, var target = defs[refName] else { break }
+            depth += 1
+            guard depth < ExpansionBudget.maxDepth, target.count <= 8192 else { throw URLError(.dataLengthExceedsMaximum) }
+            try budget.charge()
+            for (k, v) in dict where k != "$ref" { target[k] = v }
+            guard target.count <= 8192 else { throw URLError(.dataLengthExceedsMaximum) }
+            dict = target
         }
 
-        let allowedKeys: Set<String> = [
-            "type", "description", "enum", "nullable", "properties", "required", "items",
-            "minItems", "maxItems", "minimum", "maximum", "propertyOrdering"
-        ]
+        // Never forward unvalidated object-valued constraints: a referenced
+        // dictionary here would bypass the traversal and serialization budget.
+        let numericKeys: Set<String> = ["minItems", "maxItems", "minimum", "maximum"]
         if dict["items"] == nil || dict["items"] is Bool,
            let first = (dict["prefixItems"] as? [Any])?.first {
             dict["items"] = first
@@ -266,6 +300,11 @@ public enum ProxyTranslators {
 
         for k in dict.keys.sorted() {
             guard let v = dict[k] else { continue }
+            if let text = v as? String { try budget.charge(0, bytes: text.utf8.count) }
+            if let list = v as? [Any] {
+                try budget.charge(list.count)
+                for case let text as String in list { try budget.charge(0, bytes: text.utf8.count) }
+            }
             if k == "const" {
                 constValue = v
                 continue
@@ -295,14 +334,15 @@ public enum ProxyTranslators {
                 guard let props = v as? [String: Any] else { continue }
                 var cleanProps: [String: Any] = [:]
                 for (pk, pv) in props {
-                    cleanProps[pk] = sanitizeSchemaNode(pv as? [String: Any] ?? [:], defs: defs, visitedRefs: visitedRefs)
+                    try budget.charge(0, bytes: pk.utf8.count)
+                    cleanProps[pk] = try sanitizeSchemaNode(pv as? [String: Any] ?? [:], defs: defs, visitedRefs: visitedRefs, budget: budget, depth: depth + 1)
                 }
                 out["properties"] = cleanProps
                 continue
             }
             if k == "items" {
                 let item = (v as? [Any])?.first ?? v
-                out["items"] = sanitizeSchemaNode(item as? [String: Any] ?? [:], defs: defs, visitedRefs: visitedRefs)
+                out["items"] = try sanitizeSchemaNode(item as? [String: Any] ?? [:], defs: defs, visitedRefs: visitedRefs, budget: budget, depth: depth + 1)
                 continue
             }
             if k == "allOf" {
@@ -317,11 +357,15 @@ public enum ProxyTranslators {
                 }
                 continue
             }
-            if allowedKeys.contains(k) { out[k] = v }
+            if k == "description", let value = v as? String { out[k] = value }
+            if k == "nullable", let value = v as? Bool { out[k] = value }
+            if numericKeys.contains(k), let value = v as? NSNumber { out[k] = value }
+            if k == "required" || k == "propertyOrdering", let value = v as? [String] { out[k] = value }
         }
 
         // Merge allOf sub-schemas (Pydantic v2 / Zod intersections / $ref wrappers) cleanly
         for branch in deferredAllOf {
+            guard let cleaned = try sanitizeSchemaNode(branch, defs: defs, visitedRefs: visitedRefs, budget: budget, depth: depth + 1, defaultToStringIfUntyped: false) as? [String: Any] else { continue }
             // Preserve raw `required` keys before child sanitization prunes keys defined in sibling allOf branches
             if let rawReq = branch["required"] as? [String] {
                 var mergedReq = (out["required"] as? [String]) ?? []
@@ -330,7 +374,6 @@ public enum ProxyTranslators {
                 }
                 out["required"] = mergedReq
             }
-            guard let cleaned = sanitizeSchemaNode(branch, defs: defs, visitedRefs: visitedRefs, defaultToStringIfUntyped: false) as? [String: Any] else { continue }
             if let bProps = cleaned["properties"] as? [String: Any] {
                 var mergedProps = (out["properties"] as? [String: Any]) ?? [:]
                 for (pk, pv) in bProps where mergedProps[pk] == nil {
@@ -353,6 +396,12 @@ public enum ProxyTranslators {
             }
         }
 
+        applySchemaLiterals(rawEnum, constValue, to: &out)
+        try applySchemaUnions(deferredUnions, to: &out, defs: defs, visitedRefs: visitedRefs, budget: budget, depth: depth)
+        return finalizedSchema(out, defaultToStringIfUntyped: defaultToStringIfUntyped)
+    }
+
+    private static func applySchemaLiterals(_ rawEnum: [Any]?, _ constValue: Any?, to out: inout [String: Any]) {
         // Gemini Schema.enum only allows non-empty string arrays paired with type: "string".
         if let rawEnum {
             let stringValues = rawEnum.compactMap { $0 as? String }
@@ -381,7 +430,11 @@ public enum ProxyTranslators {
                 }
             }
         }
+    }
 
+    private static func applySchemaUnions(_ deferredUnions: [[[String: Any]]], to out: inout [String: Any],
+        defs: [String: [String: Any]], visitedRefs: Set<String>, budget: ExpansionBudget, depth: Int
+    ) throws {
         // Process anyOf / oneOf deterministically after direct keys so direct constraints always win
         for variants in deferredUnions {
             let nonNullVariants = variants.filter { !isNullSchemaVariant($0) }
@@ -391,13 +444,17 @@ public enum ProxyTranslators {
             // Preserve all string literals across TypeBox/Zod literal unions (`anyOf: [{const:"a"}, {const:"b"}]`)
             if nonNullVariants.count > 1 {
                 var mergedEnum: [String] = []
+                var seen = Set<String>()
                 var allStringLiterals = true
                 for variant in nonNullVariants {
                     if let s = variant["const"] as? String {
-                        if !mergedEnum.contains(s) { mergedEnum.append(s) }
-                    } else if let e = variant["enum"] as? [Any], !e.isEmpty, e.allSatisfy({ $0 is String }) {
-                        for item in e.compactMap({ $0 as? String }) where !mergedEnum.contains(item) {
-                            mergedEnum.append(item)
+                        try budget.charge(0, bytes: s.utf8.count)
+                        if seen.insert(s).inserted { mergedEnum.append(s) }
+                    } else if let e = variant["enum"] as? [String], !e.isEmpty {
+                        try budget.charge(e.count)
+                        for item in e {
+                            try budget.charge(0, bytes: item.utf8.count)
+                            if seen.insert(item).inserted { mergedEnum.append(item) }
                         }
                     } else {
                         allStringLiterals = false
@@ -411,13 +468,16 @@ public enum ProxyTranslators {
                 }
             }
             if let firstNonNull = nonNullVariants.first,
-               let cleaned = sanitizeSchemaNode(firstNonNull, defs: defs, visitedRefs: visitedRefs, defaultToStringIfUntyped: false) as? [String: Any] {
+               let cleaned = try sanitizeSchemaNode(firstNonNull, defs: defs, visitedRefs: visitedRefs, budget: budget, depth: depth + 1, defaultToStringIfUntyped: false) as? [String: Any] {
                 for ck in cleaned.keys.sorted() where out[ck] == nil {
                     out[ck] = cleaned[ck]
                 }
             }
         }
+    }
 
+    private static func finalizedSchema(_ schema: [String: Any], defaultToStringIfUntyped: Bool) -> [String: Any] {
+        var out = schema
         // Drop dangling `required` keys that aren't defined in `properties` (Gemini rejects with HTTP 400)
         if let req = out["required"] as? [String] {
             if let props = out["properties"] as? [String: Any] {
@@ -457,8 +517,8 @@ public enum ProxyTranslators {
         return out
     }
 
-    private static func sanitizeToolParametersForGemini(_ raw: Any) -> Any {
-        let sanitized = sanitizeSchemaForGemini(raw)
+    private static func sanitizeToolParametersForGemini(_ raw: Any, budget: ExpansionBudget) -> Any {
+        let sanitized = sanitizeSchemaForGemini(raw, budget: budget)
         if var d = sanitized as? [String: Any] {
             if (d["type"] as? String) != "object" && d["properties"] == nil {
                 d = ["type": "object", "properties": [String: Any]()]
@@ -478,13 +538,30 @@ public enum ProxyTranslators {
         return ["type": "object", "properties": [String: Any]()]
     }
 
+    // Public, nonthrowing translators retain their whole-schema fallback. The
+    // proxy must not silently send a tool with its constraints removed.
+    static func checkedAntigravityRequest(body: [String: Any], isAnthropic: Bool, resolvedModel: String,
+                                          projectId: String?, namespace: String) throws -> [String: Any] {
+        let budget = ExpansionBudget()
+        let request = isAnthropic
+            ? anthropicToAntigravity(body: body, resolvedModel: resolvedModel, projectId: projectId, namespace: namespace, budget: budget)
+            : openAIToAntigravity(body: body, resolvedModel: resolvedModel, projectId: projectId, namespace: namespace, budget: budget)
+        guard !budget.exceeded else { throw URLError(.dataLengthExceedsMaximum) }
+        return request
+    }
+
     // MARK: - Anthropic Messages -> Antigravity v1internal
 
     public static func anthropicToAntigravity(
         body: [String: Any],
         resolvedModel: String,
-        projectId: String?
+        projectId: String?, namespace: String = ""
     ) -> [String: Any] {
+        anthropicToAntigravity(body: body, resolvedModel: resolvedModel, projectId: projectId, namespace: namespace, budget: ExpansionBudget())
+    }
+
+    private static func anthropicToAntigravity(body: [String: Any], resolvedModel: String, projectId: String?,
+                                                namespace: String, budget: ExpansionBudget) -> [String: Any] {
         var inner: [String: Any] = [:]
 
         // 1. System prompt (additional in-band system/developer messages from `messages` are appended below)
@@ -570,7 +647,7 @@ public enum ProxyTranslators {
                         let input = (b["input"] as? [String: Any]) ?? [:]
                         var fcPart: [String: Any] = ["functionCall": ["id": id, "name": name, "args": input]]
                         if isGeminiModel {
-                            fcPart["thoughtSignature"] = lookupThoughtSignature(for: id) ?? geminiSkipThoughtSignatureSentinel
+                            fcPart["thoughtSignature"] = lookupThoughtSignature(for: id, namespace: namespace) ?? geminiSkipThoughtSignatureSentinel
                         }
                         parts.append(fcPart)
                     case "tool_result":
@@ -620,7 +697,7 @@ public enum ProxyTranslators {
                     decl["description"] = desc
                 }
                 if let schema = t["input_schema"] {
-                    decl["parameters"] = sanitizeToolParametersForGemini(schema)
+                    decl["parameters"] = sanitizeToolParametersForGemini(schema, budget: budget)
                 }
                 decls.append(decl)
             }
@@ -658,8 +735,13 @@ public enum ProxyTranslators {
     public static func openAIToAntigravity(
         body: [String: Any],
         resolvedModel: String,
-        projectId: String?
+        projectId: String?, namespace: String = ""
     ) -> [String: Any] {
+        openAIToAntigravity(body: body, resolvedModel: resolvedModel, projectId: projectId, namespace: namespace, budget: ExpansionBudget())
+    }
+
+    private static func openAIToAntigravity(body: [String: Any], resolvedModel: String, projectId: String?,
+                                             namespace: String, budget: ExpansionBudget) -> [String: Any] {
         var inner: [String: Any] = [:]
         var systemParts: [[String: Any]] = []
         var toolIdToName: [String: String] = [:]
@@ -738,7 +820,7 @@ public enum ProxyTranslators {
                     let argsObj = (try? JSONSerialization.jsonObject(with: Data(argsStr.utf8)) as? [String: Any]) ?? [:]
                     var fcPart: [String: Any] = ["functionCall": ["id": id, "name": name, "args": argsObj]]
                     if isGeminiModel {
-                        fcPart["thoughtSignature"] = lookupThoughtSignature(for: id) ?? geminiSkipThoughtSignatureSentinel
+                        fcPart["thoughtSignature"] = lookupThoughtSignature(for: id, namespace: namespace) ?? geminiSkipThoughtSignatureSentinel
                     }
                     parts.append(fcPart)
                 }
@@ -767,7 +849,7 @@ public enum ProxyTranslators {
                     decl["description"] = desc
                 }
                 if let params = fn["parameters"] {
-                    decl["parameters"] = sanitizeToolParametersForGemini(params)
+                    decl["parameters"] = sanitizeToolParametersForGemini(params, budget: budget)
                 }
                 decls.append(decl)
             }
@@ -803,7 +885,7 @@ public enum ProxyTranslators {
 
     // MARK: - Antigravity Response -> Anthropic Messages JSON
 
-    public static func antigravityToAnthropicResponse(_ data: Data, requestedModel: String) -> Data {
+    public static func antigravityToAnthropicResponse(_ data: Data, requestedModel: String, namespace: String = "") -> Data {
         var lastThoughtSignature: String?
         let parsed = extractAntigravityParts(data, lastThoughtSignature: &lastThoughtSignature)
         if let message = parsed.errorMessage { return errorResponse(message, anthropic: true) }
@@ -821,7 +903,7 @@ public enum ProxyTranslators {
                 hasToolUse = true
                 let toolId = part.functionId ?? "toolu_\(UUID().uuidString.prefix(12))"
                 if let sig = part.thoughtSignature {
-                    storeThoughtSignature(sig, for: toolId)
+                    storeThoughtSignature(sig, for: toolId, namespace: namespace)
                 }
                 contentBlocks.append([
                     "type": "tool_use",
@@ -858,7 +940,7 @@ public enum ProxyTranslators {
 
     // MARK: - Antigravity Response -> OpenAI Chat Completion JSON
 
-    public static func antigravityToOpenAIResponse(_ data: Data, requestedModel: String) -> Data {
+    public static func antigravityToOpenAIResponse(_ data: Data, requestedModel: String, namespace: String = "") -> Data {
         var lastThoughtSignature: String?
         let parsed = extractAntigravityParts(data, lastThoughtSignature: &lastThoughtSignature)
         if let message = parsed.errorMessage { return errorResponse(message, anthropic: false) }
@@ -878,7 +960,7 @@ public enum ProxyTranslators {
                 let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                 let toolId = part.functionId ?? "call_\(UUID().uuidString.prefix(12))"
                 if let sig = part.thoughtSignature {
-                    storeThoughtSignature(sig, for: toolId)
+                    storeThoughtSignature(sig, for: toolId, namespace: namespace)
                 }
                 toolCalls.append([
                     "id": toolId,
@@ -1025,8 +1107,11 @@ public enum ProxyTranslators {
         private var lastFinishReason: String? = nil
         public private(set) var failedErrorMessage: String? = nil
         public private(set) var failedErrorCode: Int? = nil
+        public var sawTerminal: Bool { lastFinishReason != nil }
+        private let namespace: String
 
-        public init(requestedModel: String, messageId: String = "msg_\(UUID().uuidString.prefix(16))") {
+        public init(requestedModel: String, messageId: String = "msg_\(UUID().uuidString.prefix(16))", namespace: String = "") {
+            self.namespace = namespace
             self.requestedModel = requestedModel
             self.messageId = messageId
         }
@@ -1051,6 +1136,7 @@ public enum ProxyTranslators {
             if parsed.outputTokens > 0 { outputTokens = max(outputTokens, parsed.outputTokens) }
             if parsed.cacheReadTokens > 0 { cacheReadTokens = max(cacheReadTokens, parsed.cacheReadTokens) }
             if let fr = parsed.finishReason { lastFinishReason = fr }
+            guard !parsed.parts.isEmpty || sawTerminal || parsed.inputTokens > 0 else { return [] }
 
             var events: [String] = []
             if !started {
@@ -1114,7 +1200,7 @@ public enum ProxyTranslators {
                     hasToolUse = true
                     let toolId = part.functionId ?? "toolu_\(UUID().uuidString.prefix(12))"
                     if let sig = part.thoughtSignature {
-                        ProxyTranslators.storeThoughtSignature(sig, for: toolId)
+                        ProxyTranslators.storeThoughtSignature(sig, for: toolId, namespace: namespace)
                     }
                     events.append(formatSSE(event: "content_block_start", json: [
                         "type": "content_block_start",
@@ -1219,8 +1305,11 @@ public enum ProxyTranslators {
         private var reasoningTokens = 0
         public private(set) var failedErrorMessage: String? = nil
         public private(set) var failedErrorCode: Int? = nil
+        public var sawTerminal: Bool { lastFinishReason != nil }
+        private let namespace: String
 
-        public init(requestedModel: String, completionId: String = "chatcmpl-\(UUID().uuidString.prefix(16))") {
+        public init(requestedModel: String, completionId: String = "chatcmpl-\(UUID().uuidString.prefix(16))", namespace: String = "") {
+            self.namespace = namespace
             self.requestedModel = requestedModel
             self.completionId = completionId
             self.created = Int(Date().timeIntervalSince1970)
@@ -1261,7 +1350,7 @@ public enum ProxyTranslators {
                     let argsStr = String(data: argsData, encoding: .utf8) ?? "{}"
                     let toolId = part.functionId ?? "call_\(UUID().uuidString.prefix(12))"
                     if let sig = part.thoughtSignature {
-                        ProxyTranslators.storeThoughtSignature(sig, for: toolId)
+                        ProxyTranslators.storeThoughtSignature(sig, for: toolId, namespace: namespace)
                     }
                     delta["tool_calls"] = [[
                         "index": toolIndex,
@@ -1973,9 +2062,15 @@ public enum ProxyTranslators {
             self.messageId = messageId
         }
 
+        public private(set) var sawTerminal = false
+
         public func processOpenAIChunk(_ data: Data) -> [String] {
             if failedErrorMessage != nil { return [] }
-            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else { return [] }
+            if data == Data("[DONE]".utf8) { sawTerminal = true; return [] }
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                failedErrorMessage = "Malformed OpenAI SSE JSON"
+                return []
+            }
 
             if let errObj = root["error"], !(errObj is NSNull) {
                 let msg: String
@@ -2006,6 +2101,7 @@ public enum ProxyTranslators {
             guard let first = choices.first else { return [] }
             let fr = (first["finish_reason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines) ?? ""
             if !fr.isEmpty {
+                sawTerminal = true
                 if fr == "length" { finishReason = "max_tokens" }
                 else if fr == "content_filter" { finishReason = "refusal" }
                 else if fr == "tool_calls" { finishReason = "tool_use" }
@@ -2202,12 +2298,19 @@ public enum ProxyTranslators {
             self.created = Int(Date().timeIntervalSince1970)
         }
 
+        public private(set) var sawTerminal = false
+
         public func processAnthropicChunk(_ data: Data) -> [String] {
             if failedErrorMessage != nil { return [] }
-            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-                  let type = root["type"] as? String else { return [] }
-
+            guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
+                failedErrorMessage = "Malformed Anthropic SSE JSON"
+                return []
+            }
+            guard let type = root["type"] as? String else { return [] }
             switch type {
+            case "message_stop":
+                sawTerminal = true
+                return []
             case "error":
                 let errDict = root["error"] as? [String: Any]
                 let msg = (errDict?["message"] as? String) ?? "Upstream streaming error"
@@ -2365,16 +2468,17 @@ public enum ProxyTranslators {
 
     private final class ThoughtSignatureStore: @unchecked Sendable {
         private let lock = NSLock()
-        private var cache: [String: (sig: String, updatedAt: Date)] = [:]
+        private struct Key: Hashable { let namespace: String; let id: String }
+        private var cache: [Key: (sig: String, updatedAt: Date)] = [:]
 
-        func store(_ signature: String, for callId: String) {
+        func store(_ signature: String, for callId: String, namespace: String) {
             let trimmedSig = signature.trimmingCharacters(in: .whitespacesAndNewlines)
             let trimmedId = callId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedSig.isEmpty, !trimmedId.isEmpty else { return }
             let now = Date()
             let cutoff = now.addingTimeInterval(-3600)
             lock.withLock {
-                cache[trimmedId] = (trimmedSig, now)
+                cache[Key(namespace: namespace, id: trimmedId)] = (trimmedSig, now)
                 if cache.count > 512 {
                     cache = cache.filter { $0.value.updatedAt >= cutoff }
                     if cache.count > 512 {
@@ -2385,14 +2489,15 @@ public enum ProxyTranslators {
             }
         }
 
-        func lookup(for callId: String) -> String? {
+        func lookup(for callId: String, namespace: String) -> String? {
             let trimmedId = callId.trimmingCharacters(in: .whitespacesAndNewlines)
             guard !trimmedId.isEmpty else { return nil }
             let cutoff = Date().addingTimeInterval(-3600)
             return lock.withLock {
-                guard let entry = cache[trimmedId] else { return nil }
+                let key = Key(namespace: namespace, id: trimmedId)
+                guard let entry = cache[key] else { return nil }
                 if entry.updatedAt < cutoff {
-                    cache.removeValue(forKey: trimmedId)
+                    cache.removeValue(forKey: key)
                     return nil
                 }
                 return entry.sig
@@ -2402,12 +2507,12 @@ public enum ProxyTranslators {
 
     private static let thoughtSignatures = ThoughtSignatureStore()
 
-    public static func storeThoughtSignature(_ signature: String, for callId: String) {
-        thoughtSignatures.store(signature, for: callId)
+    public static func storeThoughtSignature(_ signature: String, for callId: String, namespace: String = "") {
+        thoughtSignatures.store(signature, for: callId, namespace: namespace)
     }
 
-    public static func lookupThoughtSignature(for callId: String) -> String? {
-        thoughtSignatures.lookup(for: callId)
+    public static func lookupThoughtSignature(for callId: String, namespace: String = "") -> String? {
+        thoughtSignatures.lookup(for: callId, namespace: namespace)
     }
 
     private struct ParsedAntigravityResponse {
@@ -2447,9 +2552,27 @@ public enum ProxyTranslators {
         return (try? JSONSerialization.data(withJSONObject: envelope)) ?? Data()
     }
 
+    static func antigravityTerminalReason(_ root: [String: Any]) -> String? {
+        let response = root["response"] as? [String: Any] ?? root
+        let candidate = (response["candidates"] as? [[String: Any]])?.first
+        let feedback = response["promptFeedback"] as? [String: Any]
+        if let raw = candidate?["finishReason"] as? String {
+            let reason = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if isRefusalOrSafetyFinishReason(reason) || ["STOP", "STOP_SEQUENCE", "MAX_TOKENS", "OTHER", "LANGUAGE",
+                                                       "NO_IMAGE", "IMAGE_OTHER", "TOO_MANY_TOOL_CALLS"].contains(reason) {
+                return reason
+            }
+        }
+        if let raw = feedback?["blockReason"] as? String {
+            let block = raw.trimmingCharacters(in: .whitespacesAndNewlines).uppercased()
+            if isRefusalOrSafetyFinishReason(block) || block == "OTHER" { return "SAFETY" }
+        }
+        return nil
+    }
+
     private static func extractAntigravityParts(_ data: Data, lastThoughtSignature: inout String?) -> ParsedAntigravityResponse {
         guard let root = try? JSONSerialization.jsonObject(with: data) as? [String: Any] else {
-            return ParsedAntigravityResponse(responseId: nil, parts: [], finishReason: nil, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0, errorMessage: nil, errorCode: nil)
+            return ParsedAntigravityResponse(responseId: nil, parts: [], finishReason: nil, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0, errorMessage: "Malformed Antigravity JSON", errorCode: 502)
         }
         if let error = upstreamError(root) {
             return ParsedAntigravityResponse(responseId: nil, parts: [], finishReason: nil, inputTokens: 0, outputTokens: 0, cacheReadTokens: 0, reasoningTokens: 0, errorMessage: error.message, errorCode: error.code)
@@ -2475,13 +2598,9 @@ public enum ProxyTranslators {
         }
 
         var parts: [ParsedPart] = []
-        var finishReason: String? = nil
+        let finishReason = antigravityTerminalReason(root)
 
         if let candidates = resp["candidates"] as? [[String: Any]], let first = candidates.first {
-            if let reason = (first["finishReason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-               !reason.isEmpty, reason != "FINISH_REASON_UNSPECIFIED" {
-                finishReason = reason
-            }
             if let content = first["content"] as? [String: Any],
                let rawParts = content["parts"] as? [[String: Any]] {
                 for p in rawParts {
@@ -2505,10 +2624,6 @@ public enum ProxyTranslators {
                     }
                 }
             }
-        } else if let pf = resp["promptFeedback"] as? [String: Any],
-                  let blockReason = (pf["blockReason"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-                  !blockReason.isEmpty {
-            finishReason = blockReason
         }
         return ParsedAntigravityResponse(
             responseId: responseId,
@@ -2542,7 +2657,8 @@ public enum ProxyTranslators {
     private static func isRefusalOrSafetyFinishReason(_ upper: String) -> Bool {
         switch upper {
         case "SAFETY", "RECITATION", "BLOCKLIST", "PROHIBITED_CONTENT",
-             "SPII", "IMAGE_SAFETY", "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL":
+             "SPII", "IMAGE_SAFETY", "IMAGE_PROHIBITED_CONTENT", "IMAGE_RECITATION", "MODEL_ARMOR",
+             "MALFORMED_FUNCTION_CALL", "UNEXPECTED_TOOL_CALL":
             return true
         default:
             return false

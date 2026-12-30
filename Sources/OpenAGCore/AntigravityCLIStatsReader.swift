@@ -72,6 +72,17 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
     private let sources: [SourceDirectory]
     private let lock = NSLock()
     private var cache: [String: CachedFile] = [:]
+    // Independent of the fingerprint cache: even a changing WAL can yield a valid but
+    // uncacheable snapshot. A later authoritative step always takes precedence.
+    private var firstSeen: [UUID: Int64] = [:]
+
+    private func fallback(for id: UUID, proposed: Int64) -> Int64 {
+        lock.withLock {
+            if let timestamp = firstSeen[id] { return timestamp }
+            firstSeen[id] = proposed
+            return proposed
+        }
+    }
 
     public init(sources: [SourceDirectory] = AntigravityCLIStatsReader.defaultSources()) {
         self.sources = sources
@@ -116,7 +127,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                         providerLabel: src.providerLabel,
                         endpointTag: src.endpointTag,
                         fallbackMtime: latestMtime > 0 ? latestMtime : Int64(now.timeIntervalSince1970),
-                        allowImmutable: fp.canUseImmutable
+                        allowImmutable: fp.canUseImmutable,
+                        resolveFallback: fallback(for:proposed:)
                     )
                     if !result.cacheable && result.events.isEmpty {
                         allEvents.append(contentsOf: lock.withLock { cache[path]?.events ?? [] })
@@ -133,7 +145,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             }
         }
 
-        // Drop deleted DBs from cache
+        // Retain firstSeen for this reader's lifetime: skipped, temporarily unreadable, or
+        // aged-out databases may be edited again, and their old rows must not move forward.
         lock.withLock {
             for key in cache.keys where !activePaths.contains(key) {
                 cache.removeValue(forKey: key)
@@ -197,15 +210,18 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         providerLabel: String,
         endpointTag: String,
         fallbackMtime: Int64,
-        allowImmutable: Bool
+        allowImmutable: Bool,
+        resolveFallback: ((UUID, Int64) -> Int64)? = nil
     ) -> (events: [UsageEvent], cacheable: Bool) {
         // Try normal read-only URI first (reads active -wal journal too); fall back to immutable=1 if locked/read-only dir
-        if let events = queryDB(at: fileURL, immutable: false, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime) {
+        if let events = queryDB(at: fileURL, immutable: false, providerLabel: providerLabel, endpointTag: endpointTag,
+                                fallbackMtime: fallbackMtime, resolveFallback: resolveFallback) {
             return (events, true)
         }
         // A writer may have created a journal while the normal read was waiting.
         if allowImmutable, fingerprint(for: fileURL).canUseImmutable,
-           let events = queryDB(at: fileURL, immutable: true, providerLabel: providerLabel, endpointTag: endpointTag, fallbackMtime: fallbackMtime),
+           let events = queryDB(at: fileURL, immutable: true, providerLabel: providerLabel, endpointTag: endpointTag,
+                                fallbackMtime: fallbackMtime, resolveFallback: resolveFallback),
            fingerprint(for: fileURL).canUseImmutable {
             return (events, true)
         }
@@ -217,7 +233,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         immutable: Bool,
         providerLabel: String,
         endpointTag: String,
-        fallbackMtime: Int64
+        fallbackMtime: Int64,
+        resolveFallback: ((UUID, Int64) -> Int64)?
     ) -> [UsageEvent]? {
         var db: OpaquePointer?
         let escapedPath = fileURL.path.addingPercentEncoding(withAllowedCharacters: .urlPathAllowed) ?? fileURL.path
@@ -294,7 +311,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                 endpointTag: endpointTag,
                 stepTimestamps: stepTimestamps,
                 responseTimestamps: responseTimestamps,
-                fallbackTimestamp: fallbackMtime
+                fallbackTimestamp: fallbackMtime,
+                resolveFallback: resolveFallback
             ) {
                 events.append(ev)
             }
@@ -342,7 +360,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
         endpointTag: String,
         stepTimestamps: [Int: Int64],
         responseTimestamps: [String: Int64],
-        fallbackTimestamp: Int64
+        fallbackTimestamp: Int64,
+        resolveFallback: ((UUID, Int64) -> Int64)? = nil
     ) -> UsageEvent? {
         var f1Data: Data?
         var topError: String?
@@ -366,7 +385,8 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             }
         }
 
-        guard let f1 = f1Data else { return nil }
+        guard f1Data != nil || topError != nil else { return nil }
+        let f1 = f1Data ?? Data()
 
         var rawModel19: String?
         var displayLabel21: String?
@@ -463,7 +483,6 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
                 }
             }
         }
-        let finalTimestamp = timestamp ?? fallbackTimestamp
 
         // If a DB inside ~/.gemini/antigravity/ explicitly declares CLI source, tag it as agy CLI
         let finalProvider: String
@@ -483,6 +502,7 @@ public final class AntigravityCLIStatsReader: @unchecked Sendable {
             stableKey = "row|\(dbId)#\(rowIdx)"
         }
         let stableUUID = deterministicUUID(from: stableKey)
+        let finalTimestamp = timestamp ?? resolveFallback?(stableUUID, fallbackTimestamp) ?? fallbackTimestamp
 
         return UsageEvent(
             id: stableUUID,

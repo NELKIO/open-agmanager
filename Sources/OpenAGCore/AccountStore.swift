@@ -28,6 +28,7 @@ public struct AccountStore: Sendable {
     }
 
     private func saveUnlocked(_ db: AccountsDatabase) throws {
+        try db.validateIdentities()
         let encoder = JSONEncoder()
         encoder.outputFormatting = [.prettyPrinted, .sortedKeys]
         let data = try encoder.encode(db)
@@ -65,6 +66,9 @@ public struct AccountStore: Sendable {
         defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
         for account in accounts {
+            guard AccountsDatabase.safeIdentifier(account.email), AccountsDatabase.safeIdentifier(account.id) else {
+                throw POSIXError(.EINVAL)
+            }
             let trimmedEmail = account.email.trimmingCharacters(in: .whitespacesAndNewlines)
             let key = trimmedEmail.lowercased()
             if let idx = db.accounts.firstIndex(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }) {
@@ -113,14 +117,27 @@ public struct AccountStore: Sendable {
         return token
     }
 
-    private static func mergedToken(_ incoming: OAuthTokenData, over stored: OAuthTokenData) -> OAuthTokenData {
+    private static func mergedToken(_ incoming: OAuthTokenData, over stored: OAuthTokenData, forced: Bool) -> OAuthTokenData {
         let trimmed = incoming.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        guard !trimmed.isEmpty, trimmed != stored.refreshToken else {
-            return newerToken(incoming, than: stored)
-        }
-        var rotated = incoming
-        rotated.refreshToken = trimmed
-        return rotated
+        let rotated = !trimmed.isEmpty && trimmed != stored.refreshToken
+        guard rotated || (forced && !incoming.accessToken.isEmpty) else { return newerToken(incoming, than: stored) }
+        var replacement = incoming
+        replacement.refreshToken = rotated ? trimmed : stored.refreshToken
+        return replacement
+    }
+
+    public struct RefreshCommit: Sendable {
+        public let database: AccountsDatabase
+        /// Matched the originating identity and all supplied credential preconditions.
+        public let matchedIDs: Set<String>
+        /// The incoming token was accepted (or was already current), not superseded by expiry ordering.
+        public let committedTokenIDs: Set<String>
+        public let conflictedIDs: Set<String>
+    }
+
+    private static func acceptsToken(_ incoming: OAuthTokenData, result: OAuthTokenData) -> Bool {
+        let refresh = incoming.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        return result.accessToken == incoming.accessToken && (refresh.isEmpty || refresh == result.refreshToken)
     }
 
     private static func mergeQuota(_ incoming: AccountQuota?, over existing: AccountQuota?, incomingHasError: Bool) -> AccountQuota? {
@@ -136,9 +153,11 @@ public struct AccountStore: Sendable {
             return prev
         }
         if !next.isForbidden && !next.needsVerification {
-            if next.quotaGroups.isEmpty && !prev.quotaGroups.isEmpty {
+            if next.groupsFetched != true && (next.groupsFetched == false || next.quotaGroups.isEmpty) && !prev.quotaGroups.isEmpty {
                 next.quotaGroups = prev.quotaGroups
+                next.groupsFetched = false
             }
+            if incomingHasError && next.models.isEmpty && next.refreshID == nil { next.models = prev.models }
             // A successful projectless retry deliberately clears a rejected project ID.
             if incomingHasError && next.projectId == nil { next.projectId = prev.projectId }
             if next.subscriptionTier == nil {
@@ -152,41 +171,65 @@ public struct AccountStore: Sendable {
 
     /// Atomically merges refresh results without resurrecting deleted accounts or replacing newer credentials/quotas.
     @discardableResult
-    public func mergeExisting(_ accounts: [ManagedAccount], expectedRefreshTokens: [String: String] = [:]) throws -> AccountsDatabase {
+    public func mergeExisting(_ accounts: [ManagedAccount], expectedRefreshTokens: [String: String] = [:],
+                              expectedAccessTokens: [String: String] = [:]) throws -> AccountsDatabase {
+        var expected = expectedRefreshTokens
+        for account in accounts where expected[account.id] == nil {
+            expected[account.id] = account.token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
+        }
+        return try mergeExistingChecked(accounts, expectedRefreshTokens: expected, expectedAccessTokens: expectedAccessTokens).database
+    }
+
+    /// Missing originating refresh tokens fail closed. Supply a rejected access token only after a forced refresh.
+    public func mergeExistingChecked(_ accounts: [ManagedAccount], expectedRefreshTokens: [String: String],
+                                     expectedAccessTokens: [String: String] = [:]) throws -> RefreshCommit {
         let lock = try StoreLock(fileURL)
         defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
-        var changed = false
+        var matched = Set<String>(), committed = Set<String>(), conflicts = Set<String>()
         for account in accounts {
-            let expectedRT = expectedRefreshTokens[account.id] ?? account.token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
-            guard let idx = Self.matchingIndex(
+            let expectedAccess = expectedAccessTokens[account.id]
+            guard let expectedRT = expectedRefreshTokens[account.id], let idx = Self.matchingIndex(
                 in: db, id: account.id, email: account.email, refreshToken: expectedRT
-            ) else { continue }
+            ), expectedAccess == nil || expectedAccess == db.accounts[idx].token.accessToken else {
+                conflicts.insert(account.id)
+                continue
+            }
+            matched.insert(account.id)
             let existing = db.accounts[idx]
             var merged = account
             merged.id = existing.id
             merged.createdAt = existing.createdAt
             merged.disabled = existing.disabled
             merged.lastUsed = max(existing.lastUsed, account.lastUsed)
-            merged.token = Self.mergedToken(account.token, over: existing.token)
-            let existingTs = existing.quota?.lastUpdated ?? 0
-            let incomingTs = account.quota?.lastUpdated ?? 0
+            merged.token = Self.mergedToken(account.token, over: existing.token, forced: expectedAccess != nil)
+            if Self.acceptsToken(account.token, result: merged.token) { committed.insert(account.id) }
             let incomingHasError = (account.lastError?.isEmpty == false)
             merged.quota = Self.mergeQuota(account.quota, over: existing.quota, incomingHasError: incomingHasError)
-            // Older snapshots can neither clear nor introduce errors without a newer explicit failure.
-            if existingTs > incomingTs && (!incomingHasError || (account.lastErrorAt ?? 0) < existingTs) {
+            // A successful quota fetch is legacy evidence of authentication, not a clock for
+            // failed refreshes. In particular a cached snapshot is not a new success.
+            let previous = max(existing.authResultAt ?? existing.quota?.lastUpdated ?? 0, existing.lastErrorAt ?? 0)
+            let observed: Int64
+            if incomingHasError {
+                observed = account.lastErrorAt ?? account.authResultAt ?? 0
+            } else if let explicit = account.authResultAt, explicit != existing.authResultAt {
+                observed = explicit
+            } else {
+                let updated = account.quota?.lastUpdated ?? 0
+                observed = updated > (existing.quota?.lastUpdated ?? 0) ? updated : 0
+            }
+            if observed > previous || (observed == previous && incomingHasError && existing.lastError == nil) {
+                merged.authResultAt = observed
+                if !incomingHasError { merged.lastErrorAt = nil }
+            } else {
+                merged.authResultAt = existing.authResultAt
                 merged.lastError = existing.lastError
                 merged.lastErrorAt = existing.lastErrorAt
-            } else if !incomingHasError {
-                merged.lastErrorAt = nil
             }
             db.accounts[idx] = merged
-            changed = true
         }
-        if changed {
-            try saveUnlocked(db)
-        }
-        return db
+        if !matched.isEmpty { try saveUnlocked(db) }
+        return RefreshCommit(database: db, matchedIDs: matched, committedTokenIDs: committed, conflictedIDs: conflicts)
     }
 
     /// Atomically updates only the OAuth token (and optional lastUsed) without overwriting newer quota snapshots.
@@ -196,20 +239,29 @@ public struct AccountStore: Sendable {
         email: String,
         token: OAuthTokenData,
         lastUsed: Int64? = nil,
-        expectedRefreshToken: String? = nil
+        expectedRefreshToken: String? = nil,
+        expectedAccessToken: String? = nil
     ) throws -> AccountsDatabase {
+        try updateTokenChecked(accountId: accountId, email: email, token: token, lastUsed: lastUsed,
+                               expectedRefreshToken: expectedRefreshToken ?? token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines),
+                               expectedAccessToken: expectedAccessToken).database
+    }
+
+    public func updateTokenChecked(accountId: String, email: String, token: OAuthTokenData, lastUsed: Int64? = nil,
+                                   expectedRefreshToken: String, expectedAccessToken: String? = nil) throws -> RefreshCommit {
         let lock = try StoreLock(fileURL)
         defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
-        let matchRT = expectedRefreshToken ?? token.refreshToken.trimmingCharacters(in: .whitespacesAndNewlines)
-        if let idx = Self.matchingIndex(in: db, id: accountId, email: email, refreshToken: matchRT) {
-            db.accounts[idx].token = Self.mergedToken(token, over: db.accounts[idx].token)
-            if let lastUsed {
-                db.accounts[idx].lastUsed = max(db.accounts[idx].lastUsed, lastUsed)
-            }
-            try saveUnlocked(db)
+        guard let idx = Self.matchingIndex(in: db, id: accountId, email: email, refreshToken: expectedRefreshToken),
+              expectedAccessToken == nil || expectedAccessToken == db.accounts[idx].token.accessToken else {
+            return RefreshCommit(database: db, matchedIDs: [], committedTokenIDs: [], conflictedIDs: [accountId])
         }
-        return db
+        let result = Self.mergedToken(token, over: db.accounts[idx].token, forced: expectedAccessToken != nil)
+        db.accounts[idx].token = result
+        if let lastUsed { db.accounts[idx].lastUsed = max(db.accounts[idx].lastUsed, lastUsed) }
+        try saveUnlocked(db)
+        return RefreshCommit(database: db, matchedIDs: [accountId],
+                             committedTokenIDs: Self.acceptsToken(token, result: result) ? [accountId] : [], conflictedIDs: [])
     }
 
     @discardableResult
@@ -270,14 +322,16 @@ public struct AccountStore: Sendable {
 
     public static func parseAntigravityToolsAccount(data: Data) -> ManagedAccount? {
         guard let obj = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
-              let email = (obj["email"] as? String)?.trimmingCharacters(in: .whitespacesAndNewlines),
-              !email.isEmpty,
+              let rawEmail = obj["email"] as? String, AccountsDatabase.safeIdentifier(rawEmail),
+              AccountsDatabase.safeIdentifier(obj["id"] as? String ?? ""),
+              !rawEmail.trimmingCharacters(in: .whitespaces).isEmpty,
               let tokenObj = obj["token"] as? [String: Any],
               let refreshToken = tokenObj["refresh_token"] as? String,
               !refreshToken.isEmpty else {
             return nil
         }
 
+        let email = rawEmail.trimmingCharacters(in: .whitespaces)
         let accessToken = (tokenObj["access_token"] as? String) ?? ""
         let expiresIn = (tokenObj["expires_in"] as? Int) ?? 3600
         let rawExpiry = (tokenObj["expiry_timestamp"] as? NSNumber)?.int64Value ?? 0
@@ -504,7 +558,7 @@ public struct AccountStore: Sendable {
 
         func appendEntry(email: String?, name: String?, refreshToken: String?) {
             let rt = (refreshToken ?? "").trimmingCharacters(in: .whitespacesAndNewlines)
-            guard !rt.isEmpty, !seenTokens.contains(rt) else { return }
+            guard AccountsDatabase.safeIdentifier(email ?? ""), !rt.isEmpty, !seenTokens.contains(rt) else { return }
             seenTokens.insert(rt)
             let cleanEmail = email?.trimmingCharacters(in: .whitespacesAndNewlines)
             out.append(ParsedImportEntry(
@@ -516,40 +570,16 @@ public struct AccountStore: Sendable {
 
         // Try JSON formats first
         if let json = try? JSONSerialization.jsonObject(with: data) {
-            if let root = json as? [String: Any], let arr = root["accounts"] as? [[String: Any]] {
-                for item in arr {
-                    let email = item["email"] as? String
-                    let name = item["name"] as? String
-                    let rt = (item["refresh_token"] as? String)
-                        ?? (item["refreshToken"] as? String)
-                        ?? ((item["token"] as? [String: Any])?["refresh_token"] as? String)
-                        ?? ((item["token"] as? [String: Any])?["refreshToken"] as? String)
-                    appendEntry(email: email, name: name, refreshToken: rt)
-                }
-                if !out.isEmpty { return out }
+            let root = json as? [String: Any]
+            let items = root?["accounts"] as? [[String: Any]] ?? json as? [[String: Any]] ?? root.map { [$0] } ?? []
+            for item in items {
+                guard AccountsDatabase.safeIdentifier(item["id"] as? String ?? "") else { continue }
+                let token = item["token"] as? [String: Any]
+                let rt = (item["refresh_token"] as? String) ?? (item["refreshToken"] as? String)
+                    ?? (token?["refresh_token"] as? String) ?? (token?["refreshToken"] as? String)
+                appendEntry(email: item["email"] as? String, name: item["name"] as? String, refreshToken: rt)
             }
-            if let arr = json as? [[String: Any]] {
-                for item in arr {
-                    let email = item["email"] as? String
-                    let name = item["name"] as? String
-                    let rt = (item["refresh_token"] as? String)
-                        ?? (item["refreshToken"] as? String)
-                        ?? ((item["token"] as? [String: Any])?["refresh_token"] as? String)
-                        ?? ((item["token"] as? [String: Any])?["refreshToken"] as? String)
-                    appendEntry(email: email, name: name, refreshToken: rt)
-                }
-                if !out.isEmpty { return out }
-            }
-            if let single = json as? [String: Any] {
-                let email = single["email"] as? String
-                let name = single["name"] as? String
-                let rt = (single["refresh_token"] as? String)
-                    ?? (single["refreshToken"] as? String)
-                    ?? ((single["token"] as? [String: Any])?["refresh_token"] as? String)
-                    ?? ((single["token"] as? [String: Any])?["refreshToken"] as? String)
-                appendEntry(email: email, name: name, refreshToken: rt)
-                if !out.isEmpty { return out }
-            }
+            return out // Never reinterpret rejected JSON identities as plain-text credentials.
         }
 
         // Fallback: plain-text lines containing `1//...` refresh tokens
@@ -574,7 +604,47 @@ public struct AccountStore: Sendable {
         return out
     }
 
+    /// Trusted/offline imports only. Use importValidatedNamedEntries for externally supplied identities.
     public func importNamedEntries(_ entries: [ParsedImportEntry]) throws -> (imported: Int, updated: Int, total: Int) {
+        try commitNamedEntries(entries, validated: [:], baseline: nil)
+    }
+
+    public enum ImportError: Error, Sendable { case invalidIdentity, identityMismatch, credentialChanged }
+
+    /// Validate outside the file lock, then compare the original credentials again in one atomic commit.
+    public func importValidatedNamedEntries(_ entries: [ParsedImportEntry]) async throws -> (imported: Int, updated: Int, total: Int) {
+        try await importValidatedNamedEntries(entries) { refreshToken in
+            let token = try await GoogleAPIClient.refreshAccessToken(refreshToken: refreshToken)
+            let identity = try await GoogleAPIClient.fetchUserInfo(accessToken: token.accessToken)
+            return (token, identity.email)
+        }
+    }
+
+    func importValidatedNamedEntries(_ entries: [ParsedImportEntry],
+        resolve: (String) async throws -> (OAuthTokenData, String)
+    ) async throws -> (imported: Int, updated: Int, total: Int) {
+        let baseline = try loadChecked()
+        var validated: [String: OAuthTokenData] = [:]
+        var seen = Set<String>()
+        for entry in entries {
+            try Task.checkCancellation()
+            guard let email = entry.email, AccountsDatabase.safeIdentifier(email), !entry.refreshToken.isEmpty else {
+                throw ImportError.invalidIdentity
+            }
+            let key = email.trimmingCharacters(in: .whitespaces).lowercased()
+            guard !key.isEmpty, seen.insert(key).inserted else { throw ImportError.invalidIdentity }
+            let previous = baseline.accounts.first { $0.email.trimmingCharacters(in: .whitespaces).lowercased() == key }
+            if previous?.token.refreshToken == entry.refreshToken { continue }
+            let (token, verifiedEmail) = try await resolve(entry.refreshToken)
+            guard verifiedEmail.trimmingCharacters(in: .whitespaces).lowercased() == key else { throw ImportError.identityMismatch }
+            validated[key] = token
+        }
+        try Task.checkCancellation()
+        return try commitNamedEntries(entries, validated: validated, baseline: baseline)
+    }
+
+    private func commitNamedEntries(_ entries: [ParsedImportEntry], validated: [String: OAuthTokenData],
+                                    baseline: AccountsDatabase?) throws -> (imported: Int, updated: Int, total: Int) {
         let lock = try StoreLock(fileURL)
         defer { withExtendedLifetime(lock) {} }
         var db = try loadOrThrowUnlocked()
@@ -583,17 +653,28 @@ public struct AccountStore: Sendable {
 
         for entry in entries {
             guard let rawEmail = entry.email else { continue }
-            let email = rawEmail.trimmingCharacters(in: .whitespacesAndNewlines)
+            guard AccountsDatabase.safeIdentifier(rawEmail) else { throw ImportError.invalidIdentity }
+            let email = rawEmail.trimmingCharacters(in: .whitespaces)
             guard !email.isEmpty else { continue }
             let key = email.lowercased()
-            let token = OAuthTokenData(accessToken: "", refreshToken: entry.refreshToken, expiresIn: 0, expiryTimestamp: 0)
-            if let idx = db.accounts.firstIndex(where: { $0.email.trimmingCharacters(in: .whitespacesAndNewlines).lowercased() == key }) {
+            let token = validated[key] ?? OAuthTokenData(accessToken: "", refreshToken: entry.refreshToken, expiresIn: 0, expiryTimestamp: 0)
+            let idx = db.accounts.firstIndex { $0.email.trimmingCharacters(in: .whitespaces).lowercased() == key }
+            if let baseline {
+                let before = baseline.accounts.first { $0.email.trimmingCharacters(in: .whitespaces).lowercased() == key }
+                let current = idx.map { db.accounts[$0] }
+                guard before?.id == current?.id, before?.token.refreshToken == current?.token.refreshToken,
+                      validated[key] != nil || current?.token.refreshToken == entry.refreshToken else {
+                    throw ImportError.credentialChanged
+                }
+            }
+            if let idx {
                 var existing = db.accounts[idx]
                 if existing.token.refreshToken != entry.refreshToken {
                     existing.token = token
                     existing.quota = nil
                     existing.lastError = nil
                     existing.lastErrorAt = nil
+                    existing.authResultAt = nil
                 }
                 if existing.name == nil { existing.name = entry.name }
                 db.accounts[idx] = existing
